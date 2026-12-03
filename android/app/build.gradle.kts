@@ -123,4 +123,8 @@ dependencies {
     // 設定画面を Material Design で組むための依存。
     // IME 本体（キーボード描画）は framework + 自前 View のままで、こちらには依存しない。
     implementation("com.google.android.material:material:1.12.0")
+
+    // 変換の中核ロジック（Lattice.kt / Dictionary の u16 読み）は Android 非依存の
+    // 純 Kotlin なので、JVM 単体テストでそのまま検証できる。
+    testImplementation("junit:junit:4.13.2")
 }

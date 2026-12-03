@@ -51,8 +51,15 @@ class Dictionary private constructor(
     val readingCount: Int get() = readingCountValue
     val entryTotal: Int get() = entryTotalValue
 
+    /**
+     * 読みの表記数。
+     *
+     * レイアウトでは `entryCountOff` は **u16**（`train/export_dict.py` の `<H`）。
+     * 符号付き `getShort()` で読むと 32768 件以上の読みが負になり、`surfaceCountOf` が
+     * 負値を返して候補が 1 件も載らなくなる。`and 0xFFFF` で unsigned に直す。
+     */
     fun surfaceCountOf(readingIndex: Int): Int =
-        buf.getShort(eCountOff + readingIndex * 2).toInt()
+        buf.getShort(eCountOff + readingIndex * 2).toInt() and 0xFFFF
 
     fun surfaceOf(readingIndex: Int, k: Int): String {
         val idx = buf.getInt(eStartOff + readingIndex * 4) + k
@@ -114,6 +121,20 @@ class Dictionary private constructor(
 
         @Volatile
         private var cached: Dictionary? = null
+
+        /**
+         * テスト専用: 読み / 表記 / コストから `.ndict` と同じレイアウトを組み立てる。
+         *
+         * `entryCountOff` は u16 なので、1 読みあたり 32768 件以上の表記を持つ辞書を作ると
+         * 符号付き読み込みのバグを JVM 単体テストで再現できる。
+         */
+        internal fun packForTest(
+            readings: List<String>,
+            surfaces: List<String>,
+            costs: List<Int>,
+            starts: List<Int>,
+            counts: List<Int>,
+        ): Dictionary = pack(readings, surfaces, costs, starts, counts)
 
         fun get(context: Context): Dictionary =
             cached ?: synchronized(this) {

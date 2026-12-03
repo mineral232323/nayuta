@@ -1,0 +1,325 @@
+package com.nayuta.ime.converter.dict
+
+/**
+ * 変換の中核ロジック（Android 非依存の純 Kotlin）。
+ *
+ * [LatticeConverter] はここに書かれた処理を「アセットの読み込み」と「ONNX 推論」から
+ * 切り離して呼ぶだけにしてある。こうしておくと JVM 単体テストで
+ * `Context` も `.ndict` も ONNX も無しに、ラティス構築・ビーム探索・候補集合の構築・
+ * `log_softmax` の振る舞いをそのまま検証できる。
+ *
+ * Python 側の `train/lattice_v4.py`（`build_arcs` / `beam_search` / `rerank_paths`）と
+ * 同じ式・同じ定数を使うことを意図している。片方を直すときはもう片方も直すこと。
+ */
+
+/** ラティスの弧。[cost] は 1/100 nat 単位の i16 相当（辞書由来）。 */
+internal class Arc(
+    val start: Int,
+    val end: Int,
+    val surface: String,
+    val cost: Int,
+    val extra: Int = 0,
+) {
+    val total: Int get() = cost + extra
+
+    override fun toString(): String = "Arc($start,$end,$surface,$cost+$extra)"
+}
+
+/** 辞書 1 スパン分の候補（表記と辞書コスト）。 */
+internal class ArcCandidate(val surface: String, val cost: Int)
+
+/**
+ * ラティスを組むのに必要な最小限の辞書インターフェース。
+ *
+ * 実装は [Dictionary]（`.ndict` を mmap）と、テスト用の Map ベースの偽物の 2 つ。
+ */
+internal interface CandidateSource {
+    /** `read[from, to)` の候補を**辞書コスト昇順**で返す。未登録なら null。 */
+    fun candidates(read: String, from: Int, to: Int): List<ArcCandidate>?
+}
+
+/** bigram 連接コスト（1/100 nat）。未観測なら null。 */
+internal interface BigramCost {
+    fun cost(prev: String?, cur: String): Int?
+}
+
+/** スパンごとの BERT スコア供給元（`log_softmax` 済みの logP を返す）。 */
+internal interface SpanScorer {
+    /**
+     * `[spans]` の各スパンについて、[surfaces] と同じ並びの logP を返す。
+     * 行数は `spans.size`、各行の長さはそのスパンの候補数。
+     */
+    fun logProbs(context: String, reading: String, spans: List<SpanCandidates>): List<FloatArray>
+}
+
+/**
+ * [Dictionary] を [CandidateSource] にする（`.ndict` は public、こちらは internal）。
+ * [limit] は 1 スパンあたりに返す候補の上限（BERT の K=8 に合わせる）。
+ */
+internal fun dictionarySource(dictionary: Dictionary, limit: Int): CandidateSource =
+    object : CandidateSource {
+        override fun candidates(read: String, from: Int, to: Int): List<ArcCandidate>? {
+            val idx = dictionary.indexOfReading(read, from, to)
+            if (idx < 0) return null
+            val cnt = minOf(dictionary.surfaceCountOf(idx), limit)
+            if (cnt <= 0) return null
+            return ArrayList<ArcCandidate>(cnt).apply {
+                for (k in 0 until cnt) add(ArcCandidate(dictionary.surfaceOf(idx, k), dictionary.costOf(idx, k)))
+            }
+        }
+    }
+
+/** [BigramLM] を [BigramCost] にする。 */
+internal fun bigramCost(lm: BigramLM): BigramCost = object : BigramCost {
+    override fun cost(prev: String?, cur: String): Int? = lm.cost(prev, cur)
+}
+
+/** 1 スパン分の採点対象。[start] / [end] は読みの添字。 */
+internal class SpanCandidates(
+    val start: Int,
+    val end: Int,
+    val surfaces: List<String>,
+)
+
+/** ラティス構築の結果（開始位置 → 弧リスト）。 */
+internal class Lattice(val n: Int, val byStart: Array<ArrayList<Arc>>) {
+    fun arcsAt(i: Int): List<Arc> = byStart[i]
+}
+
+/**
+ * ラティスを組む。
+ *
+ * * 辞書候補は 1 スパンあたり最大 [maxCandidates] 個（同一表記は 1 本に潰す）。
+ * * ユーザー辞書の表記は [userCost]（既定 0）で必ず載せる。
+ * * **重複する未知語 1 文字弧は足さない**: `(i, i+1)` に既に同じ表記（= ひらがな本人）の
+ *   弧がある場合、未知語弧を足すと bigram 生成で連接コストが弧コストを置換して
+ *   完全同コストのクローンになり、ビームが重複仮説で埋まる。
+ *   辞書に 1 文字読みのエントリがあっても、その表記にひらがな本人が含まれない場合
+ *   （例: `あ` → `亜`）は到達不能を避けるため未知語弧を足す。
+ * * 英語弧はここでは作らない（候補欄側で読み全体一致のときだけ足す）。
+ */
+internal fun buildLattice(
+    read: String,
+    source: CandidateSource,
+    maxSpanLen: Int,
+    maxCandidates: Int,
+    unknownCost: Int,
+    userEntries: (String) -> List<String> = { emptyList() },
+    userCost: Int = 0,
+): Lattice {
+    val n = read.length
+    val byStart = Array(n) { ArrayList<Arc>() }
+
+    for (i in 0 until n) {
+        val limit = minOf(n, i + maxSpanLen)
+        val spanSeen = HashMap<Int, HashSet<String>>()
+        var j = i + 1
+        while (j <= limit) {
+            val seen = spanSeen.getOrPut(j) { HashSet() }
+            val cands = source.candidates(read, i, j)
+            if (cands != null) {
+                var added = 0
+                for (c in cands) {
+                    if (added >= maxCandidates) break
+                    if (!seen.add(c.surface)) continue
+                    byStart[i].add(Arc(i, j, c.surface, c.cost))
+                    added++
+                }
+            }
+            for (u in userEntries(read.substring(i, j))) {
+                // 同じ表記が辞書側にもあるときは、弧を 2 本にするのではなく
+                // 既存の弧のコストをユーザー辞書のコストに差し替える（最優先を保証）。
+                val existing = byStart[i].indexOfFirst { it.end == j && it.surface == u }
+                if (existing >= 0) {
+                    byStart[i][existing] = Arc(i, j, u, userCost)
+                } else {
+                    byStart[i].add(Arc(i, j, u, userCost))
+                }
+            }
+            j++
+        }
+
+        // 未知語 1 文字弧。同じ表記（= ひらがな本人）が既に (i, i+1) にあれば足さない。
+        val ch = read.substring(i, i + 1)
+        val hasSame1Char = byStart[i].any { it.end == i + 1 && it.surface == ch }
+        if (!hasSame1Char) byStart[i].add(Arc(i, i + 1, ch, unknownCost))
+    }
+    return Lattice(n, byStart)
+}
+
+/** ビーム探索の 1 状態。 */
+internal class Hyp(
+    val cost: Int,
+    val surface: String,
+    val arcs: List<Arc>,
+)
+
+/**
+ * 辞書コスト + bigram 連接コストのビーム探索。
+ *
+ * 遷移コストは Python `beam_search`（`dedup=False, extra=None`）と一致させる:
+ * * 文頭（`prev == null`）: `arc.total`（`+delta` しない）
+ * * `lm != null`: 観測ペアは `lm.cost(prev, cur)` に**置換**、未観測は `arc.total + delta`
+ * * `lm == null`: `arc.total`（unigram）
+ *
+ * ただしユーザー辞書弧（`arc.cost == userCost`）は bigram で上書きしない。
+ * 登録した表記が連接コストで負けると「ユーザー辞書は最優先」の仕様が壊れるため。
+ *
+ * 各位置のバケツは `beam` 本に絞る。絞るときは出力文字列が一致する仮説を 1 本に
+ * まとめるので、同コストのクローンでビームが埋まって別候補が落ちることはない。
+ */
+internal fun nbest(
+    n: Int,
+    byStart: Array<ArrayList<Arc>>,
+    beam: Int,
+    want: Int,
+    lm: BigramCost? = null,
+    delta: Int = 0,
+    userCost: Int = 0,
+): List<List<Arc>> {
+    if (n <= 0) return emptyList()
+    val beams = Array(n + 1) { ArrayList<Hyp>() }
+    beams[0].add(Hyp(0, "", emptyList()))
+
+    for (i in 0 until n) {
+        val cur = beams[i]
+        if (cur.isEmpty()) continue
+        for (h in trimBeam(cur, beam)) {
+            val prev = h.arcs.lastOrNull()?.surface
+            for (arc in byStart[i]) {
+                val step = when {
+                    arc.cost == userCost -> arc.total
+                    prev == null -> arc.total
+                    lm != null -> lm.cost(prev, arc.surface) ?: (arc.total + delta)
+                    else -> arc.total
+                }
+                beams[arc.end].add(Hyp(h.cost + step, h.surface + arc.surface, h.arcs + arc))
+            }
+        }
+    }
+
+    val last = beams[n]
+    if (last.isEmpty()) return emptyList()
+    last.sortBy { it.cost }
+    val out = ArrayList<List<Arc>>(want)
+    val seen = HashSet<String>()
+    for (h in last) {
+        if (!seen.add(h.surface)) continue
+        out.add(h.arcs)
+        if (out.size >= want) break
+    }
+    return out
+}
+
+/**
+ * バケツを `beam` 本に絞る。
+ *
+ * 最終的な出力文字列が同じになる仮説は、どの分割でそうなったかに係わらず
+ * 変換結果として区別できないので、安い方を残して 1 本にまとめる。
+ * これで、連接コストが弧コストを置換して完全同コストになったクローンで
+ * ビームが埋まり、別の表記の候補が落ちる事故を防ぐ。
+ */
+private fun trimBeam(states: MutableList<Hyp>, beam: Int): List<Hyp> {
+    val sorted = states.sortedBy { it.cost }
+    val out = ArrayList<Hyp>(minOf(beam, sorted.size))
+    val seen = HashSet<String>()
+    for (h in sorted) {
+        if (out.size >= beam) break
+        if (seen.add(h.surface)) out.add(h)
+    }
+    return out
+}
+
+/**
+ * 採点対象のスパン集合を作る。
+ *
+ * 1. `paths` に出現した表記を優先して入れる
+ *    （ユーザー辞書語や未知語 1 文字が必ず採点され、`WORST_LOGPROB` に落ちないように）
+ * 2. 残りの枠を辞書の top-[maxCandidates] 候補で埋める（重複除去）
+ *
+ * これで v4a の学習分布（辞書 top-8 全候補での `log_softmax`）と揃う。
+ * ONNX の候補軸は 8 固定なので、テンソル形状は変わらず計算コストも増えない。
+ */
+internal fun buildSpanSurfaces(
+    paths: List<List<Arc>>,
+    read: String,
+    source: CandidateSource,
+    maxCandidates: Int,
+): LinkedHashMap<Long, ArrayList<String>> {
+    val spans = LinkedHashMap<Long, ArrayList<String>>()
+    for (path in paths) {
+        for (a in path) {
+            val key = spanKey(a.start, a.end)
+            val list = spans.getOrPut(key) { ArrayList(maxCandidates) }
+            if (list.size < maxCandidates && !list.contains(a.surface)) list.add(a.surface)
+        }
+    }
+    for ((key, list) in spans) {
+        val st = (key / KEY_STRIDE).toInt()
+        val en = (key % KEY_STRIDE).toInt()
+        val cands = source.candidates(read, st, en) ?: continue
+        for (c in cands) {
+            if (list.size >= maxCandidates) break
+            if (list.contains(c.surface)) continue
+            list.add(c.surface)
+        }
+    }
+    return spans
+}
+
+/** スパンキー（`start * 1000 + end`）。読みは 1000 文字未満を前提にする。 */
+internal const val KEY_STRIDE = 1000L
+
+internal fun spanKey(start: Int, end: Int): Long = start.toLong() * KEY_STRIDE + end
+
+/** 行の有効部分（先頭 [n] 個）だけの log softmax。 */
+internal fun logSoftmax(row: FloatArray, n: Int): FloatArray {
+    if (n <= 0) return row
+    var maxv = -1e9f
+    for (j in 0 until n) if (row[j] > maxv) maxv = row[j]
+    var sum = 0.0
+    for (j in 0 until n) sum += Math.exp((row[j] - maxv).toDouble())
+    val lse = maxv + Math.log(sum).toFloat()
+    return FloatArray(row.size) { j -> if (j < n) row[j] - lse else WORST_LOGPROB_RAW }
+}
+
+/** 再ランクの発散防止用。仮説に候補が無かったときの代替 logP。 */
+internal const val WORST_LOGPROB_RAW = -6.0f
+
+/**
+ * 後段再ランク。`bigram 連接コスト + (-beta · logP · 100)` の和で並べ替える。
+ *
+ * * ユーザー辞書弧は連接コストにも BERT 罰則にも負けない（[userCost] 固定）。
+ * * `logP` が採点対象に無い表記は [worstLogProb] に落とす（従来挙動）。
+ *
+ * @param beta 実測で決めた校正値（`logs/retrain_v4/tuned.json` の device 行）。
+ */
+internal fun rerank(
+    paths: List<List<Arc>>,
+    logp: Map<Long, Map<String, Float>>,
+    lm: BigramCost?,
+    beta: Float,
+    userCost: Int = 0,
+    worstLogProb: Float = WORST_LOGPROB_RAW,
+): List<List<Arc>> {
+    val scored = ArrayList<Pair<Int, List<Arc>>>(paths.size)
+    for (path in paths) {
+        var c = 0
+        var prev: String? = null
+        for (a in path) {
+            if (a.cost == userCost) {
+                // ユーザー辞書は最優先: 連接コストでも BERT 罰則でも負けさせない。
+                c += userCost
+                prev = a.surface
+                continue
+            }
+            c += lm?.cost(prev, a.surface) ?: a.cost
+            val lp = logp[spanKey(a.start, a.end)]?.get(a.surface) ?: worstLogProb
+            c += (-beta * lp * 100f).toInt()
+            prev = a.surface
+        }
+        scored.add(Pair(c, path))
+    }
+    scored.sortBy { it.first }
+    return scored.map { it.second }
+}
