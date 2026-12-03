@@ -2,12 +2,12 @@
 # 学習済み int8 scorer を GitHub assets リリースへ公開する。
 #
 #   bash scripts/publish_scorer.sh [onnx] [tag]
-#   # 既定: logs/scorer_rerank_mix70k_int8.onnx を model-v3-rerank へ
+#   # 既定: logs/retrain_v4/scorer_v4a_int8.onnx を model-v4a-rerank へ
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-SRC="${1:-logs/scorer_rerank_mix70k_int8.onnx}"
-TAG="${2:-model-v3-rerank}"
+SRC="${1:-logs/retrain_v4/scorer_v4a_int8.onnx}"
+TAG="${2:-model-v4a-rerank}"
 REPO="${NAYUTA_SCORER_REPO:-Mineral232323/nayuta-assets}"
 
 if [[ ! -f "$SRC" ]]; then
