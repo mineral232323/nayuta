@@ -125,7 +125,8 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
                     NayutaSettings.KEY_FLICK_HINT -> keyboardView?.invalidate()
                     NayutaSettings.KEY_VIBRATE,
                     NayutaSettings.KEY_LIVE_DELAY,
-                    NayutaSettings.KEY_ENGLISH -> Unit
+                    NayutaSettings.KEY_ENGLISH,
+                    NayutaSettings.KEY_FLICK_SENSITIVITY -> Unit
                     else -> {
                         KeyboardColors.resolve(this)
                         setInputView(onCreateInputView())
@@ -795,12 +796,16 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
 
     /**
      * ダブルタップ（例: 、 → 。）。
-     * 1 回目のタップは即座に確定させているので、直前が [removeLast] なら
+     * 1 回目のタップは読みのカーソル直前に入っているので、直前が [removeLast] なら
      * それを取り消して [insert] を入れ直す。
      */
     override fun onDoubleTapText(removeLast: String, insert: String) {
-        if (removeLast.isEmpty() || !reading.endsWith(removeLast)) return
-        reading.setLength(reading.length - removeLast.length)
+        val len = removeLast.length
+        if (len == 0 || cursor < len || cursor > reading.length) return
+        val start = cursor - len
+        if (reading.substring(start, cursor) != removeLast) return
+        reading.delete(start, cursor)
+        cursor = start
         onText(insert)
     }
 

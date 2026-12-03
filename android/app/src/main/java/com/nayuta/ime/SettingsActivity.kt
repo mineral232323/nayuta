@@ -153,6 +153,14 @@ class SettingsActivity : AppCompatActivity() {
                 )
                 addView(divider())
                 addView(
+                    dropdown(
+                        "フリック感度",
+                        listOf("とても低い（誤爆しにくい）", "低い", "標準", "高い", "とても高い（軽く反応）"),
+                        NayutaSettings.flickSensitivityIndex,
+                    ) { i -> NayutaSettings.flickSensitivityIndex = i },
+                )
+                addView(divider())
+                addView(
                     switchRow("英字の上に数字行を出す", NayutaSettings.numberRowEnabled) { on ->
                         NayutaSettings.numberRowEnabled = on
                     },

@@ -118,7 +118,8 @@ class FlickKeyboardView @JvmOverloads constructor(
     private var lastTapCol = -1
     private var lastTapTime = 0L
 
-    private val flickThresholdPx: Float get() = dp(18f)
+    private val flickThresholdPx: Float
+        get() = dp(com.nayuta.ime.NayutaSettings.flickThresholdDp)
 
     init {
         setBackgroundColor(KeyboardColors.keyboardBackground)

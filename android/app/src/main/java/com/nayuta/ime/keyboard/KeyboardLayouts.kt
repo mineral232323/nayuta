@@ -170,8 +170,8 @@ object KeyboardLayouts {
             listOf(
                 aux("あa", KeyAction.MODE_TOGGLE),
                 transformKey,
-                // わ行: を=お段なので下、ん・ー は残りへ。
-                FlickKey(label = "わ", center = "わ", up = "ん", right = "ー", down = "を"),
+                // わ行（Gboard 準拠）: 中央=わ / 左=を / 上=ん / 右=ー / 下=なし
+                FlickKey(label = "わ", center = "わ", left = "を", up = "ん", right = "ー"),
                 commaKey,
                 aux("✓", KeyAction.ENTER),
             ),

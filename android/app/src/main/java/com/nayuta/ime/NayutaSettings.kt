@@ -18,6 +18,7 @@ object NayutaSettings {
     const val KEY_VIBRATE = "vibrate"
     const val KEY_THEME = "theme"
     const val KEY_FLICK_HINT = "flick_hint"
+    const val KEY_FLICK_SENSITIVITY = "flick_sensitivity"
     const val KEY_NUMBER_ROW = "number_row"
 
     // ---- 既定値 ----
@@ -27,6 +28,7 @@ object NayutaSettings {
     const val DEFAULT_VIBRATE = true
     const val DEFAULT_THEME = 0             // 0=システム / 1=ライト / 2=ダーク
     const val DEFAULT_FLICK_HINT = 2        // 0=標準 / 1=小さめ / 2=非表示
+    const val DEFAULT_FLICK_SENSITIVITY = 2 // 0=とても低い / 1=低い / 2=標準 / 3=高い / 4=とても高い
     const val DEFAULT_NUMBER_ROW = true     // 英字の上に数字行を出す
 
     /** ライブ変換の待ち時間の選択肢（0 はオフ）。 */
@@ -34,6 +36,9 @@ object NayutaSettings {
 
     /** キーの高さ（dp）。 */
     private val KEY_HEIGHT_DP = floatArrayOf(44f, 50f, 58f)
+
+    /** フリック判定の移動距離閾値（dp）。感度が高いほど短い距離で反応する。 */
+    internal val FLICK_THRESHOLD_DP = floatArrayOf(28f, 22f, 18f, 14f, 10f)
 
     private const val PREFS = "nayuta_settings"
 
@@ -92,6 +97,18 @@ object NayutaSettings {
         get() = (p()?.getInt(KEY_FLICK_HINT, DEFAULT_FLICK_HINT) ?: DEFAULT_FLICK_HINT)
             .coerceIn(0, 2)
         set(value) = p()?.edit()?.putInt(KEY_FLICK_HINT, value.coerceIn(0, 2))?.apply() ?: Unit
+
+    /** フリック感度（0=とても低い / 1=低い / 2=標準 / 3=高い / 4=とても高い）。 */
+    var flickSensitivityIndex: Int
+        get() = (p()?.getInt(KEY_FLICK_SENSITIVITY, DEFAULT_FLICK_SENSITIVITY)
+            ?: DEFAULT_FLICK_SENSITIVITY)
+            .coerceIn(0, FLICK_THRESHOLD_DP.size - 1)
+        set(value) = p()?.edit()
+            ?.putInt(KEY_FLICK_SENSITIVITY, value.coerceIn(0, FLICK_THRESHOLD_DP.size - 1))
+            ?.apply() ?: Unit
+
+    /** フリック判定の移動距離閾値（dp）。 */
+    val flickThresholdDp: Float get() = FLICK_THRESHOLD_DP[flickSensitivityIndex]
 
     /** 0=システム / 1=ライト / 2=ダーク。 */
     var themeMode: Int

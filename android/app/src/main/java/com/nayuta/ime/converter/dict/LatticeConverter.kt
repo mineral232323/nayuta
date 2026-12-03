@@ -8,14 +8,26 @@ import com.nayuta.ime.converter.bert.BertScorer
 import com.nayuta.ime.converter.bert.OnlineLearner
 
 /**
- * 単語ラティス + Viterbi + BERT 再ランクによるかな漢字変換。
+ * 単語ラティス + bigram 誘導ビーム + BERT 再ランクによるかな漢字変換。
  *
  * 2 段構え:
- *   1. 辞書 unigram コストでビーム探索し、上位 [WANT] 本の変換仮説を作る
- *   2. それらに出てくるスパンだけを BERT で採点し、`辞書コスト + β·(−log P)` で並べ直す
+ *   1. 辞書 unigram + bigram 連接コストでビーム探索し、上位 [WANT] 本の変換仮説を作る
+ *   2. それらの仮説に出てくるスパンを BERT で採点し、`辞書コスト + β·(−log P)` で並べ直す
  *
- * 全スパンを採点すると端末では重いので、探索で絞ったスパンだけを 1 回の forward で見る。
- * 文脈（直前の確定済みテキスト）は BERT の入力にだけ使う。
+ * 設計は Python 側の `train/lattice_v4.py` + `train/eval_retrain_v4.py`（Stage B）を
+ * そのまま端末向けに落としたもの。中核ロジック（ラティス構築・ビーム探索・候補集合・
+ * `log_softmax`）は [Lattice.kt] の純 Kotlin 関数に置いてあり、この クラスは
+ * アセット読み込み（`.ndict` / `bigram.bin` / ONNX）と結果の整形だけを担う。
+ *
+ * ## 実装の要点（v4a 移植）
+ * * 重複する未知語 1 文字弧を足さない（bigram 生成でのクローン増殖を防ぐ）
+ * * bigram 誘導ビーム: 文頭は `arc.total`、観測ペアは `conn`、未観測は `arc.total + GEN_DELTA`
+ * * ラティスには英語弧を入れない（`うぃんどうず → windowず` のような断片英語化を防ぐ）。
+ *   英語候補は候補欄・`convert()` の読み全体一致のときだけ足す
+ * * `MAX_SPAN_LEN = 24`（`lexicon.ndict` の `maxReadingLength = 24` と一致）
+ * * 再ランクは辞書 top-8 全候補で `log_softmax` した `logP` を使う（学習分布と一致）
+ * 全スパンを採点すると端末では重いので、探索で絞った（仮説に出現した）スパンだけを
+ * 1 回の forward で見る。文脈（直前の確定済みテキスト）は BERT の入力にだけ使う。
  */
 class LatticeConverter(
     private val appContext: Context,
@@ -122,41 +134,29 @@ class LatticeConverter(
     /** 探索 + BERT 再ランク。変換と単語分割の両方で使う共通処理。 */
     private fun rankedPaths(reading: String, context: String): List<List<Arc>> {
         val d = dictionary()
-        val n = reading.length
-        val byStart = Array(n) { ArrayList<Arc>() }
+        val lattice = buildLattice(
+            read = reading,
+            source = dictionarySource(d, MAX_CANDIDATES),
+            maxSpanLen = minOf(d.maxReadingLength, MAX_SPAN_LEN),
+            maxCandidates = MAX_CANDIDATES,
+            unknownCost = d.unknownCost,
+            userEntries = { span -> userDictionary().entries(span) },
+            userCost = USER_COST,
+        )
 
-        val maxLen = minOf(d.maxReadingLength, MAX_SPAN_LEN)
-        for (i in 0 until n) {
-            val limit = minOf(n, i + maxLen)
-            var j = i + 1
-            while (j <= limit) {
-                val idx = d.indexOfReading(reading, i, j)
-                if (idx >= 0) {
-                    val cnt = minOf(d.surfaceCountOf(idx), MAX_CANDIDATES)
-                    for (k in 0 until cnt) {
-                        byStart[i].add(Arc(i, j, d.surfaceOf(idx, k), d.costOf(idx, k), 0))
-                    }
-                }
-                // ユーザー辞書は最優先（コスト 0 で必ず勝つ）
-                val span = reading.substring(i, j)
-                val userSurfaces = userDictionary().entries(span)
-                if (userSurfaces.isNotEmpty()) {
-                    for (u in userSurfaces) byStart[i].add(Arc(i, j, u, USER_COST, 0))
-                }
-                // カタカナ外来語は英単語も候補にする（あんどろいど → Android）
-                englishLexicon()?.lookup(span)?.let { en ->
-                    byStart[i].add(Arc(i, j, en, ENGLISH_COST, 0))
-                }
-                j++
-            }
-            byStart[i].add(Arc(i, i + 1, reading.substring(i, i + 1), d.unknownCost, 0))
-        }
-
-        val paths = nbest(n, byStart, beam = BEAM, want = WANT)
+        val paths = nbest(
+            lattice.n,
+            lattice.byStart,
+            beam = BEAM,
+            want = WANT,
+            lm = bigramOrNull()?.let { bigramCost(it) },
+            delta = GEN_DELTA,
+            userCost = USER_COST,
+        )
         if (paths.isEmpty()) return emptyList()
         val s = scorerOrNull() ?: return paths
         return try {
-            rerank(s, context, reading, paths)
+            rerankPaths(s, context, reading, paths)
         } catch (e: Throwable) {
             Log.e("NayutaBert", "rerank failed", e)
             paths
@@ -167,13 +167,19 @@ class LatticeConverter(
         if (reading.isEmpty()) return emptyList()
         val t0 = System.currentTimeMillis()
         val ranked = rankedPaths(reading, context)
-        if (ranked.isEmpty()) return listOf(reading)
 
         val out = LinkedHashSet<String>()
         for (p in ranked) {
             out.add(buildString { for (a in p) append(a.surface) })
-            if (out.size >= 9) break
+            if (out.size >= MAX_SUGGESTIONS) break
         }
+        // 読み全体が 1 語として英語表記を持つときだけ候補欄に足す。
+        // ラティスに入れないので「うぃんどうず → windowず」の断片化は起きない。
+        // 1 位は上書きせず、重複もしない。
+        englishLexicon()?.lookup(reading)?.let { en ->
+            if (out.isNotEmpty() && out.size < MAX_SUGGESTIONS) out.add(en)
+        }
+        if (out.isEmpty()) out.add(reading)
         Log.d(
             "NayutaConv",
             "reading=$reading best=${out.firstOrNull()} total=${System.currentTimeMillis() - t0}ms",
@@ -191,7 +197,7 @@ class LatticeConverter(
     }
 
     /**
-     * 読み 1 語分の候補。ユーザー辞書 → 辞書 → カタカナ → ひらがな の順。
+     * 読み 1 語分の候補。ユーザー辞書 → 英語 → 辞書 → カタカナ → ひらがな の順。
      * 単語モードで「区切りを変えた」ときに引き直すのにも使う。
      */
     override fun candidatesFor(reading: String): List<String> {
@@ -219,109 +225,45 @@ class LatticeConverter(
 
     // ------------------------------------------------------------------
 
-    private class Arc(
-        val start: Int,
-        val end: Int,
-        val surface: String,
-        val cost: Int,
-        val extra: Int,
-    ) {
-        val total: Int get() = cost + extra
-    }
-
-    private class Hyp(val cost: Int, val arcs: List<Arc>)
-
-    private fun nbest(
-        n: Int,
-        byStart: Array<ArrayList<Arc>>,
-        beam: Int,
-        want: Int,
-    ): List<List<Arc>> {
-        val beams = Array(n + 1) { ArrayList<Hyp>() }
-        beams[0].add(Hyp(0, emptyList()))
-        for (i in 0 until n) {
-            val cur = beams[i]
-            if (cur.isEmpty()) continue
-            cur.sortBy { it.cost }
-            val kept = if (cur.size > beam) cur.subList(0, beam) else cur
-            for (h in kept) {
-                for (arc in byStart[i]) {
-                    beams[arc.end].add(Hyp(h.cost + arc.total, h.arcs + arc))
-                }
-            }
-        }
-        val last = beams[n]
-        if (last.isEmpty()) return emptyList()
-        last.sortBy { it.cost }
-        return last.take(want).map { it.arcs }
-    }
-
     /**
-     * 探索で得た仮説に出てくるスパンだけを BERT で採点して並べ直す。
-     * 仮説に無いスパンは採点しない（端末の計算量を抑えるため）。
+     * 探索で得た仮説のスパンを BERT で採点して並べ直す。
+     *
+     * 採点対象は [buildSpanSurfaces]（仮説の表記優先 + 辞書 top-8 埋め）。
+     * これで学習時の分布（辞書 top-8 全候補での `log_softmax`）と揃う。
      */
-    private fun rerank(
+    private fun rerankPaths(
         s: BertScorer,
         context: String,
         reading: String,
         paths: List<List<Arc>>,
     ): List<List<Arc>> {
-        val spanSurfaces = LinkedHashMap<Long, MutableList<String>>()
-        for (path in paths) {
-            for (a in path) {
-                val key = a.start.toLong() * 1000L + a.end
-                val list = spanSurfaces.getOrPut(key) { ArrayList() }
-                if (list.size < MAX_CANDIDATES && !list.contains(a.surface)) {
-                    list.add(a.surface)
-                }
-            }
-        }
-        val keys = spanSurfaces.keys.toList()
+        val d = dictionary()
+        val spans = buildSpanSurfaces(paths, reading, dictionarySource(d, MAX_CANDIDATES), MAX_CANDIDATES)
+        val keys = spans.keys.toList()
         val reqs = keys.map { key ->
-            val st = (key / 1000L).toInt()
-            val en = (key % 1000L).toInt()
-            BertScorer.SpanRequest(st, en, spanSurfaces[key]!!)
+            BertScorer.SpanRequest(
+                (key / KEY_STRIDE).toInt(),
+                (key % KEY_STRIDE).toInt(),
+                spans[key]!!,
+            )
         }
         // BERT の元スコア + オンライン学習した薄い層の補正
         val raw = s.score(context, reading, reqs, MAX_CANDIDATES, learner(s).w)
-        val lps = raw.mapIndexed { i, row -> logSoftmax(row, reqs[i].surfaces.size) }
-
         val logp = HashMap<Long, HashMap<String, Float>>(keys.size)
         for ((i, key) in keys.withIndex()) {
-            val m = HashMap<String, Float>(4)
-            val surfaces = spanSurfaces[key]!!
-            for (j in surfaces.indices) m[surfaces[j]] = lps[i][j]
+            val surfaces = spans[key]!!
+            val lps = logSoftmax(raw[i], surfaces.size)
+            val m = HashMap<String, Float>(surfaces.size * 2)
+            for (j in surfaces.indices) m[surfaces[j]] = lps[j]
             logp[key] = m
         }
-
-        val lm = bigramOrNull()
-        val scored = ArrayList<Pair<Int, List<Arc>>>(paths.size)
-        for (path in paths) {
-            var c = 0
-            var prev: String? = null
-            for (a in path) {
-                // 連接コストが観測済みなら unigram の代わりに使う（分割の誤りを減らす）
-                c += lm?.cost(prev, a.surface) ?: a.cost
-                val key = a.start.toLong() * 1000L + a.end
-                val lp = logp[key]?.get(a.surface) ?: WORST_LOGPROB
-                c += (-BETA * lp * 100f).toInt()
-                prev = a.surface
-            }
-            scored.add(Pair(c, path))
-        }
-        scored.sortBy { it.first }
-        return scored.map { it.second }
-    }
-
-    /** 行の有効部分（先頭 n 個）だけの log softmax。 */
-    private fun logSoftmax(row: FloatArray, n: Int): FloatArray {
-        if (n <= 0) return row
-        var maxv = -1e9f
-        for (j in 0 until n) if (row[j] > maxv) maxv = row[j]
-        var sum = 0.0
-        for (j in 0 until n) sum += Math.exp((row[j] - maxv).toDouble())
-        val lse = maxv + Math.log(sum).toFloat()
-        return FloatArray(row.size) { j -> if (j < n) row[j] - lse else -1e4f }
+        return rerank(
+            paths = paths,
+            logp = logp,
+            lm = bigramOrNull()?.let { bigramCost(it) },
+            beta = BETA,
+            userCost = USER_COST,
+        )
     }
 
     /**
@@ -368,24 +310,54 @@ class LatticeConverter(
     }
 
     companion object {
+        /** ビーム幅（Python `eval_retrain_v4.BEAM` と同じ）。 */
         private const val BEAM = 32
-        private const val WANT = 48
-        private const val MAX_SPAN_LEN = 16
-        private const val MAX_CANDIDATES = BertScorer.MAX_CANDIDATES
-
-        /** BERT スコアの重み。辞書コストは 1/100 nat 単位なので -β·logP·100 を足す。 */
-        private const val BETA = 1.2f
-
-        /** ユーザー辞書の候補コスト。0 なので通常の辞書より必ず優先される。 */
-        private const val USER_COST = 0
 
         /**
-         * カタカナ外来語の英単語候補のコスト。
-         * カタカナ表記より優先されるが、通常の漢字変換よりは弱くしたい値。
+         * 残す仮説数。端末は 1 回の forward で見るスパン数に直結するので、
+         * dev 500 文で 48 が精度とレイテンシのバランス最良だった値。
          */
-        private const val ENGLISH_COST = 400
+        private const val WANT = 48
 
-        /** 仮説に候補が無かったときの代替 logP。 */
-        private const val WORST_LOGPROB = -6.0f
+        /**
+         * スパン長上限。`lexicon.ndict` の `maxReadingLength`（= 24）と一致させる。
+         * 16 だと 17〜24 文字の読みが原理的に変換できなかった（v4 の構造欠陥）。
+         */
+        private const val MAX_SPAN_LEN = 24
+
+        private const val MAX_CANDIDATES = BertScorer.MAX_CANDIDATES
+
+        /** 候補欄に返す最大件数（1 位 + 最大 8 件）。 */
+        private const val MAX_SUGGESTIONS = 9
+
+        /**
+         * bigram 未観測ペアのペナルティ（1/100 nat 単位 = 1.0 nat）。
+         *
+         * dev 7387 文（`data/valid_v3.jsonl` から評価 4 セット重複除外）で
+         * delta ∈ {1.0, 1.5} nat × beta ∈ {0.3, 0.4, 0.5} を総当たりした結果、
+         * 1.0 nat が最良クラス（beta=0.5 で sent_acc 0.6135 / CER 0.0561、
+         * 1.5 nat は 0.6131 / 0.0561）。差は 1〜2 文で McNemar p>0.4 のノイズ圏だが、
+         * 500 文サブセットでも 1.0 nat が最良で、`logs/retrain_v4/tuned.json` の
+         * device 行（delta=1.0）とも一致するためこれを採用する。
+         */
+        private const val GEN_DELTA = 100
+
+        /**
+         * BERT `logP` の重み。辞書コストは 1/100 nat 単位なので
+         * `(-β·logP·100).toInt()` を足す。
+         *
+         * dev 7387 文では beta=0.5 が sent_acc 0.6135 / CER 0.0561 で、
+         * beta=0.3（0.6116 / 0.0569）より精度・CER とも上。500 文サブセットでも
+         * 0.5 が最良（0.6180）。beta=0.4 が更に微小に良い（0.6146 / 0.0564）が
+         * 差は 2 文で McNemar p=0.48 のノイズ圏、かつ指定の探索範囲
+         * {0.3, 0.5} 外なので 0.5 を採用する。
+         */
+        private const val BETA = 0.5f
+
+        /**
+         * ユーザー辞書の候補コスト。0 なので通常の辞書より必ず優先され、
+         * 再ランクでも bigram 連接コストに負けない（`rerank` が特別扱いする）。
+         */
+        private const val USER_COST = 0
     }
 }

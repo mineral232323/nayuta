@@ -100,7 +100,7 @@ done
 # ---------------------------------------------------------------------------
 # 再ランク済みスコアラー overlay（GitHub: Mineral232323/nayuta-assets）
 #
-# 文頭 prior-wrong の hard negative で listwise 再ランク学習した int8 ONNX を
+# Cost-Fused Full-Lexicon Listwise で再学習した int8 ONNX（v4a）を
 # 取得して model/scorer.onnx を差し替える。sha256 が一致しなければ失敗する。
 #
 #   無効化:   NAYUTA_V3_SCORER=0
@@ -108,9 +108,9 @@ done
 # ---------------------------------------------------------------------------
 if [[ "${NAYUTA_V3_SCORER:-1}" == 1 ]]; then
     scorer_repo="${NAYUTA_SCORER_REPO:-Mineral232323/nayuta-assets}"
-    scorer_tag="${NAYUTA_SCORER_TAG:-model-v3-rerank}"
+    scorer_tag="${NAYUTA_SCORER_TAG:-model-v4a-rerank}"
     scorer_url="https://github.com/$scorer_repo/releases/download/$scorer_tag/scorer.onnx"
-    expected_sha="${NAYUTA_SCORER_SHA256:-40339a527b9faacf59199d7b873be9412bf43018abf3e875985e44a9ddb19dec}"
+    expected_sha="${NAYUTA_SCORER_SHA256:-54af2e517dce16f60be74831c2fac73bc1bebc4ff6e1e676740ad1b5723ed36e}"
 
     echo "==> 再ランク済み scorer を取得中: $scorer_url"
     mkdir -p "$ASSET_DIR/model"

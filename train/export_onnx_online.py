@@ -35,6 +35,12 @@ class OnlineScorer(nn.Module):
         self.emb = scorer.emb
         self.proj = scorer.proj
         self.out = scorer.out
+        # 文字順認識（`cand_pos=True`）のときだけ位置埋め込みを持つ。
+        # 無いチェックポイントからは属性を作らないので、ONNX グラフも従来と同一。
+        self.cand_pos = bool(getattr(scorer, "cand_pos", False))
+        if self.cand_pos:
+            self.cand_pos_emb = scorer.cand_pos_emb
+            self.cand_pos_gate = scorer.cand_pos_gate
 
     def forward(self, input_ids, attention_mask, starts, ends, cand_ids, cand_mask, w):
         hidden = self.encoder(
@@ -45,6 +51,15 @@ class OnlineScorer(nn.Module):
         K = cand_ids.shape[2]
         ce = self.emb(cand_ids)  # (B,W,K,S,H)
         m = cand_mask.unsqueeze(-1).to(ce.dtype)
+        if self.cand_pos:
+            S = cand_ids.shape[-1]
+            pos = torch.arange(S, device=cand_ids.device)
+            ce = ce + self.cand_pos_emb(pos).to(ce.dtype).view(1, 1, 1, S, H)
+            # 平均の可換性を壊す位置重み（ゼロ初期化 -> 0.5 一様）
+            w_pos = torch.sigmoid(
+                self.cand_pos_gate(pos).to(ce.dtype)
+            ).view(1, 1, 1, S, 1)
+            m = m * w_pos
         c = (ce * m).sum(3) / m.sum(3).clamp(min=1.0)  # (B,W,K,H)
 
         hs = h_span.unsqueeze(2)  # (B,W,1,H)
@@ -68,6 +83,8 @@ def main() -> None:
     ap.add_argument("--fp32-out", default="models/scorer_online_fp32.onnx")
     ap.add_argument("--out", default="android/app/src/main/assets/model/scorer.onnx")
     ap.add_argument("--opset", type=int, default=17)
+    ap.add_argument("--cand-pos", choices=["auto", "on", "off"], default="auto",
+                    help="文字順認識の位置埋め込み。auto はチェックポイントから自動判定")
     args = ap.parse_args()
 
     ck = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
@@ -75,12 +92,24 @@ def main() -> None:
     vocab_size = ck.get("vocab_size", 7027)
     hidden = ck["hidden"]
     k = ck.get("k", 8)
+    sd = ck["model"]
+    if args.cand_pos == "auto":
+        cand_pos = any(key.startswith("cand_pos_emb.") for key in sd)
+    else:
+        cand_pos = args.cand_pos == "on"
 
     encoder = build_encoder(arch, vocab_size, ck.get("model_name", ""))
-    scorer = SpanScorer(encoder, hidden)
-    scorer.load_state_dict(ck["model"], strict=False)
+    scorer = SpanScorer(encoder, hidden, cand_pos=cand_pos)
+    missing, unexpected = scorer.load_state_dict(sd, strict=False)
+    if not cand_pos:
+        # 位置埋め込みを持たないモデルは、余分なキーだけを許す（strict=False の残余）
+        assert not missing, f"missing keys: {missing[:5]}"
     scorer.eval()
     net = OnlineScorer(scorer).eval()
+    print(f"checkpoint: {args.checkpoint}  cand_pos={cand_pos}  arch={arch}  hidden={hidden}")
+    if cand_pos:
+        wpos = scorer.cand_pos_emb.weight.detach()
+        print(f"  cand_pos_emb |w| mean={wpos.abs().mean():.4f} max={wpos.abs().max():.4f}")
 
     S = 12
     dummy = (
