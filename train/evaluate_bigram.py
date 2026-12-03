@@ -15,13 +15,14 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from train import lattice_v4  # noqa: E402
 from train.conv import Arc, Candidate, Lexicon  # noqa: E402
 from train.evaluate import ModelScorer  # noqa: E402
 from train.evaluate_rerank import OnnxModelScorer, edit_distance  # noqa: E402
 from train.train import load_lexicon  # noqa: E402
 
-MAX_SPAN_LEN = 16
-MAX_CANDIDATES = 8
+MAX_SPAN_LEN = lattice_v4.MAX_SPAN_LEN
+MAX_CANDIDATES = lattice_v4.MAX_CANDIDATES
 
 
 class BigramLM:
@@ -153,6 +154,68 @@ class HybridBigramLM(BackoffBigramLM):
         return super().conn(prev, cur, backoff)
 
 
+def arcs_of(
+    read: str,
+    lex: Lexicon,
+    *,
+    max_span_len: int = MAX_SPAN_LEN,
+    max_candidates: int = MAX_CANDIDATES,
+    dedup_unk: bool = True,
+    unk_extra: float = 0.0,
+) -> Tuple[int, Dict[int, List[Arc]]]:
+    """読みからラティスの弧を作る（`evaluate_v2.build_lattice` と同じ規則）。
+
+    既定は修正済み: `MAX_SPAN_LEN=24`、未知語弧の重複抑止、未知語コストの
+    二重計上なし。現行再現は `dedup_unk=False, max_span_len=16`。
+    """
+    if not dedup_unk and unk_extra == 0.0:
+        unk_extra = lex.unk_cost
+    return lattice_v4.build_arcs(
+        read,
+        lex.spans(read),
+        max_span_len=max_span_len,
+        max_candidates=max_candidates,
+        unk_cost=lex.unk_cost,
+        dedup_unk=dedup_unk,
+        unk_extra=unk_extra,
+    )
+
+
+def beam_search_fused(
+    n: int,
+    by_start: Dict[int, List[Arc]],
+    lm: Optional[BigramLM] = None,
+    beam: int = 32,
+    want: int = 48,
+    delta: Optional[float] = 1.0,
+    extra: Optional[Dict[Tuple[int, int], Dict[str, float]]] = None,
+    dedup: bool = False,
+    lookahead: bool = False,
+    slack: float = 0.0,
+) -> List[List[Arc]]:
+    """`-β·logP`（`extra`）を探索コストに融合した bigram ビーム探索。
+
+    `evaluate_v2.score_lattice_spans()` の結果を `lattice_v4.fuse_extra()` で
+    変換して渡す。N-best を経由せずに BERT を探索へ入れるので、辞書ビームの
+    外に正解が落ちる問題（N-best 後段再ランクの天井）が消える。
+
+    `dedup=True` で `(直前の表記, 出力表記)` の重複状態を再結合する。
+    `lookahead=True` で後ろ向き Viterbi を併用する。
+    """
+    return lattice_v4.beam_search(
+        n,
+        by_start,
+        beam=beam,
+        want=want,
+        lm=lm,
+        delta=delta,
+        extra=extra,
+        dedup=dedup,
+        lookahead=lookahead,
+        slack=slack,
+    )
+
+
 def beam_search_bigram(
     n: int,
     by_start: Dict[int, List[Arc]],
@@ -160,30 +223,27 @@ def beam_search_bigram(
     beam: int,
     want: int,
     delta: float,
+    dedup: bool = False,
+    lookahead: bool = False,
+    extra: Optional[Dict[Tuple[int, int], Dict[str, float]]] = None,
 ) -> List[List[Arc]]:
-    # 仮説は (コスト, 直前の表記, 経路)
-    beams: List[List[Tuple[float, Optional[str], List[Arc]]]] = [[] for _ in range(n + 1)]
-    beams[0].append((0.0, None, []))
-    for i in range(n):
-        cur = beams[i]
-        if not cur:
-            continue
-        cur.sort(key=lambda x: x[0])
-        for cost, prev, path in cur[:beam]:
-            for arc in by_start.get(i, ()):
-                c = arc.cost
-                if delta < 1e8:
-                    conn = lm.conn(prev, arc.cand.surface, delta)
-                    if conn is not None:
-                        c = conn
-                    elif prev is not None:
-                        c = arc.cost + delta
-                beams[arc.end].append((cost + c, arc.cand.surface, path + [arc]))
-    last = beams[n]
-    if not last:
-        return []
-    last.sort(key=lambda x: x[0])
-    return [p for _, _, p in last[:want]]
+    """bigram 生成のビーム探索（後方互換）。
+
+    `delta >= 1e8` は「bigram なし（unigram 生成）」を表す従来の慣用。
+    `dedup` / `lookahead` / `extra` は既定で無効なので、引数を足さない限り
+    従来と同一の結果を返す。
+    """
+    return lattice_v4.beam_search(
+        n,
+        by_start,
+        beam=beam,
+        want=want,
+        lm=lm,
+        delta=delta,
+        extra=extra,
+        dedup=dedup,
+        lookahead=lookahead,
+    )
 
 
 def main() -> None:
@@ -202,6 +262,10 @@ def main() -> None:
                     help="仮説生成に使うコスト。採点は別途")
     ap.add_argument("--beam", type=int, default=32)
     ap.add_argument("--want", type=int, default=48)
+    ap.add_argument("--max-span-len", type=int, default=MAX_SPAN_LEN,
+                    help="辞書スパンの上限（端末現行は 16、既定は 24）")
+    ap.add_argument("--dup-unk", action="store_true",
+                    help="未知語 1 文字弧を無条件に足す（端末の現行バグを再現）")
     args = ap.parse_args()
 
     lex: Lexicon = load_lexicon(os.path.join(args.data_dir, args.lexicon), MAX_CANDIDATES)
@@ -221,19 +285,13 @@ def main() -> None:
     deltas = [float(x) for x in args.deltas.split(",")]
     betas = [float(x) for x in args.betas.split(",")]
 
-    def arcs_of(read: str) -> Tuple[int, Dict[int, List[Arc]]]:
-        arcs: Dict[int, List[Arc]] = {}
-        for i, j, cands in lex.spans(read):
-            if j - i > MAX_SPAN_LEN:
-                continue
-            for c in cands[:MAX_CANDIDATES]:
-                arcs.setdefault(i, []).append(Arc(i, j, c))
-        for i in range(len(read)):
-            ch = read[i]
-            arcs.setdefault(i, []).append(
-                Arc(i, i + 1, Candidate(ch, 1, lex.unk_cost), lex.unk_cost)
-            )
-        return len(read), arcs
+    def arcs_of_read(read: str) -> Tuple[int, Dict[int, List[Arc]]]:
+        return arcs_of(
+            read,
+            lex,
+            max_span_len=args.max_span_len,
+            dedup_unk=not args.dup_unk,
+        )
 
     res: Dict[str, List[bool]] = {}
     per_len: Dict[int, List[Tuple[bool, bool]]] = {}
@@ -241,9 +299,12 @@ def main() -> None:
     for rec in rows:
         read, gold = rec["read"], "".join(w[1] for w in rec["words"])
         ctx = rec["ctx"]
-        n, arcs = arcs_of(read)
+        n, arcs = arcs_of_read(read)
 
         paths_u = beam_search_bigram(n, arcs, lm, args.beam, args.want, 1e9)
+        if not paths_u:
+            print(f"  (warn) no path: {read}", flush=True)
+            continue
         uni_best = "".join(a.cand.surface for a in paths_u[0]) if paths_u else ""
         res.setdefault("unigram", []).append(uni_best == gold)
         res.setdefault("unigram_oracle", []).append(

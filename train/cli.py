@@ -52,16 +52,48 @@ from train.evaluate_v2 import (  # noqa: E402
     rank_paths,
     score_spans,
 )
+from train import lattice_v4  # noqa: E402
 from train.train import load_lexicon  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # 評価ハーネス（train.evaluate_v2）と同じ解釈にする。
 # gen: 変換仮説の作り方。device は Android と同じ unigram ビーム。
+# mode: "nbest" = 従来の 2 段（ビーム → N-best 再ランク）
+#       "fused" = ラティス全候補を 1 回 BERT 採点し、探索コストに融合する新方式
 PRESETS: Dict[str, Dict[str, Any]] = {
+    # 既存プリセット（後方互換。値は変えない）
     "wiki": {"gen": "bigram", "delta": 1.0, "beta": 0.5},
     "sns": {"gen": "bigram", "delta": 2.0, "beta": 2.0},
     "device": {"gen": "unigram", "delta": 0.0, "beta": 1.2},
+    # 改善プリセット（探索バグ修正 + bigram 生成 + MAX_SPAN_LEN=24 + β 校正）
+    "fused": {
+        "gen": "bigram",
+        "delta": 1.0,
+        "beta": 1.0,
+        "mode": "fused",
+        "center": "none",
+        "bias": 0.5,
+        "span_len": 24,
+        "dedup": True,
+    },
+    "fused_fast": {
+        "gen": "bigram",
+        "delta": 1.0,
+        "beta": 1.0,
+        "mode": "fused",
+        "center": "max",
+        "bias": 0.0,
+        "span_len": 24,
+        "k": 4,
+    },
+    "stage_b": {
+        "gen": "bigram",
+        "delta": 1.0,
+        "beta": 1.0,
+        "mode": "nbest",
+        "span_len": 24,
+    },
 }
 
 LEXICON_CANDIDATES = [
@@ -141,6 +173,13 @@ class Engine:
         want: int,
         threads: int,
         use_bert: bool = True,
+        mode: str = "nbest",
+        center: str = "none",
+        bias: float = 0.0,
+        span_len: int = lattice_v4.MAX_SPAN_LEN,
+        k: int = lattice_v4.MAX_CANDIDATES,
+        dedup: bool = False,
+        lookahead: bool = False,
     ):
         t0 = time.perf_counter()
         # ロード中の進捗（BigramLM など）は stderr に出して stdout を汚さない
@@ -181,6 +220,13 @@ class Engine:
         self.beam = beam
         self.want = want
         self.threads = threads
+        self.mode = mode if (mode == "nbest" or self.use_bert) else "nbest"
+        self.center = center
+        self.bias = bias
+        self.span_len = span_len
+        self.k = k
+        self.dedup = dedup
+        self.lookahead = lookahead
         self.last_beam_pred = ""
         self.last_timing = {
             "lattice_ms": 0.0,
@@ -200,22 +246,50 @@ class Engine:
         if not read:
             return []
         t0 = time.perf_counter()
-        n, arcs, _spans = build_lattice(self.lex, read)
+        n, arcs, _spans = build_lattice(self.lex, read, max_span_len=self.span_len)
         t1 = time.perf_counter()
-        if self.gen == "bigram" and self.lm is not None:
-            paths = beam_search_bigram(n, arcs, self.lm, self.beam, self.want, self.delta)
+        gen_delta = 1e9 if (self.gen != "bigram" or self.lm is None) else self.delta
+        if self.mode == "fused" and self.scorer is not None:
+            logp = lattice_v4.score_lattice(
+                self.scorer, ctx, read, lattice_v4.lattice_spans(arcs), k=self.k
+            )
+            t_bert0 = time.perf_counter()
+            gen_arcs, orig_cost = (
+                lattice_v4.bias_arcs(arcs, logp, self.bias, self.center)
+                if self.bias
+                else (arcs, {})
+            )
+            paths = lattice_v4.beam_search(
+                n, gen_arcs, beam=self.beam, want=self.want, lm=self.lm,
+                delta=gen_delta, dedup=self.dedup, lookahead=self.lookahead,
+            )
+            # 融合では探索自体が BERT 入りなので、比較用の「探索 1 位」は
+            # 最終重み付けの前の 1 位（= 生成コストだけで選んだ 1 位）にする
+            gen_top = path_surface(paths[0]) if paths else ""
+            if paths and self.beta:
+                paths = lattice_v4.rescore_paths(
+                    paths, self.lm, logp, self.beta, gen_delta, orig_cost, self.center
+                )
+            t2 = time.perf_counter()
+            t3 = t2
+            self._fused_timings = (t2 - t_bert0) * 1000.0
+            ranked = paths
+            self._gen_top = gen_top
         else:
-            from train.evaluate_rerank import beam_search as beam_search_unigram
+            paths = lattice_v4.beam_search(
+                n, arcs, beam=self.beam, want=self.want, lm=self.lm,
+                delta=gen_delta, dedup=self.dedup, lookahead=self.lookahead,
+            )
+            t2 = time.perf_counter()
 
-            paths = beam_search_unigram(n, arcs, self.beam, self.want)
-        t2 = time.perf_counter()
+            logp = self._logp(read, ctx, paths)
+            t3 = time.perf_counter()
 
-        logp = self._logp(read, ctx, paths)
-        t3 = time.perf_counter()
-
-        ranked = rank_paths(paths, self.lm, logp, self.beta)
+            ranked = rank_paths(paths, self.lm, logp, self.beta)
+            self._fused_timings = 0.0
+            self._gen_top = path_surface(paths[0]) if paths else ""
         # BERT を使わない順位 = 探索 1 位（端末で BERT が無いときの出力と同じ）
-        self.last_beam_pred = path_surface(paths[0]) if paths else ""
+        self.last_beam_pred = getattr(self, "_gen_top", "")
         t4 = time.perf_counter()
 
         out: List[Tuple[float, str, List[Tuple[str, float, float]]]] = []
@@ -230,8 +304,8 @@ class Engine:
                 break
         self.last_timing = {
             "lattice_ms": (t1 - t0) * 1000.0,
-            "beam_ms": (t2 - t1) * 1000.0,
-            "bert_ms": (t3 - t2) * 1000.0,
+            "beam_ms": (t2 - t1) * 1000.0 - getattr(self, "_fused_timings", 0.0),
+            "bert_ms": (t3 - t2) * 1000.0 + getattr(self, "_fused_timings", 0.0),
             "rerank_ms": (t4 - t3) * 1000.0,
             "total_ms": (t4 - t0) * 1000.0,
         }
@@ -276,7 +350,14 @@ class Engine:
             f"BERT    : {self.onnx_path or '(なし)'}",
             f"生成    : {self.gen}"
             + (f" (delta={self.delta})" if self.gen == "bigram" else "")
-            + f" / beam={self.beam} want={self.want}",
+            + f" / beam={self.beam} want={self.want} span<={self.span_len}",
+            f"方式    : {self.mode}"
+            + (
+                f" (center={self.center} bias={self.bias} k={self.k}"
+                f" dedup={self.dedup} lookahead={self.lookahead})"
+                if self.mode == "fused"
+                else ""
+            ),
             f"BERT重み: beta={self.beta}",
             f"ロード  : {self.load_ms:.0f}ms",
         ]
@@ -422,9 +503,7 @@ def cmd_repl(args: argparse.Namespace, engine: Engine) -> int:
                         changed = False
                     else:
                         preset = name
-                        engine.gen = PRESETS[name]["gen"]
-                        engine.delta = PRESETS[name]["delta"]
-                        engine.beta = PRESETS[name]["beta"]
+                        _apply_preset(engine, name)
                 elif cmd == "beta":
                     if val:
                         engine.beta = float(val)
@@ -716,6 +795,22 @@ def _common(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--no-bigram", action="store_true", help="bigram を使わない")
     parser.add_argument("--threads", type=int, default=4,
                         help="ONNX Runtime のスレッド数")
+    parser.add_argument(
+        "--mode", choices=["nbest", "fused"], default=None,
+        help="nbest: 従来の N-best 後段再ランク / fused: 全ラティス BERT 融合探索",
+    )
+    parser.add_argument("--center", choices=["none", "max", "mean"], default=None,
+                        help="融合時のスパン内基準（fused のみ）")
+    parser.add_argument("--bias", type=float, default=None,
+                        help="融合探索で生成を曲げる重み（fused のみ）")
+    parser.add_argument("--max-span-len", type=int, default=None,
+                        help="辞書スパンの上限（既定 24、端末現行は 16）")
+    parser.add_argument("--k", type=int, default=0,
+                        help="BERT に渡すスパン候補数（1..8、既定 8）")
+    parser.add_argument("--dedup", action="store_true",
+                        help="ビーム内の同一状態を再結合する")
+    parser.add_argument("--lookahead", action="store_true",
+                        help="後ろ向き Viterbi の Lookahead を使う")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -750,6 +845,21 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _apply_preset(engine: Engine, name: str) -> None:
+    """プリセットを Engine に反映する（旧 3 キーに加えて新キーも見る）。"""
+    p = PRESETS[name]
+    engine.gen = p["gen"]
+    engine.delta = p["delta"]
+    engine.beta = p["beta"]
+    engine.mode = p.get("mode", "nbest")
+    engine.center = p.get("center", "none")
+    engine.bias = p.get("bias", 0.0)
+    engine.span_len = p.get("span_len", lattice_v4.MAX_SPAN_LEN)
+    engine.k = p.get("k", lattice_v4.MAX_CANDIDATES)
+    engine.dedup = p.get("dedup", False)
+    engine.lookahead = p.get("lookahead", False)
+
+
 def _resolve(args: argparse.Namespace) -> Tuple[Dict[str, Any], Dict[str, str]]:
     preset = PRESETS[args.preset]
     cfg = {
@@ -758,6 +868,17 @@ def _resolve(args: argparse.Namespace) -> Tuple[Dict[str, Any], Dict[str, str]]:
         "beta": args.beta if args.beta is not None else preset["beta"],
         "beam": args.beam,
         "want": args.want,
+        "mode": args.mode or preset.get("mode", "nbest"),
+        "center": args.center or preset.get("center", "none"),
+        "bias": args.bias if args.bias is not None else preset.get("bias", 0.0),
+        "span_len": (
+            args.max_span_len
+            if args.max_span_len is not None
+            else preset.get("span_len", lattice_v4.MAX_SPAN_LEN)
+        ),
+        "k": args.k or preset.get("k", lattice_v4.MAX_CANDIDATES),
+        "dedup": bool(args.dedup or preset.get("dedup", False)),
+        "lookahead": bool(args.lookahead or preset.get("lookahead", False)),
     }
     paths = {
         "lexicon": _pick(args.lexicon, LEXICON_CANDIDATES, "辞書"),
@@ -812,6 +933,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         want=cfg["want"],
         threads=args.threads,
         use_bert=not args.no_bert and bool(paths["onnx"]),
+        mode=cfg["mode"],
+        center=cfg["center"],
+        bias=cfg["bias"],
+        span_len=cfg["span_len"],
+        k=cfg["k"],
+        dedup=cfg["dedup"],
+        lookahead=cfg["lookahead"],
     )
     if args.cmd == "convert":
         return cmd_convert(args, engine)
