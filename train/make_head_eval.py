@@ -80,7 +80,12 @@ def main() -> None:
     ap.add_argument("--limit-per-source", type=int, default=0, help="各ソースの上限（0=全件）")
     args = ap.parse_args()
 
-    lex = load_lexicon(args.lexicon, 8)
+    if args.lexicon.endswith(".ndict"):
+        from train.lattice_v4 import NdictLexicon
+
+        lex = NdictLexicon(args.lexicon, 8)
+    else:
+        lex = load_lexicon(args.lexicon, 8)
     rows = []
     counts = {"handmade": 0}
     for rec in HANDMADE:

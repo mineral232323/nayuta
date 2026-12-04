@@ -74,7 +74,12 @@ def main() -> None:
 
     from sudachipy import dictionary, tokenizer
 
-    lex: Lexicon = load_lexicon(args.lexicon, 8)
+    if args.lexicon.endswith(".ndict"):
+        from train.lattice_v4 import NdictLexicon
+
+        lex = NdictLexicon(args.lexicon, 8)
+    else:
+        lex: Lexicon = load_lexicon(args.lexicon, 8)
     tk = dictionary.Dictionary(dict="full").tokenizer()
     split_mode = tokenizer.Tokenizer.SplitMode.C
     pos_cache: Dict[str, Tuple[str, ...]] = {}

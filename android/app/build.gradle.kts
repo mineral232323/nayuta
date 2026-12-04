@@ -64,8 +64,8 @@ android {
         applicationId = "com.nayuta.ime"
         minSdk = 26
         targetSdk = 35
-        versionCode = 13
-        versionName = "0.2.12"
+        versionCode = 14
+        versionName = "0.2.13"
 
         // ONNX Runtime のネイティブライブラリを全 ABI 分入れると APK が膨らむため arm64 に絞る
         ndk {
@@ -140,4 +140,16 @@ dependencies {
 
     // キーボードのフリック入力を実機なしで検証する（View のレイアウト + MotionEvent）。
     testImplementation("org.robolectric:robolectric:4.14.1")
+
+    // 実モデル（assets/model/surface_reranker.onnx）を JVM の ONNX Runtime で実際に
+    // 推論して検証する（SurfaceRerankerModelTest）。Android 版 AAR のネイティブは
+    // 端末向け .so なので JVM では読めず、テスト用に JVM 版を使う。
+    testImplementation("com.microsoft.onnxruntime:onnxruntime:1.31.1")
 }
+
+// 単体テストのクラスパスからは Android 版 ONNX Runtime を外す（JVM 版と二重になるため）。
+configurations
+    .matching { it.name.endsWith("UnitTestCompileClasspath") || it.name.endsWith("UnitTestRuntimeClasspath") }
+    .configureEach {
+        exclude(group = "com.microsoft.onnxruntime", module = "onnxruntime-android")
+    }

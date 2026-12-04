@@ -15,6 +15,8 @@ import java.text.Normalizer
 class CharVocab private constructor(private val map: HashMap<String, Int>) {
 
     val size: Int = map.size
+    /** 埋め草 id（`[PAD]`）。バッチの短い行を埋めるのに使う。 */
+    val pad: Long = (map["[PAD]"] ?: 0).toLong()
     val unk: Long = (map["[UNK]"] ?: 0).toLong()
     val cls: Long = (map["[CLS]"] ?: 1).toLong()
     val sep: Long = (map["[SEP]"] ?: 2).toLong()

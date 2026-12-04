@@ -6,6 +6,7 @@ import com.nayuta.ime.converter.Converter
 import com.nayuta.ime.converter.Segment
 import com.nayuta.ime.converter.bert.BertScorer
 import com.nayuta.ime.converter.bert.OnlineLearner
+import com.nayuta.ime.converter.bert.SurfaceReranker
 
 /**
  * 単語ラティス + bigram 誘導ビーム + BERT 再ランクによるかな漢字変換。
@@ -59,6 +60,12 @@ class LatticeConverter(
 
     @Volatile
     private var bigramTried = false
+
+    @Volatile
+    private var surfaceReranker: SurfaceReranker? = null
+
+    @Volatile
+    private var surfaceTried = false
 
     private fun dictionary(): Dictionary {
         dict?.let { return it }
@@ -128,6 +135,18 @@ class LatticeConverter(
             bigram = BigramLM.getOrNull(appContext)
             bigramTried = true
             return bigram
+        }
+    }
+
+    /** 2 段目: 表記文リランカー（設定オフまたはモデル未配置なら null）。 */
+    private fun surfaceRerankerOrNull(): SurfaceReranker? {
+        if (!com.nayuta.ime.NayutaSettings.surfaceRerankEnabled) return null
+        if (surfaceTried) return surfaceReranker
+        synchronized(this) {
+            if (surfaceTried) return surfaceReranker
+            surfaceReranker = SurfaceReranker.loadOrNull(appContext)
+            surfaceTried = true
+            return surfaceReranker
         }
     }
 
@@ -257,13 +276,35 @@ class LatticeConverter(
             for (j in surfaces.indices) m[surfaces[j]] = lps[j]
             logp[key] = m
         }
-        return rerank(
+        val stage1 = rerankScored(
             paths = paths,
             logp = logp,
             lm = bigramOrNull()?.let { bigramCost(it) },
             beta = BETA,
             userCost = USER_COST,
         )
+        val sr = surfaceRerankerOrNull() ?: return stage1.map { it.second }
+        return try {
+            val t0 = System.currentTimeMillis()
+            val res = rerankBySurface(
+                scoredPaths = stage1,
+                topK = SURFACE_TOP_K,
+                marginThreshold = SURFACE_MARGIN_THRESHOLD,
+                gamma = sr.gamma,
+                userCost = USER_COST,
+            ) { surfaces -> sr.score(context, surfaces) }
+            if (res.triggered) {
+                Log.d(
+                    "NayutaSurface",
+                    "rerank triggered reading=$reading top=${res.paths.firstOrNull()?.joinToString("") { it.surface }} " +
+                        "elapsed=${System.currentTimeMillis() - t0}ms",
+                )
+            }
+            res.paths
+        } catch (e: Throwable) {
+            Log.e("NayutaSurface", "stage 2 rerank failed; using stage 1", e)
+            stage1.map { it.second }
+        }
     }
 
     /**
@@ -359,5 +400,15 @@ class LatticeConverter(
          * 再ランクでも bigram 連接コストに負けない（`rerank` が特別扱いする）。
          */
         private const val USER_COST = 0
+
+        /** 2 段目表記文リランカーで採点する上位候補数。 */
+        private const val SURFACE_TOP_K = 8
+
+        /**
+         * 2 段目の確信度ゲート閾値（1/100 nat 単位 = 3.0 nat）。
+         * 1 段目の 1 位と 2 位のコスト差がこの値以上なら 2 段目をスキップして省電力を保つ。
+         * Step 0 分析で発火率 ~55%・修正可能誤りカバー率 ~94〜96% のスイートスポット。
+         */
+        private const val SURFACE_MARGIN_THRESHOLD = 300
     }
 }

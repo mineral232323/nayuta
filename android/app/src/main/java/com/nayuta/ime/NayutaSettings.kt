@@ -14,6 +14,7 @@ object NayutaSettings {
     // ---- キー ----
     const val KEY_LIVE_DELAY = "live_delay_ms"
     const val KEY_ENGLISH = "english_convert"
+    const val KEY_SURFACE_RERANK = "surface_rerank"
     const val KEY_KEY_HEIGHT = "key_height"
     const val KEY_VIBRATE = "vibrate"
     const val KEY_THEME = "theme"
@@ -27,6 +28,7 @@ object NayutaSettings {
     // ---- 既定値 ----
     const val DEFAULT_LIVE_DELAY = 500
     const val DEFAULT_ENGLISH = true
+    const val DEFAULT_SURFACE_RERANK = true
     const val DEFAULT_KEY_HEIGHT = 2        // 0=小 / 1=中 / 2=大
     const val DEFAULT_VIBRATE = true
     const val DEFAULT_THEME = 0             // 0=システム / 1=ライト / 2=ダーク
@@ -76,6 +78,11 @@ object NayutaSettings {
     var englishEnabled: Boolean
         get() = p()?.getBoolean(KEY_ENGLISH, DEFAULT_ENGLISH) ?: DEFAULT_ENGLISH
         set(value) = p()?.edit()?.putBoolean(KEY_ENGLISH, value)?.apply() ?: Unit
+
+    /** 接戦時に 2 段目の表記文 AI リランカーを動かすか。 */
+    var surfaceRerankEnabled: Boolean
+        get() = p()?.getBoolean(KEY_SURFACE_RERANK, DEFAULT_SURFACE_RERANK) ?: DEFAULT_SURFACE_RERANK
+        set(value) = p()?.edit()?.putBoolean(KEY_SURFACE_RERANK, value)?.apply() ?: Unit
 
     /** キーの高さの段階（0=小 / 1=中 / 2=大）。 */
     var keyHeightIndex: Int
