@@ -10,6 +10,7 @@ import com.nayuta.ime.NayutaImeService
 import com.nayuta.ime.NayutaSettings
 import com.nayuta.ime.TestInputActivity
 import com.nayuta.ime.keyboard.FlickDirection
+import com.nayuta.ime.update.UpdateScheduler
 import java.io.ByteArrayOutputStream
 
 /**
@@ -427,6 +428,13 @@ class DebugApi(private val context: Context) {
                 "number_row" -> NayutaSettings.numberRowEnabled = value.asBool()
                     ?: throw DebugToolException("number_row は真偽値", code = "bad_argument")
 
+                "auto_update_check" -> {
+                    NayutaSettings.autoUpdateCheckEnabled = value.asBool()
+                        ?: throw DebugToolException("auto_update_check は真偽値", code = "bad_argument")
+                    // 設定画面を開かなくても定期ジョブの登録状態を合わせる。
+                    UpdateScheduler.sync(context)
+                }
+
                 else -> throw DebugToolException("unknown setting: $key", code = "bad_argument")
             }
         }
@@ -442,6 +450,7 @@ class DebugApi(private val context: Context) {
         "flick_hint" to NayutaSettings.flickHintMode,
         "flick_sensitivity" to NayutaSettings.flickSensitivityIndex,
         "number_row" to NayutaSettings.numberRowEnabled,
+        "auto_update_check" to NayutaSettings.autoUpdateCheckEnabled,
     )
 
     private fun wait(args: Json.Obj): Json.Obj {
