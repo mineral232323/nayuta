@@ -1,0 +1,24 @@
+{
+  "name": "英字の直接入力（変換を通さない）",
+  "description": "英字モードのタップが未確定の読みを積まず、エディタへ直接確定入力されること。",
+  "steps": [
+    {"set": {"live_delay_ms": 0, "auto_capitalize": false, "number_row": false}},
+    {"clear": true},
+    {"press": "ALPHABET_TOGGLE"},
+    {"expect": {"mode": "ALPHABET"}},
+    {"tap": "h"},
+    {"tap": "i"},
+    {"expect": {"state": "IDLE", "reading": ""}},
+    {"tap": "Space"},
+    {"tap": "y"},
+    {"tap": "o"},
+    {
+      "expect": {
+        "state": "IDLE",
+        "reading": "",
+        "segment_active": false,
+        "editor_contains": "hi yo"
+      }
+    }
+  ]
+}

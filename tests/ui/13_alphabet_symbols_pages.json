@@ -1,0 +1,23 @@
+{
+  "name": "記号 1 ページ目・2 ページ目の往復",
+  "description": "英字から 123（記号 1 ページ目）、=\\<（記号 2 ページ目）、123（1 ページ目）、ABC（英字）へ移動でき、記号が直接入力されること。",
+  "steps": [
+    {"set": {"live_delay_ms": 0, "auto_capitalize": false}},
+    {"clear": true},
+    {"press": "ALPHABET_TOGGLE"},
+    {"expect": {"mode": "ALPHABET"}},
+    {"tap": "123"},
+    {"expect": {"mode": "SYMBOL"}},
+    {"tap": "_"},
+    {"expect": {"editor_contains": "_"}},
+    {"tap": "=\\<"},
+    {"expect": {"mode": "SYMBOL_2"}},
+    {"tap": "="},
+    {"tap": "["},
+    {"expect": {"editor_contains": "_=["}},
+    {"tap": "123"},
+    {"expect": {"mode": "SYMBOL"}},
+    {"tap": "ABC"},
+    {"expect": {"mode": "ALPHABET"}}
+  ]
+}

@@ -1,0 +1,29 @@
+{
+  "name": "英字のダブルスペースとスワイプ",
+  "description": "スペース 2 回で「. 」が入り、スペースバーの左スワイプでカーソル移動、⌫ の左スワイプで直前の単語が削除されること。",
+  "steps": [
+    {
+      "set": {
+        "live_delay_ms": 0,
+        "auto_capitalize": false,
+        "double_space_period": true,
+        "space_swipe_cursor": true,
+        "delete_swipe_word": true,
+        "number_row": false
+      }
+    },
+    {"clear": true},
+    {"press": "ALPHABET_TOGGLE"},
+    {"expect": {"mode": "ALPHABET"}},
+    {"tap": "o"},
+    {"tap": "k"},
+    {"expect": {"state": "IDLE", "reading": ""}},
+    {"tap": "Space"},
+    {"tap": "Space"},
+    {"expect": {"state": "IDLE", "reading": "", "editor_contains": "ok. "}},
+    {"flick": "Space", "direction": "left", "distance_dp": 60},
+    {"expect": {"state": "IDLE", "reading": "", "editor_contains": "ok. "}},
+    {"flick": "⌫", "direction": "left", "distance_dp": 60},
+    {"expect": {"state": "IDLE", "reading": ""}}
+  ]
+}
