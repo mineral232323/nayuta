@@ -108,6 +108,28 @@ class AlphabetLayoutsTest {
     }
 
     @Test
+    fun `記号 1 ページ目の 2 段目は長押しで代替記号を出す`() {
+        val page1 = KeyboardLayouts.symbolPage1()
+
+        fun keyOf(label: String): FlickKey =
+            page1.rows[1].keys.filterIsInstance<FlickKey>().first { it.label == label }
+
+        assertEquals(listOf("¥", "€", "£", "¢"), keyOf("$").longPressPopup)
+        assertEquals(listOf("_", "~", "—"), keyOf("-").longPressPopup)
+        assertEquals(listOf("[", "{", "<"), keyOf("(").longPressPopup)
+        assertEquals(listOf("]", "}", ">"), keyOf(")").longPressPopup)
+
+        // 2 段目の並び順と通常キーの出力は変えない
+        assertEquals(
+            listOf("@", "#", "$", "_", "&", "-", "+", "(", ")", "/"),
+            page1.rows[1].keys.map { it.label },
+        )
+        page1.rows[1].keys.filterIsInstance<FlickKey>().forEach { key ->
+            assertEquals(key.label, key.center)
+        }
+    }
+
+    @Test
     fun `記号ページの下段は英字と同位相`() {
         val alphabet = KeyboardLayouts.alphabet().rows.last().keys.map { it.widthWeight }
         val page1 = KeyboardLayouts.symbolPage1().rows.last().keys.map { it.widthWeight }
@@ -336,6 +358,25 @@ class AlphabetLayoutsTest {
         layout.rows.forEach { row -> assertEquals(5, row.keys.size) }
         assertEquals(0.72f, layout.rows[0].keys[0].widthWeight, delta)
         assertEquals(0.72f, layout.rows[0].keys[4].widthWeight, delta)
+    }
+
+    @Test
+    fun `英字 12 キーのグループラベルは shift 状態に追従する`() {
+        val lower = KeyboardLayouts.alphabet(use12Key = true)
+        val lowerLabels = lower.allKeys().filterIsInstance<FlickKey>().map { it.label }
+        listOf("abc", "def", "ghi", "jkl", "mno", "pqrs", "tuv", "wxyz").forEach { label ->
+            assertTrue("小文字ラベル $label が無い", lowerLabels.contains(label))
+        }
+        assertTrue(lowerLabels.none { it == "ABC" })
+
+        for (shiftState in listOf(ShiftState.ON, ShiftState.CAPS_LOCK)) {
+            val shifted = KeyboardLayouts.alphabet(shiftState = shiftState, use12Key = true)
+            val upperLabels = shifted.allKeys().filterIsInstance<FlickKey>().map { it.label }
+            listOf("ABC", "DEF", "GHI", "JKL", "MNO", "PQRS", "TUV", "WXYZ").forEach { label ->
+                assertTrue("$shiftState で大文字ラベル $label が無い", upperLabels.contains(label))
+            }
+            assertTrue(upperLabels.none { it == "abc" })
+        }
     }
 
     // ---- 9. 既存かな配列の不変性 ----

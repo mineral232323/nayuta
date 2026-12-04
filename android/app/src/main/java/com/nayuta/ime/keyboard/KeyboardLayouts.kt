@@ -555,8 +555,9 @@ object KeyboardLayouts {
             down: Char? = null,
         ): FlickKey {
             fun text(c: Char): String = if (upper) c.uppercaseChar().toString() else c.toString()
+            // 入力前に大文字モードだと分かるよう、Shift ON / CapsLock 時はグループラベルも大文字にする
             return FlickKey(
-                label = label,
+                label = if (upper) label.uppercase() else label,
                 center = text(center),
                 left = left?.let(::text),
                 up = up?.let(::text),
@@ -689,7 +690,37 @@ object KeyboardLayouts {
     fun symbolPage1(editorContext: EditorContext = EditorContext()): KeyboardLayout {
         val rows = listOf(
             KeyboardRow("1234567890".map { symbolKey(it.toString()) }),
-            KeyboardRow("@#\$_&-+()/".map { symbolKey(it.toString()) }),
+            // 2 段目は 1 ページ目でしか出せない記号を長押しで補完する
+            KeyboardRow(
+                listOf(
+                    symbolKey("@"),
+                    symbolKey("#"),
+                    FlickKey(
+                        label = "$",
+                        center = "$",
+                        longPressPopup = listOf("¥", "€", "£", "¢"),
+                    ),
+                    symbolKey("_"),
+                    symbolKey("&"),
+                    FlickKey(
+                        label = "-",
+                        center = "-",
+                        longPressPopup = listOf("_", "~", "—"),
+                    ),
+                    symbolKey("+"),
+                    FlickKey(
+                        label = "(",
+                        center = "(",
+                        longPressPopup = listOf("[", "{", "<"),
+                    ),
+                    FlickKey(
+                        label = ")",
+                        center = ")",
+                        longPressPopup = listOf("]", "}", ">"),
+                    ),
+                    symbolKey("/"),
+                ),
+            ),
             KeyboardRow(
                 listOf(
                     FunctionKey(
