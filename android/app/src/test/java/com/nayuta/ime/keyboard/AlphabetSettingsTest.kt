@@ -155,7 +155,7 @@ class AlphabetSettingsTest {
     @Test
     fun `swipe は down move を steps 回 up を合成する`() {
         recordTouches()
-        val key = keyOf("空白")
+        val key = keyOf("Space")
 
         KeyboardDriver.swipe(view, key, dxPx = 60f, dyPx = 0f, steps = 4)
 
@@ -182,7 +182,7 @@ class AlphabetSettingsTest {
     @Test
     fun `swipe は steps が 0 でも move を 1 回は出す`() {
         recordTouches()
-        val key = keyOf("空白")
+        val key = keyOf("Space")
 
         KeyboardDriver.swipe(view, key, dxPx = -40f, dyPx = 20f, steps = 0)
 

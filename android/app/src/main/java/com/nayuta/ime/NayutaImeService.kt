@@ -15,21 +15,31 @@ import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.ExtractedTextRequest
 import android.view.inputmethod.InputConnection
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import com.nayuta.ime.converter.Converter
 import com.nayuta.ime.converter.Converters
 import com.nayuta.ime.converter.dict.UserDictionary
 import com.nayuta.ime.converter.dict.initialSegmentIndex
 import com.nayuta.ime.converter.dict.nextSegmentIndex
+import com.nayuta.ime.converter.english.EnglishWordPredictor
+import com.nayuta.ime.keyboard.AlphabetInputController
+import com.nayuta.ime.keyboard.AlphabetSettingsSnapshot
+import com.nayuta.ime.keyboard.AlphabetToolbarView
 import com.nayuta.ime.keyboard.CandidateView
+import com.nayuta.ime.keyboard.EditorContext
+import com.nayuta.ime.keyboard.EditorPort
 import com.nayuta.ime.keyboard.FlickDirection
 import com.nayuta.ime.keyboard.FlickKeyboardView
 import com.nayuta.ime.keyboard.KeyboardColors
+import com.nayuta.ime.keyboard.KeyboardLayout
 import com.nayuta.ime.keyboard.KeyboardLayouts
 import com.nayuta.ime.keyboard.KeyboardMode
 import com.nayuta.ime.keyboard.KanaMarks
+import com.nayuta.ime.keyboard.ShiftState
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import kotlin.math.abs
 
 /** 変換中の状態。 */
 private enum class ComposingState {
@@ -68,6 +78,24 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
     private var keyboardView: FlickKeyboardView? = null
     private var candidateView: CandidateView? = null
 
+    /** 候補とクイック記号ツールバーを重ねる上部バー（高さ 48dp）。 */
+    private var topBarContainer: FrameLayout? = null
+
+    /** 英字・記号モードで予測候補が無いときに出すクイック記号バー。 */
+    private var alphabetToolbarView: AlphabetToolbarView? = null
+
+    /**
+     * 英字直接入力の状態遷移（Shift / CapsLock / 自動大文字化 / 単語削除 /
+     * ダブルスペースピリオド）を閉じ込めたコントローラ。`onCreate` で作る。
+     */
+    private lateinit var alphabetController: AlphabetInputController
+
+    /** 英単語予測。辞書の読み込みが重いので初回の英字入力まで遅延させる。 */
+    private var englishPredictor: EnglishWordPredictor? = null
+
+    /** 現在表示中の英語予測候補（[CandidateView] に出しているものと同じ並び）。 */
+    private var englishCandidates: List<String> = emptyList()
+
     /** 未確定の読み（ひらがな）。 */
     private val reading = StringBuilder()
 
@@ -84,11 +112,6 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
 
     /** 入力が止まってから変換を発火するまでの待ち時間。 */
     private var liveJob: Runnable? = null
-
-    // ---- 訂正パネル ----
-
-    /** 英字の大文字入力モード（1 文字入力すると戻る）。 */
-    private var shiftOn = false
 
     // ---- 単語ごとの変換モード ----
     private var segMode = false
@@ -144,6 +167,9 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
                     NayutaSettings.KEY_DELETE_SWIPE_WORD,
                     NayutaSettings.KEY_ENGLISH_PREDICTION,
                     NayutaSettings.KEY_AUTO_SWITCH_INPUT_TYPE -> Unit
+                    // 上部バーの中身だけが変わるのでキーボードは作り直さない
+                    NayutaSettings.KEY_ALPHABET_TOOLBAR -> updateTopBar()
+                    NayutaSettings.KEY_ALPHABET_LAYOUT -> refreshKeyboardLayout()
                     else -> {
                         KeyboardColors.resolve(this)
                         setInputView(onCreateInputView())
@@ -160,7 +186,50 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         convertExecutor = Executors.newSingleThreadExecutor { runnable ->
             Thread(runnable, "nayuta-convert")
         }
+        alphabetController = AlphabetInputController(inputConnectionPort())
         com.nayuta.ime.debug.DebugHooks.attachService(this)
+    }
+
+    /**
+     * `InputConnection` を [EditorPort] に合わせる薄いアダプタ。
+     *
+     * 接続は入力欄の切り替えで差し替わるため、生成時に掴まず毎回
+     * [currentInputConnection] を引き直す。
+     */
+    private fun inputConnectionPort(): EditorPort = object : EditorPort {
+        override fun commitText(text: String) {
+            currentInputConnection?.commitText(text, 1)
+        }
+
+        override fun textBeforeCursor(count: Int): String =
+            currentInputConnection?.getTextBeforeCursor(count, 0)?.toString().orEmpty()
+
+        override fun textAfterCursor(count: Int): String =
+            currentInputConnection?.getTextAfterCursor(count, 0)?.toString().orEmpty()
+
+        override fun deleteBeforeCursor(count: Int) {
+            currentInputConnection?.deleteSurroundingText(count, 0)
+        }
+
+        override fun moveCursorHorizontal(steps: Int) {
+            val direction = if (steps < 0) FlickDirection.LEFT else FlickDirection.RIGHT
+            repeat(abs(steps)) { sendCursorKey(direction) }
+        }
+    }
+
+    /** 現在の設定から英字入力用の設定スナップショットを作る。 */
+    private fun currentAlphabetSettings(): AlphabetSettingsSnapshot = AlphabetSettingsSnapshot(
+        autoCapitalize = NayutaSettings.autoCapitalizeEnabled,
+        doubleSpacePeriod = NayutaSettings.doubleSpacePeriodEnabled,
+        autoSwitchInputType = NayutaSettings.autoSwitchInputTypeEnabled,
+    )
+
+    /** 英単語予測を初回利用時に読み込む（起動時間を増やさないための遅延生成）。 */
+    private fun getEnglishPredictor(): EnglishWordPredictor {
+        englishPredictor?.let { return it }
+        val loaded = EnglishWordPredictor.get(this)
+        englishPredictor = loaded
+        return loaded
     }
 
     override fun onDestroy() {
@@ -179,6 +248,10 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(KeyboardColors.keyboardBackground)
+            // QWERTY 最上段の押下バルーン・長押しポップアップは、キーボードの
+            // 上端より上（上部バーの帯）へはみ出して描く必要がある。
+            clipChildren = false
+            clipToPadding = false
         }
 
         // 端末によっては IME のウィンドウがナビゲーションバー（ジェスチャーバー）
@@ -201,13 +274,40 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         val candidates = CandidateView(this).apply {
             onCandidateSelected = { index, _ -> selectCandidate(index) }
         }
+        val toolbar = AlphabetToolbarView(this).apply {
+            onInsertText = { text -> onText(text) }
+            onCursorMove = { direction -> onSpaceSwipeCursor(if (direction == FlickDirection.LEFT) -1 else 1) }
+        }
         val keyboard = FlickKeyboardView(this).apply {
             listener = this@NayutaImeService
             setLayout(layoutFor(mode))
         }
 
+        // 候補バーとクイック記号バーは同じ 48dp の帯に重ねる。候補があるときは
+        // 候補、無いときはクイック記号バーを出し、どちらも無ければ帯ごと畳む。
+        val topBar = FrameLayout(this).apply {
+            clipChildren = false
+            clipToPadding = false
+            addView(
+                candidates,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                ),
+            )
+            addView(
+                toolbar,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                ),
+            )
+        }
+        toolbar.visibility = View.GONE
+        topBar.visibility = View.GONE
+
         root.addView(
-            candidates,
+            topBar,
             // Gboard のサジェスチョン行と同じ 48dp（Material の最小タップ領域）
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(48)),
         )
@@ -220,8 +320,11 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         )
 
         candidateView = candidates
+        alphabetToolbarView = toolbar
+        topBarContainer = topBar
         keyboardView = keyboard
         com.nayuta.ime.debug.DebugHooks.attachInputViews(keyboard, candidates)
+        updateTopBar()
         return root
     }
 
@@ -279,6 +382,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         if (KeyboardColors.resolve(this) == wasDark) return
         // テーマが変わったときだけ塗り直す
         candidateView?.applyTheme()
+        alphabetToolbarView?.applyTheme()
         keyboardView?.applyTheme()
         (keyboardView?.parent as? View)?.setBackgroundColor(KeyboardColors.keyboardBackground)
     }
@@ -286,7 +390,14 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
         resetComposing(finishComposing = true)
-        keyboardView?.setLayout(layoutFor(mode))
+        // 入力欄の種類（メール / URL / パスワード / 数値）からモードと自動大文字化を決める
+        val ctx = EditorContext.from(info)
+        mode = alphabetController.onStartInput(ctx, mode, currentAlphabetSettings())
+        alphabetToolbarView?.setFieldKind(ctx.fieldKind)
+        // 入力欄が変わったので押下中・ダブルタップ履歴を持ち越さない
+        keyboardView?.resetInputState()
+        refreshKeyboardLayout()
+        updateEnglishPredictions()
         // 表示のたびにインセットを取り直す（ウィンドウの高さが変わることがある）
         keyboardView?.rootView?.requestApplyInsets()
     }
@@ -345,10 +456,6 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
             }
         }
 
-        if (mode == KeyboardMode.ALPHABET && shiftOn) {
-            shiftOn = false
-            keyboardView?.setLayout(layoutFor(mode))
-        }
         candidates = emptyList()
         selectedIndex = 0
         livePreview = null
@@ -358,19 +465,32 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
     }
 
     /**
+     * 長押しポップアップで選ばれた文字列の入力。
+     *
+     * 英字・記号では通常の 1 文字入力と同じ扱い（自動大文字化・予測候補を更新する）。
+     */
+    override fun onPopupText(text: String) {
+        if (!mode.isDirectInput) {
+            onText(text)
+            return
+        }
+        commitDirectText(text)
+    }
+
+    /**
      * 直接入力モード（英字・記号）での 1 文字入力。
      *
      * 未確定の読みが残っていれば先に確定し、[text] をそのままコミットする。
-     * ライブ変換・候補表示は行わない。Shift は 1 文字入力で解除する。
+     * ライブ変換・候補表示は行わない。Shift・自動大文字化は
+     * [AlphabetInputController] が判断する。
      */
     private fun commitDirectText(text: String) {
         if (segMode) exitSegmentMode()
         if (state != ComposingState.IDLE || reading.isNotEmpty()) commitCurrent()
-        currentInputConnection?.commitText(text, 1)
-        if (shiftOn) {
-            shiftOn = false
-            keyboardView?.setLayout(layoutFor(mode))
+        if (alphabetController.onDirectText(text, currentAlphabetSettings())) {
+            refreshKeyboardLayout()
         }
+        updateEnglishPredictions()
     }
 
     /** 入力が 500ms 止まったら変換を走らせる（ライブ変換）。 */
@@ -424,6 +544,14 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
     }
 
     override fun onDelete() {
+        // 英字・記号のアイドル状態では、自動大文字化を見直しながら 1 文字消す
+        if (mode.isDirectInput && state == ComposingState.IDLE) {
+            if (alphabetController.onDirectDelete(currentAlphabetSettings())) {
+                refreshKeyboardLayout()
+            }
+            updateEnglishPredictions()
+            return
+        }
         if (segMode) exitSegmentMode()
         when (state) {
             ComposingState.CONVERTING -> {
@@ -477,10 +605,13 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
 
     override fun onSpace() {
         // 英字・記号では未確定の読みを確定してから半角スペースを直接入れる
-        // （文節変換モードには入らない）
+        // （文節変換モードには入らない）。2 回目のスペースは「. 」になる。
         if (mode.isDirectInput) {
             if (state != ComposingState.IDLE || reading.isNotEmpty()) commitCurrent()
-            insertText(spaceForMode())
+            if (alphabetController.onDirectSpace(currentAlphabetSettings())) {
+                refreshKeyboardLayout()
+            }
+            updateEnglishPredictions()
             return
         }
         if (segMode) {
@@ -644,6 +775,13 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
             ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
             ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER))
         }
+        // 改行後は新しい行の文頭なので、英字の自動大文字化を評価し直す
+        if (mode.isDirectInput) {
+            if (alphabetController.onAfterEnter(currentAlphabetSettings())) {
+                refreshKeyboardLayout()
+            }
+            updateEnglishPredictions()
+        }
     }
 
     // ------------------------------------------------------------------
@@ -734,6 +872,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         ic.setComposingText(sb, 1)
         val cur = segCands[segActive]
         candidateView?.submit(cur, segSel[segActive].coerceIn(0, cur.size - 1))
+        updateTopBar()
     }
 
     /** 選択中の語の長さ（区切り）を 1 文字単位で変える。 */
@@ -884,13 +1023,24 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         segActive = 0
     }
 
-    /** 現在のモードに応じたレイアウト。英数は Shift 状態を反映する。 */
-    private fun layoutFor(mode: KeyboardMode): com.nayuta.ime.keyboard.KeyboardLayout =
-        if (mode == KeyboardMode.ALPHABET) {
-            KeyboardLayouts.alphabet(shiftOn, NayutaSettings.numberRowEnabled)
-        } else {
-            KeyboardLayouts.forMode(mode)
-        }
+    /**
+     * 現在のモードに応じたレイアウト。
+     *
+     * 英字・記号は Shift 状態・数字行・入力欄の用途・12 キー設定を反映する
+     * （かな・数字テンキーは従来のフリック配列のまま）。
+     */
+    private fun layoutFor(mode: KeyboardMode): KeyboardLayout = KeyboardLayouts.forMode(
+        mode = mode,
+        shiftState = alphabetController.shiftState,
+        numberRow = NayutaSettings.numberRowEnabled,
+        editorContext = alphabetController.editorContext,
+        use12KeyAlphabet = NayutaSettings.alphabetLayoutMode == 1,
+    )
+
+    /** 現在のモード・Shift 状態でキーボードを作り直す。 */
+    private fun refreshKeyboardLayout() {
+        keyboardView?.setLayout(layoutFor(mode))
+    }
 
     /**
      * ダブルタップ（例: 、 → 。）。
@@ -907,9 +1057,45 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         onText(insert)
     }
 
+    /** Shift 単押し（1 文字だけ大文字 → もう一度で解除）。 */
     override fun onShift() {
-        shiftOn = !shiftOn
-        if (mode == KeyboardMode.ALPHABET) keyboardView?.setLayout(layoutFor(mode))
+        alphabetController.onShiftTap()
+        refreshKeyboardLayout()
+    }
+
+    /** Shift ダブルタップによる CapsLock の切り替え。 */
+    override fun onCapsLock() {
+        alphabetController.onCapsLockToggle()
+        refreshKeyboardLayout()
+    }
+
+    /** スペースバーの左右スワイプによるカーソル移動（負=左、正=右）。 */
+    override fun onSpaceSwipeCursor(steps: Int) {
+        if (!mode.isDirectInput) return
+        if (alphabetController.onSpaceSwipeCursor(steps, currentAlphabetSettings())) {
+            refreshKeyboardLayout()
+        }
+        updateEnglishPredictions()
+    }
+
+    /** `⌫` の左スワイプによる単語削除。 */
+    override fun onDeleteWord() {
+        if (!mode.isDirectInput) return
+        val result = alphabetController.onDeleteWord(currentAlphabetSettings())
+        if (result.layoutChanged) refreshKeyboardLayout()
+        updateEnglishPredictions()
+    }
+
+    /**
+     * 記号 1 ページ目 ⇄ 2 ページ目の切替。
+     *
+     * 記号ページ同士の往復では [AlphabetInputController.onUserModeChanged] を
+     * 呼ばない（呼ぶと Shift と「最後に選んだ英字/かな」が潰れるため）。
+     */
+    override fun onSymbolPage2Toggle() {
+        mode = if (mode == KeyboardMode.SYMBOL_2) KeyboardMode.SYMBOL else KeyboardMode.SYMBOL_2
+        refreshKeyboardLayout()
+        updateEnglishPredictions()
     }
 
     private fun toast(message: String) {
@@ -919,33 +1105,45 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
     override fun onNumberToggle() {
         if (state != ComposingState.IDLE) commitCurrent()
         mode = if (mode == KeyboardMode.NUMBER) KeyboardMode.KANA else KeyboardMode.NUMBER
-        keyboardView?.setLayout(layoutFor(mode))
+        applyUserMode()
     }
 
     /** 英字 → 数字・記号ページ。 */
     override fun onSymbolToggle() {
         if (state != ComposingState.IDLE) commitCurrent()
         mode = KeyboardMode.SYMBOL
-        keyboardView?.setLayout(layoutFor(mode))
+        applyUserMode()
     }
 
     /** 数字・記号ページ → 英字。 */
     override fun onAlphabetToggle() {
         if (state != ComposingState.IDLE) commitCurrent()
         mode = KeyboardMode.ALPHABET
-        keyboardView?.setLayout(layoutFor(mode))
+        applyUserMode()
     }
 
     override fun onKanaToggle() {
         if (state != ComposingState.IDLE) commitCurrent()
         mode = KeyboardMode.KANA
-        keyboardView?.setLayout(layoutFor(mode))
+        applyUserMode()
     }
 
     override fun onModeToggle() {
         if (state != ComposingState.IDLE) commitCurrent()
         mode = mode.toggled()
-        keyboardView?.setLayout(layoutFor(mode))
+        applyUserMode()
+    }
+
+    /**
+     * ユーザーが手動でモードを切り替えた後の共通処理。
+     *
+     * コントローラへ通知して Shift / 最後に選んだモードを整合させ、レイアウトと
+     * 予測候補を作り直す。
+     */
+    private fun applyUserMode() {
+        alphabetController.onUserModeChanged(mode, currentAlphabetSettings())
+        refreshKeyboardLayout()
+        updateEnglishPredictions()
     }
 
     // ------------------------------------------------------------------
@@ -986,6 +1184,21 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
     }
 
     private fun selectCandidate(index: Int) {
+        // 英字・記号: 予測候補のタップは、入力中の単語の置換＋学習
+        if (mode.isDirectInput && englishCandidates.isNotEmpty()) {
+            val chosen = englishCandidates.getOrNull(index) ?: return
+            alphabetController.replaceCurrentWord(
+                replacement = chosen,
+                appendSpace = true,
+                settings = currentAlphabetSettings(),
+            )
+            if (!alphabetController.editorContext.privateOrNoSuggestions) {
+                getEnglishPredictor().recordAccepted(chosen)
+            }
+            refreshKeyboardLayout()
+            updateEnglishPredictions()
+            return
+        }
         // 単語モード: 候補をタップしたら、その語を選んで次の語へ進む
         if (segMode) {
             if (segCands.isEmpty()) return
@@ -1060,6 +1273,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
                 }
             }
         }
+        updateTopBar()
     }
 
     /**
@@ -1092,6 +1306,97 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         if (finishComposing) {
             currentInputConnection?.finishComposingText()
         }
+    }
+
+    // ------------------------------------------------------------------
+    // 英単語予測と上部バー
+    // ------------------------------------------------------------------
+
+    /**
+     * 英語予測候補を作り直す。
+     *
+     * - かな/数字モード・予測オフ・パスワード等の欄では候補を出さない
+     * - カーソル直前に入力中の英単語があれば、その予測・簡易スペル補完を最大 5 件出す
+     *
+     * 候補が出せないときはクイック記号ツールバー（設定でオンなら）に切り替わる。
+     */
+    private fun updateEnglishPredictions() {
+        // かな/数字モードでは日本語の候補を消さない（英字用の候補だけ片付ける）
+        if (!mode.isDirectInput) {
+            if (englishCandidates.isNotEmpty()) {
+                englishCandidates = emptyList()
+                candidateView?.clear()
+            }
+            updateTopBar()
+            return
+        }
+        if (!NayutaSettings.englishPredictionEnabled ||
+            alphabetController.editorContext.privateOrNoSuggestions
+        ) {
+            englishCandidates = emptyList()
+            candidateView?.clear()
+            updateTopBar()
+            return
+        }
+        val word = alphabetController.currentWordBeforeCursor()
+        if (word == null) {
+            englishCandidates = emptyList()
+            candidateView?.clear()
+            updateTopBar()
+            return
+        }
+        val suggestions = getEnglishPredictor().suggest(word, limit = 5)
+        englishCandidates = suggestions
+        // 選択ハイライトは出さない（予測候補は変換候補ではないので -1）
+        candidateView?.submit(suggestions, -1)
+        updateTopBar()
+    }
+
+    /**
+     * 上部 48dp バーの表示を現在の状態へ合わせる。
+     *
+     * - かな・数字テンキー: 候補があれば候補バー、無ければ帯ごと畳む（従来と同じ）
+     * - 英字・記号: 予測候補 → 候補バー / 無ければクイック記号バー / それも無ければ畳む
+     *
+     * 帯を出しているときは [FlickKeyboardView.topOverflowAllowancePx] に 48dp を渡し、
+     * 最上段キーの長押しポップアップが帯へはみ出せるようにする。
+     */
+    private fun updateTopBar() {
+        val bar = topBarContainer ?: return
+        val candidatesView = candidateView ?: return
+        val toolbar = alphabetToolbarView
+        val hasEnglishCandidates = mode.isDirectInput && englishCandidates.isNotEmpty()
+        when {
+            !mode.isDirectInput -> {
+                toolbar?.visibility = View.GONE
+                val hasCandidates = candidateBarHasItems()
+                candidatesView.visibility = if (hasCandidates) View.VISIBLE else View.GONE
+                bar.visibility = if (hasCandidates) View.VISIBLE else View.GONE
+            }
+
+            hasEnglishCandidates -> {
+                candidatesView.visibility = View.VISIBLE
+                toolbar?.visibility = View.GONE
+                bar.visibility = View.VISIBLE
+            }
+
+            toolbar != null && NayutaSettings.alphabetToolbarEnabled -> {
+                candidatesView.visibility = View.GONE
+                toolbar.visibility = View.VISIBLE
+                bar.visibility = View.VISIBLE
+            }
+
+            else -> bar.visibility = View.GONE
+        }
+        keyboardView?.topOverflowAllowancePx =
+            if (bar.visibility == View.VISIBLE) dp(48).toFloat() else 0f
+    }
+
+    /** 候補バーに今まさに出ている候補があるか（[CandidateView] に問い合わせる代わりの判定）。 */
+    private fun candidateBarHasItems(): Boolean = if (segMode) {
+        segCands.getOrNull(segActive)?.isNotEmpty() == true
+    } else {
+        state == ComposingState.CONVERTING && candidates.isNotEmpty()
     }
 
     // ------------------------------------------------------------------
@@ -1221,7 +1526,9 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         "candidates" to candidates,
         "selected" to selectedIndex,
         "mode" to mode.name,
-        "shift" to shiftOn,
+        "shift" to (alphabetController.shiftState != ShiftState.OFF),
+        "shiftState" to alphabetController.shiftState.name,
+        "englishCandidates" to englishCandidates,
         "segment" to linkedMapOf(
             "active" to segMode,
             "reading" to segReading,

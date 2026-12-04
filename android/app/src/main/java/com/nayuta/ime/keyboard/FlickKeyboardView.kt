@@ -82,7 +82,83 @@ class FlickKeyboardView @JvmOverloads constructor(
     private var layout: KeyboardLayout = KeyboardLayouts.forMode(KeyboardMode.KANA)
 
     /** rows × cols の矩形。layout かサイズが変わったときだけ作り直す。 */
-    private val keyRects = mutableListOf<MutableList<RectF>>()
+    private var keyRects: List<List<RectF>> = emptyList()
+
+    /**
+     * 上部（親の候補バー帯）へはみ出して描いてよい高さ（px）。
+     *
+     * QWERTY の最上段キーの長押しポップアップ・押下バルーンは、キーボードの
+     * 上端より上に出る必要がある。親が 48dp の帯を見せているときだけ
+     * サービス側から `dp(48)` が入り、帯が無いときは 0 のままになる。
+     */
+    var topOverflowAllowancePx: Float = 0f
+
+    /** QWERTY の副作用（入力・振動・再描画・遅延処理）を View 側へ戻すための境界。 */
+    private val qwertyTouchHost = object : QwertyTouchHost {
+        override fun onEmitText(text: String) {
+            listener?.onText(text)
+        }
+
+        override fun onEmitPopupText(text: String) {
+            listener?.onPopupText(text)
+        }
+
+        override fun onEmitAction(action: KeyAction) {
+            dispatch(action)
+        }
+
+        override fun onSpaceSwipeCursor(steps: Int) {
+            listener?.onSpaceSwipeCursor(steps)
+        }
+
+        override fun onDeleteWord() {
+            listener?.onDeleteWord()
+        }
+
+        override fun onHaptic(isLight: Boolean) {
+            haptic(
+                if (isLight) {
+                    HapticFeedbackConstants.KEYBOARD_TAP
+                } else {
+                    HapticFeedbackConstants.VIRTUAL_KEY
+                },
+            )
+        }
+
+        override fun onInvalidate() {
+            invalidate()
+        }
+
+        override fun postDelayed(delayMs: Long, action: Runnable) {
+            repeatHandler.postDelayed(action, delayMs)
+        }
+
+        override fun removeCallbacks(action: Runnable) {
+            repeatHandler.removeCallbacks(action)
+        }
+
+        override val spaceSwipeCursorEnabled: Boolean
+            get() = com.nayuta.ime.NayutaSettings.spaceSwipeCursorEnabled
+
+        override val deleteSwipeWordEnabled: Boolean
+            get() = com.nayuta.ime.NayutaSettings.deleteSwipeWordEnabled
+
+        // 長押しポップアップの画面端クランプに必須。レイアウト前（幅 0）は
+        // クランプ無しとして扱う。
+        override val viewWidthPx: Float
+            get() = this@FlickKeyboardView.width.toFloat().takeIf { it > 0f }
+                ?: Float.POSITIVE_INFINITY
+    }
+
+    /** QWERTY / 記号のタッチ状態機械（[InputBehavior.FLICK] では使わない）。 */
+    private val qwertyTouchEngine =
+        QwertyTouchEngine(qwertyTouchHost, resources.displayMetrics.density)
+
+    /** QWERTY / 記号の描画（[InputBehavior.FLICK] では使わない）。 */
+    private val qwertyRenderer = QwertyKeyRenderer(
+        resources.displayMetrics.density,
+        resources.displayMetrics.scaledDensity,
+    )
 
     // ---- Material 3 のタイポグラフィ ----
     private val sans = Typeface.create("sans-serif", Typeface.NORMAL)
@@ -150,9 +226,28 @@ class FlickKeyboardView @JvmOverloads constructor(
     fun setLayout(layout: KeyboardLayout) {
         this.layout = layout
         clearPressed()
-        keyRects.clear()
+        // Shift タップのたびにレイアウトが作り直されるため、ここで CapsLock の
+        // ダブルタップ履歴を消してはいけない（1 回目のタップで履歴が消えて
+        // 2 回目がダブルタップにならない）。
+        qwertyTouchEngine.reset(clearDoubleTap = false)
+        // 幅・高さが決まっていれば、次の描画を待たずにキー矩形を作り直す
+        // （モード切替直後にデバッグ API の `nayuta keyboard` が空を返さないように）。
+        if (width > 0 && height > 0) rebuildRects(width, height) else keyRects = emptyList()
         requestLayout()
         invalidate()
+    }
+
+    /**
+     * 入力欄が切り替わったときの状態リセット。
+     *
+     * 押下中・ジェスチャー中の状態に加えて、Shift ダブルタップの履歴も破棄する
+     * （別の入力欄の 1 回目のタップと結び付いて勝手に CapsLock になるのを防ぐ）。
+     */
+    fun resetInputState() {
+        clearPressed()
+        repeatHandler.removeCallbacks(repeatDelete)
+        repeatStarted = false
+        qwertyTouchEngine.reset(clearDoubleTap = true)
     }
 
     /**
@@ -187,47 +282,28 @@ class FlickKeyboardView @JvmOverloads constructor(
         setMeasuredDimension(width, desiredHeight().toInt())
     }
 
-    private fun desiredHeight(): Float {
-        val rows = layout.rows
-        if (rows.isEmpty()) return dp(240f)
-        val unit = rowUnit * layout.heightScale
-        var total = edgePadding * 2
-        rows.forEach { total += unit * it.heightWeight }
-        total += rowGap * (rows.size - 1)
-        return total
-    }
+    private fun desiredHeight(): Float =
+        KeyboardLayoutCalculator.desiredHeightPx(
+            layout = layout,
+            rowUnitDp = com.nayuta.ime.NayutaSettings.rowUnitDp,
+            metrics = KeyboardMetrics.forBehavior(layout.inputBehavior),
+            density = resources.displayMetrics.density,
+        )
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         rebuildRects(w, h)
     }
 
+    /** 幅・高さからキー矩形を作り直す（計算は [KeyboardLayoutCalculator] に閉じている）。 */
     private fun rebuildRects(width: Int, height: Int) {
-        keyRects.clear()
-        if (width <= 0 || height <= 0) return
-        val rows = layout.rows
-        if (rows.isEmpty()) return
-        val totalWeight = rows.sumOf { it.heightWeight.toDouble() }.toFloat().coerceAtLeast(0.01f)
-        val usableHeight = height - 2 * edgePadding - rowGap * (rows.size - 1)
-        val unit = usableHeight / totalWeight
-        var y = edgePadding
-        rows.forEach { row ->
-            val columns = row.keys.size.coerceAtLeast(1)
-            val rowHeight = unit * row.heightWeight
-            val usableWidth = width - 2 * edgePadding - rowGap * (columns - 1)
-            val weightSum = row.keys.sumOf { it.widthWeight.toDouble() }.toFloat()
-                .coerceAtLeast(0.01f)
-            val unitWidth = usableWidth / weightSum
-            val rects = mutableListOf<RectF>()
-            var x = edgePadding
-            row.keys.forEach { key ->
-                val cellWidth = unitWidth * key.widthWeight
-                rects.add(RectF(x, y, x + cellWidth, y + rowHeight))
-                x += cellWidth + rowGap
-            }
-            keyRects.add(rects)
-            y += rowHeight + rowGap
-        }
+        keyRects = KeyboardLayoutCalculator.computeKeyRects(
+            widthPx = width,
+            heightPx = height,
+            layout = layout,
+            metrics = KeyboardMetrics.forBehavior(layout.inputBehavior),
+            density = resources.displayMetrics.density,
+        )
     }
 
     // ------------------------------------------------------------------
@@ -237,6 +313,20 @@ class FlickKeyboardView @JvmOverloads constructor(
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         if (keyRects.isEmpty()) rebuildRects(width, height)
+        // QWERTY / 記号は専用レンダラーに丸投げする（押下・ポップアップ・スワイプの
+        // 状態はタッチエンジンが持っている）。
+        if (layout.inputBehavior == InputBehavior.QWERTY) {
+            qwertyRenderer.draw(
+                canvas = canvas,
+                viewWidth = width,
+                layout = layout,
+                keyRects = keyRects,
+                touchState = qwertyTouchEngine.state,
+                metrics = KeyboardMetrics.QWERTY,
+                topOverflowAllowancePx = topOverflowAllowancePx,
+            )
+            return
+        }
         layout.rows.forEachIndexed { rowIndex, row ->
             row.keys.forEachIndexed { columnIndex, key ->
                 if (key is SpacerKey) return@forEachIndexed
@@ -254,11 +344,29 @@ class FlickKeyboardView @JvmOverloads constructor(
     }
 
     private fun drawKeyBackground(canvas: Canvas, rect: RectF, key: KeySpec, isPressedKey: Boolean) {
-        keyPaint.color = when {
-            key is FunctionKey && isPressedKey -> KeyboardColors.functionKeyPressed
-            key is FunctionKey -> KeyboardColors.functionKey
-            isPressedKey -> KeyboardColors.keyPressed
-            else -> KeyboardColors.key
+        keyPaint.color = when (key) {
+            is FunctionKey -> when (key.visualStyle) {
+                KeyVisualStyle.NORMAL ->
+                    if (isPressedKey) KeyboardColors.keyPressed else KeyboardColors.key
+
+                KeyVisualStyle.FUNCTION ->
+                    if (isPressedKey) {
+                        KeyboardColors.functionKeyPressed
+                    } else {
+                        KeyboardColors.functionKey
+                    }
+
+                KeyVisualStyle.ACCENT ->
+                    if (isPressedKey) KeyboardColors.accentKeyPressed else KeyboardColors.accentKey
+
+                KeyVisualStyle.ACTIVE ->
+                    if (isPressedKey) KeyboardColors.activeKeyPressed else KeyboardColors.activeKey
+
+                KeyVisualStyle.LOCKED ->
+                    if (isPressedKey) KeyboardColors.lockedKeyPressed else KeyboardColors.lockedKey
+            }
+
+            else -> if (isPressedKey) KeyboardColors.keyPressed else KeyboardColors.key
         }
         canvas.drawRoundRect(rect, keyCornerRadius, keyCornerRadius, keyPaint)
     }
@@ -307,7 +415,12 @@ class FlickKeyboardView @JvmOverloads constructor(
         isPressedKey: Boolean,
     ) {
         functionLabelPaint.textSize = sp(13.5f)
-        functionLabelPaint.color = KeyboardColors.keyText
+        functionLabelPaint.color = when (key.visualStyle) {
+            KeyVisualStyle.ACCENT -> KeyboardColors.accentKeyText
+            KeyVisualStyle.ACTIVE -> KeyboardColors.activeKeyText
+            KeyVisualStyle.LOCKED -> KeyboardColors.lockedKeyText
+            KeyVisualStyle.NORMAL, KeyVisualStyle.FUNCTION -> KeyboardColors.keyText
+        }
         canvas.drawText(
             key.label,
             rect.centerX(),
@@ -385,6 +498,11 @@ class FlickKeyboardView @JvmOverloads constructor(
     // ------------------------------------------------------------------
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        // QWERTY / 記号はマルチタッチ・スライド修正・長押しポップアップを持つ
+        // 専用エンジンへ委譲する（12 キーのフリック処理とは別物）。
+        if (layout.inputBehavior == InputBehavior.QWERTY) {
+            return handleQwertyTouchEvent(event)
+        }
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 val hit = hitTest(event.x, event.y) ?: return false
@@ -463,6 +581,91 @@ class FlickKeyboardView @JvmOverloads constructor(
         return true
     }
 
+    /**
+     * QWERTY / 記号のタッチ処理。
+     *
+     * `ACTION_MOVE` はアクティブなポインタが `index == 0` にいるとは限らないため、
+     * すべてのポインタについて [QwertyTouchEngine.onMove] を呼ぶ（エンジン側が
+     * 担当ポインタ以外を無視する）。
+     */
+    private fun handleQwertyTouchEvent(event: MotionEvent): Boolean {
+        if (keyRects.isEmpty()) rebuildRects(width, height)
+        val engine = qwertyTouchEngine
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                val index = event.actionIndex
+                return engine.onDown(
+                    pointerId = event.getPointerId(index),
+                    x = event.getX(index),
+                    y = event.getY(index),
+                    eventTimeMs = event.eventTime,
+                    layout = layout,
+                    keyRects = keyRects,
+                )
+            }
+
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                val index = event.actionIndex
+                return engine.onPointerDown(
+                    pointerId = event.getPointerId(index),
+                    x = event.getX(index),
+                    y = event.getY(index),
+                    eventTimeMs = event.eventTime,
+                    layout = layout,
+                    keyRects = keyRects,
+                )
+            }
+
+            MotionEvent.ACTION_MOVE -> {
+                var handled = false
+                for (i in 0 until event.pointerCount) {
+                    val moved = engine.onMove(
+                        pointerId = event.getPointerId(i),
+                        x = event.getX(i),
+                        y = event.getY(i),
+                        eventTimeMs = event.eventTime,
+                        layout = layout,
+                        keyRects = keyRects,
+                    )
+                    if (moved) handled = true
+                }
+                return handled
+            }
+
+            MotionEvent.ACTION_POINTER_UP -> {
+                val index = event.actionIndex
+                return engine.onPointerUp(
+                    pointerId = event.getPointerId(index),
+                    x = event.getX(index),
+                    y = event.getY(index),
+                    eventTimeMs = event.eventTime,
+                    layout = layout,
+                    keyRects = keyRects,
+                )
+            }
+
+            MotionEvent.ACTION_UP -> {
+                val index = event.actionIndex
+                val handled = engine.onUp(
+                    pointerId = event.getPointerId(index),
+                    x = event.getX(index),
+                    y = event.getY(index),
+                    eventTimeMs = event.eventTime,
+                    layout = layout,
+                    keyRects = keyRects,
+                )
+                performClick()
+                return handled
+            }
+
+            MotionEvent.ACTION_CANCEL -> {
+                engine.onCancel()
+                return true
+            }
+        }
+        return true
+    }
+
     private fun clearPressed() {
         if (pressedRow < 0 && pressedCol < 0) return
         pressedRow = -1
@@ -528,7 +731,8 @@ class FlickKeyboardView @JvmOverloads constructor(
             KeyAction.ALPHABET_TOGGLE -> listener?.onAlphabetToggle()
             KeyAction.CAPS_LOCK -> listener?.onCapsLock()
             KeyAction.SYMBOL_PAGE_2_TOGGLE -> listener?.onSymbolPage2Toggle()
-            // 英字 QWERTY ⇄ 12 キーの切替は Wave 2 で結線する。それまでは何もしない。
+            // 英字 QWERTY ⇄ 12 キーの切替は設定（`alphabet_layout`）で行うため、
+            // キーイベントからは何もしない。
             KeyAction.ALPHABET_LAYOUT_TOGGLE -> Unit
         }
     }
@@ -574,15 +778,6 @@ class FlickKeyboardView @JvmOverloads constructor(
     // 寸法・単位変換
     // ------------------------------------------------------------------
 
-    /** 1 行ぶんの基準高さ（heightWeight = 1 のとき）。 */
-    private val rowUnit: Float get() = dp(com.nayuta.ime.NayutaSettings.rowUnitDp)
-
-    /** キー間のすき間。Material の 4dp グリッド。 */
-    private val rowGap: Float get() = dp(4f)
-
-    /** キーボード外周の余白。 */
-    private val edgePadding: Float get() = dp(4f)
-
     /** キーの角丸。Material 3 の medium shape（12dp）に近い値。 */
     private val keyCornerRadius: Float get() = dp(10f)
 
@@ -603,6 +798,8 @@ class FlickKeyboardView @JvmOverloads constructor(
         // 連続削除が残らないようにする
         repeatHandler.removeCallbacks(repeatDelete)
         repeatStarted = false
+        // View が外れたら Shift ダブルタップの履歴も捨てる
+        qwertyTouchEngine.reset(clearDoubleTap = true)
         super.onDetachedFromWindow()
     }
 
