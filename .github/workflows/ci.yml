@@ -22,6 +22,7 @@ jobs:
       - name: Build environment + testDebugUnitTest + assembleDebug + lintDebug
         uses: ./.github/actions/setup-env
         with:
+          # testDebugUnitTest には Robolectric のキーボード UI テストも含まれる
           tasks: "testDebugUnitTest assembleDebug lintDebug"
           github-token: ${{ secrets.GITHUB_TOKEN }}
 

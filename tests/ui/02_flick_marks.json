@@ -1,0 +1,18 @@
+{
+  "name": "小゛キー（小文字・濁点・半濁点）",
+  "description": "Gboard 互換の 小゛ フリック。あ→ぁ / か→が / は→ぱ / つ→っ。",
+  "steps": [
+    {"set": {"live_delay_ms": 0}},
+    {"clear": true},
+    {"press": "KANA_TOGGLE"},
+    {"flick": "か", "direction": "center"},
+    {"flick": "小゛", "direction": "left"},
+    {"flick": "は", "direction": "center"},
+    {"flick": "小゛", "direction": "right"},
+    {"flick": "た", "direction": "up"},
+    {"flick": "小゛", "direction": "up"},
+    {"flick": "あ", "direction": "center"},
+    {"flick": "小゛", "direction": "center"},
+    {"expect": {"reading": "がぱっぁ"}}
+  ]
+}

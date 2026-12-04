@@ -1,0 +1,15 @@
+{
+  "name": "読みの中のカーソル移動",
+  "description": "入力中（COMPOSING）に ◀ を押しても確定せず、読みの中を移動すること。",
+  "steps": [
+    {"set": {"live_delay_ms": 0}},
+    {"clear": true},
+    {"press": "KANA_TOGGLE"},
+    {"set_reading": "あい"},
+    {"expect": {"cursor": 2, "state": "COMPOSING"}},
+    {"press": "CURSOR_LEFT"},
+    {"expect": {"cursor": 1, "state": "COMPOSING"}},
+    {"press": "CURSOR_LEFT"},
+    {"expect": {"cursor": 0, "state": "COMPOSING"}}
+  ]
+}

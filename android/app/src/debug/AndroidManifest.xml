@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  debug ビルド専用のマニフェスト。
+
+  アプリ全体の Application を差し替えて、端末内デバッグサーバを起動する。
+  release ビルドにはこのファイルは入らない（権限・通信の追加は一切ない）。
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <application android:name=".debug.NayutaDebugApplication" />
+</manifest>

@@ -1,0 +1,198 @@
+package com.nayuta.ime.keyboard
+
+import android.view.View
+import com.nayuta.ime.NayutaSettings
+import com.nayuta.ime.debug.KeyboardDriver
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+
+/**
+ * キーボードのフリック入力を、実機なしで通しで検証する。
+ *
+ * 実際に [FlickKeyboardView] をレイアウトし、[KeyboardDriver] が合成した
+ * `MotionEvent` を `dispatchTouchEvent` に流す。つまりデバッグ API の
+ * `nayuta flick` と同じ経路を通る。
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
+class FlickKeyboardViewTest {
+
+    private lateinit var view: FlickKeyboardView
+    private lateinit var listener: RecordingListener
+
+    @Before
+    fun setUp() {
+        val context = RuntimeEnvironment.getApplication()
+        NayutaSettings.init(context)
+        NayutaSettings.vibrate = false
+
+        listener = RecordingListener()
+        view = FlickKeyboardView(context)
+        view.setLayout(KeyboardLayouts.forMode(KeyboardMode.KANA))
+        // apply { } の中で `listener = listener` と書くと View 自身のプロパティを
+        // 自分に代入してしまうので、外から設定する。
+        view.listener = listener
+        view.measure(
+            View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(760, View.MeasureSpec.EXACTLY),
+        )
+        view.layout(0, 0, 1080, 760)
+    }
+
+    private fun flick(label: String, direction: FlickDirection, distanceDp: Double? = null) {
+        val key = KeyboardDriver.resolve(view, KeyboardDriver.Spec(label = label)).key
+        val density = view.resources.displayMetrics.density
+        val distancePx = when (distanceDp) {
+            null -> KeyboardDriver.defaultDistancePx(view)
+            0.0 -> 0f
+            else -> (distanceDp * density).toFloat()
+        }
+        KeyboardDriver.perform(view, key, direction, distancePx, holdMs = 0)
+    }
+
+    @Test
+    fun `keyboard is laid out with every kana key`() {
+        val keys = view.keyGeometry()
+        assertTrue(view.isReadyForInput())
+        assertNotNull(keys.firstOrNull { it.label == "か" })
+        assertNotNull(keys.firstOrNull { it.label == "小゛" })
+        assertNotNull(keys.firstOrNull { it.label == "変換" })
+        assertEquals(20, keys.size)
+    }
+
+    @Test
+    fun `flick down on か inputs こ`() {
+        flick("か", FlickDirection.DOWN)
+        assertEquals(listOf("text:こ"), listener.events)
+    }
+
+    @Test
+    fun `all five directions on か`() {
+        flick("か", FlickDirection.CENTER)
+        flick("か", FlickDirection.UP)
+        flick("か", FlickDirection.RIGHT)
+        flick("か", FlickDirection.LEFT)
+        flick("か", FlickDirection.DOWN)
+        assertEquals(
+            listOf("text:か", "text:く", "text:け", "text:き", "text:こ"),
+            listener.events,
+        )
+    }
+
+    @Test
+    fun `movement below the threshold stays a tap`() {
+        flick("か", FlickDirection.DOWN, distanceDp = 5.0)
+        assertEquals(listOf("text:か"), listener.events)
+    }
+
+    @Test
+    fun `movement above the threshold becomes a flick`() {
+        flick("か", FlickDirection.DOWN, distanceDp = 40.0)
+        assertEquals(listOf("text:こ"), listener.events)
+    }
+
+    @Test
+    fun `function key flick dispatches the action`() {
+        flick("小゛", FlickDirection.LEFT)
+        flick("小゛", FlickDirection.RIGHT)
+        flick("小゛", FlickDirection.UP)
+        assertEquals(listOf("dakuten", "handakuten", "small"), listener.events)
+    }
+
+    @Test
+    fun `double tap on punctuation removes the first character`() {
+        flick("、。", FlickDirection.CENTER)
+        flick("、。", FlickDirection.CENTER)
+        assertEquals(
+            listOf("text:、", "doubleTap:、>。"),
+            listener.events,
+        )
+    }
+
+    @Test
+    fun `labels are unique enough to resolve by name`() {
+        val resolution = KeyboardDriver.resolve(view, KeyboardDriver.Spec(label = "変換"))
+        assertEquals("変換", resolution.key.label)
+        assertTrue(resolution.matchCount >= 1)
+    }
+
+    /** 文字列入力だけを記録する簡易リスナー。 */
+    private class RecordingListener : FlickKeyboardView.Listener {
+        val events = mutableListOf<String>()
+
+        override fun onText(text: String) {
+            events += "text:$text"
+        }
+
+        override fun onDelete() {
+            events += "delete"
+        }
+
+        override fun onConvert() {
+            events += "convert"
+        }
+
+        override fun onSpace() {
+            events += "space"
+        }
+
+        override fun onModeToggle() {
+            events += "mode"
+        }
+
+        override fun onCursorMove(direction: FlickDirection) {
+            events += "cursor:${direction.name.lowercase()}"
+        }
+
+        override fun onEnter() {
+            events += "enter"
+        }
+
+        override fun onTransformPrevious() {
+            events += "transform"
+        }
+
+        override fun onSmallPrevious() {
+            events += "small"
+        }
+
+        override fun onDakutenPrevious() {
+            events += "dakuten"
+        }
+
+        override fun onHandakutenPrevious() {
+            events += "handakuten"
+        }
+
+        override fun onNumberToggle() {
+            events += "number"
+        }
+
+        override fun onKanaToggle() {
+            events += "kana"
+        }
+
+        override fun onDoubleTapText(removeLast: String, insert: String) {
+            events += "doubleTap:$removeLast>$insert"
+        }
+
+        override fun onShift() {
+            events += "shift"
+        }
+
+        override fun onSymbolToggle() {
+            events += "symbol"
+        }
+
+        override fun onAlphabetToggle() {
+            events += "alphabet"
+        }
+    }
+}

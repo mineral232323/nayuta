@@ -1,0 +1,15 @@
+{
+  "name": "かなフリックで こんにちは",
+  "description": "12 キーかなの基本フリック。キーの中心を実際にタッチして入力する。",
+  "steps": [
+    {"set": {"live_delay_ms": 0}},
+    {"clear": true},
+    {"press": "KANA_TOGGLE"},
+    {"flick": "か", "direction": "down"},
+    {"flick": "わ", "direction": "up"},
+    {"flick": "な", "direction": "left"},
+    {"flick": "た", "direction": "left"},
+    {"flick": "は", "direction": "center"},
+    {"expect": {"reading": "こんにちは", "state": "COMPOSING"}}
+  ]
+}

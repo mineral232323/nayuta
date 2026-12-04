@@ -1,0 +1,16 @@
+{
+  "name": "キーボードモードの切り替え",
+  "description": "あa と 数字 キーのタップで、かな / 英字 / 数字 を行き来できること。",
+  "steps": [
+    {"press": "KANA_TOGGLE"},
+    {"expect": {"mode": "KANA"}},
+    {"flick": "あa", "direction": "center"},
+    {"expect": {"mode": "ALPHABET"}},
+    {"flick": "あa", "direction": "center"},
+    {"expect": {"mode": "KANA"}},
+    {"flick": "数字", "direction": "center"},
+    {"expect": {"mode": "NUMBER"}},
+    {"flick": "あa", "direction": "center"},
+    {"expect": {"mode": "KANA"}}
+  ]
+}

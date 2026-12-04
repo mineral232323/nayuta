@@ -143,6 +143,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         convertExecutor = Executors.newSingleThreadExecutor { runnable ->
             Thread(runnable, "nayuta-convert")
         }
+        com.nayuta.ime.debug.DebugHooks.attachService(this)
     }
 
     override fun onDestroy() {
@@ -150,6 +151,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         convertExecutor = null
         uiHandler.removeCallbacksAndMessages(null)
         com.nayuta.ime.NayutaSettings.unregister(prefListener)
+        com.nayuta.ime.debug.DebugHooks.detachService(this)
         super.onDestroy()
     }
 
@@ -202,6 +204,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
 
         candidateView = candidates
         keyboardView = keyboard
+        com.nayuta.ime.debug.DebugHooks.attachInputViews(keyboard, candidates)
         return root
     }
 
@@ -1105,6 +1108,130 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
     private fun spaceForMode(): String = " "
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    // ------------------------------------------------------------------
+    // デバッグ API 用
+    //
+    // `app/src/debug` のローカルサーバからのみ呼ばれる。値の読み書きは
+    // すべてメインスレッド前提（サーバ側がメインスレッドへ marshal する）。
+    // release ビルドでは参照されない。
+    // ------------------------------------------------------------------
+
+    /** 現在の状態を JSON 化できる形で返す。 */
+    internal fun debugSnapshot(): Map<String, Any?> = linkedMapOf(
+        "state" to state.name,
+        "reading" to reading.toString(),
+        "cursor" to cursor,
+        "livePreview" to livePreview,
+        "candidates" to candidates,
+        "selected" to selectedIndex,
+        "mode" to mode.name,
+        "shift" to shiftOn,
+        "segment" to linkedMapOf(
+            "active" to segMode,
+            "reading" to segReading,
+            "bounds" to segBounds.toList(),
+            "candidates" to segCands.map { it.toList() },
+            "selected" to segSel.toList(),
+            "touched" to segTouched.toList(),
+            "index" to segActive,
+        ),
+        "editor" to debugEditorState(),
+    )
+
+    private fun debugEditorState(): Map<String, Any?> {
+        val ic = currentInputConnection
+        val info = currentInputEditorInfo
+        val extracted = try {
+            ic?.getExtractedText(ExtractedTextRequest(), 0)
+        } catch (e: Exception) {
+            android.util.Log.w("NayutaDebug", "getExtractedText failed", e)
+            null
+        }
+        return linkedMapOf(
+            "connected" to (ic != null),
+            "package" to info?.packageName,
+            "inputType" to info?.inputType,
+            "fieldId" to info?.fieldId,
+            "text" to extracted?.text?.toString(),
+            "selectionStart" to extracted?.selectionStart,
+            "selectionEnd" to extracted?.selectionEnd,
+            "startOffset" to extracted?.startOffset,
+        )
+    }
+
+    internal fun debugSelectCandidate(index: Int) = selectCandidate(index)
+
+    internal fun debugCommit() = commitCurrent()
+
+    /**
+     * 未確定の読みを破棄する（テストの初期化用）。
+     *
+     * `resetComposing(finishComposing = true)` は「確定」なので、テストの reset には
+     * 使えない。空の composing text を書いてから finish することで、エディタ側にも
+     * 読みを残さずに消す。
+     */
+    internal fun debugClear() {
+        val ic = currentInputConnection
+        resetComposing(finishComposing = false)
+        ic?.setComposingText("", 1)
+        ic?.finishComposingText()
+    }
+
+    /** 候補ストリップを出す変換（通常の「変換」キーは単語モードに入るため別）。 */
+    internal fun debugStartConversion() = startConversion()
+
+    /** 読みを丸ごと置き換える（テストのセットアップ用）。 */
+    internal fun debugSetReading(text: String) {
+        debugClear()
+        if (text.isEmpty()) return
+        reading.append(text)
+        cursor = text.length
+        state = ComposingState.COMPOSING
+        render()
+        scheduleLiveConversion()
+    }
+
+    /** 変換エンジン単体の実行（UI を介さない精度・速度の確認用）。 */
+    internal fun debugEngineConvert(readingText: String, context: String): Map<String, Any?> {
+        val engine = converter ?: return linkedMapOf(
+            "candidates" to emptyList<String>(),
+            "ms" to -1L,
+            "error" to "converter not initialized",
+        )
+        val start = android.os.SystemClock.uptimeMillis()
+        val result = try {
+            engine.convert(readingText, context)
+        } catch (e: Exception) {
+            android.util.Log.e("NayutaDebug", "engine convert failed", e)
+            emptyList()
+        }
+        return linkedMapOf(
+            "candidates" to result,
+            "ms" to (android.os.SystemClock.uptimeMillis() - start),
+        )
+    }
+
+    internal fun debugEngineSegments(readingText: String, context: String): Map<String, Any?> {
+        val engine = converter ?: return linkedMapOf(
+            "segments" to emptyList<Any?>(),
+            "ms" to -1L,
+            "error" to "converter not initialized",
+        )
+        val start = android.os.SystemClock.uptimeMillis()
+        val result = try {
+            engine.segments(readingText, context)
+        } catch (e: Exception) {
+            android.util.Log.e("NayutaDebug", "engine segments failed", e)
+            emptyList()
+        }
+        return linkedMapOf(
+            "segments" to result.map {
+                linkedMapOf("start" to it.start, "end" to it.end, "candidates" to it.candidates)
+            },
+            "ms" to (android.os.SystemClock.uptimeMillis() - start),
+        )
+    }
 
     private companion object {
         /** BERT に渡す文脈の最大文字数（設計書 §5.1: 直前 64 文字）。 */

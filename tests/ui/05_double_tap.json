@@ -1,0 +1,12 @@
+{
+  "name": "ダブルタップ（、。 → 。）",
+  "description": "同一キーの 2 回タップで別の文字になること。",
+  "steps": [
+    {"set": {"live_delay_ms": 0}},
+    {"clear": true},
+    {"press": "KANA_TOGGLE"},
+    {"wait": 350},
+    {"double_tap": "、。"},
+    {"expect": {"reading": "。"}}
+  ]
+}
