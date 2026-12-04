@@ -9,6 +9,68 @@ import java.io.FileNotFoundException
 import java.nio.LongBuffer
 
 /**
+ * バッチ入力に詰めた `input_ids` / `attention_mask`（行数・系列長は共通の矩形）。
+ *
+ * Android の `Context` を触らない純 Kotlin なので、JVM 単体テストからも直接組める。
+ */
+internal class EncodedSurfaceBatch(
+    val inputIds: LongArray,
+    val attentionMask: LongArray,
+    val batch: Int,
+    val seqLen: Int,
+)
+
+/**
+ * 候補表記列 [surfaces] を 1 回のバッチ入力へエンコードする。
+ *
+ * 1 行の形式は `[CLS] context(末尾最大 [maxCtx] 文字) [SEP] surface(先頭最大 [maxSurf] 文字) [SEP]`。
+ * 系列長は最長行に合わせ、短い行は [pad] で埋めて `attention_mask` を 0 にする。
+ *
+ * @param encodeText 文字列 → id 列の変換（本番は [CharVocab.encode]）。
+ */
+internal fun encodeSurfaceBatch(
+    context: String,
+    surfaces: List<String>,
+    maxCtx: Int,
+    maxSurf: Int,
+    cls: Long,
+    sep: Long,
+    pad: Long,
+    encodeText: (String) -> LongArray,
+): EncodedSurfaceBatch {
+    val ctxIds = if (context.isEmpty()) LongArray(0) else encodeText(context.takeLast(maxCtx))
+    val encoded = ArrayList<LongArray>(surfaces.size)
+    var maxLen = 1
+    for (surf in surfaces) {
+        val surfIds = encodeText(surf.take(maxSurf))
+        val seq = LongArray(1 + ctxIds.size + 1 + surfIds.size + 1)
+        var p = 0
+        seq[p++] = cls
+        ctxIds.copyInto(seq, p)
+        p += ctxIds.size
+        seq[p++] = sep
+        surfIds.copyInto(seq, p)
+        p += surfIds.size
+        seq[p] = sep
+        encoded.add(seq)
+        if (seq.size > maxLen) maxLen = seq.size
+    }
+
+    val batch = encoded.size
+    val inputIds = LongArray(batch * maxLen) { pad }
+    val attentionMask = LongArray(batch * maxLen)
+    for (i in 0 until batch) {
+        val seq = encoded[i]
+        val base = i * maxLen
+        seq.copyInto(inputIds, base)
+        for (t in seq.indices) {
+            attentionMask[base + t] = 1L
+        }
+    }
+    return EncodedSurfaceBatch(inputIds, attentionMask, batch, maxLen)
+}
+
+/**
  * Phase 1: 非自己回帰（1 パス / BERT 系）表記文リランカーの端末推論。
  *
  * 1 段目（単語ラティス + bigram + 読みベース [BertScorer]）が出した上位候補の
@@ -42,38 +104,21 @@ class SurfaceReranker private constructor(
     fun score(context: String, surfaces: List<String>): FloatArray {
         if (surfaces.isEmpty()) return FloatArray(0)
 
-        val ctx = context.takeLast(maxCtx)
-        val ctxIds = if (ctx.isEmpty()) LongArray(0) else vocab.encode(ctx)
-        val encoded = ArrayList<LongArray>(surfaces.size)
-        var maxLen = 1
-        for (surf in surfaces) {
-            val surfIds = vocab.encode(surf.take(MAX_SURF))
-            val seq = LongArray(1 + ctxIds.size + 1 + surfIds.size + 1)
-            var p = 0
-            seq[p++] = vocab.cls
-            ctxIds.copyInto(seq, p)
-            p += ctxIds.size
-            seq[p++] = vocab.sep
-            surfIds.copyInto(seq, p)
-            p += surfIds.size
-            seq[p] = vocab.sep
-            encoded.add(seq)
-            if (seq.size > maxLen) maxLen = seq.size
-        }
+        val batchIn = encodeSurfaceBatch(
+            context = context,
+            surfaces = surfaces,
+            maxCtx = maxCtx,
+            maxSurf = MAX_SURF,
+            cls = vocab.cls,
+            sep = vocab.sep,
+            pad = vocab.pad,
+            encodeText = vocab::encode,
+        )
+        val batch = batchIn.batch
+        val inputIds = batchIn.inputIds
+        val attentionMask = batchIn.attentionMask
 
-        val batch = encoded.size
-        val inputIds = LongArray(batch * maxLen) { vocab.pad }
-        val attentionMask = LongArray(batch * maxLen)
-        for (i in 0 until batch) {
-            val seq = encoded[i]
-            val base = i * maxLen
-            seq.copyInto(inputIds, base)
-            for (t in seq.indices) {
-                attentionMask[base + t] = 1L
-            }
-        }
-
-        val shape = longArrayOf(batch.toLong(), maxLen.toLong())
+        val shape = longArrayOf(batch.toLong(), batchIn.seqLen.toLong())
         val idsTensor = OnnxTensor.createTensor(env, LongBuffer.wrap(inputIds), shape)
         val maskTensor = OnnxTensor.createTensor(env, LongBuffer.wrap(attentionMask), shape)
         val inputs = mapOf(

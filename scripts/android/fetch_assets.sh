@@ -129,6 +129,48 @@ if [[ "${NAYUTA_V3_SCORER:-1}" == 1 ]]; then
 fi
 
 # ---------------------------------------------------------------------------
+# 2 段目 表記文リランカー overlay（GitHub: Mineral232323/nayuta-assets）
+#
+# Phase 1 の非自己回帰リランカー（v2 生徒 pretrained-1l, int8 14.78MB）を
+# 取得して model/surface_reranker.onnx を置く。ダウンロードに成功したときは
+# 必ず sha256 を検証し、不一致なら失敗させる。
+#
+# まだ nayuta-assets に未公開の間も CI を落とさないよう、取得失敗時の既定は
+# 「warning を出して 2 段目なしで続行」（NAYUTA_SURFACE_REQUIRED=1 でエラー終了）。
+#
+#   無効化:   NAYUTA_SURFACE_RERANKER=0
+#   必須化:   NAYUTA_SURFACE_REQUIRED=1
+#   差し替え: NAYUTA_SURFACE_REPO / NAYUTA_SURFACE_TAG / NAYUTA_SURFACE_SHA256
+# ---------------------------------------------------------------------------
+if [[ "${NAYUTA_SURFACE_RERANKER:-1}" == 1 ]]; then
+    surf_repo="${NAYUTA_SURFACE_REPO:-Mineral232323/nayuta-assets}"
+    surf_tag="${NAYUTA_SURFACE_TAG:-model-surface-v2-1l}"
+    surf_url="https://github.com/$surf_repo/releases/download/$surf_tag/surface_reranker.onnx"
+    surf_sha="${NAYUTA_SURFACE_SHA256:-c8797670fc7a954acd534971a984eb7dba30ce8af018c2177878ed69239a136e}"
+
+    echo "==> 2 段目 表記文リランカーを取得中: $surf_url"
+    mkdir -p "$ASSET_DIR/model"
+    if fetch_url "$ASSET_DIR/model/surface_reranker.onnx" "$surf_url"; then
+        actual_sha="$(hash_file "$ASSET_DIR/model/surface_reranker.onnx")"
+        if [[ -n "$surf_sha" && "$actual_sha" != "$surf_sha" ]]; then
+            echo "error: surface_reranker.onnx の sha256 が一致しません" >&2
+            echo "       expected: $surf_sha" >&2
+            echo "       got:      $actual_sha" >&2
+            exit 1
+        fi
+        echo "    surface_reranker.onnx sha256=$actual_sha"
+    else
+        # 途中まで書かれたファイルを残すと次回のビルドで壊れた ONNX を同梱してしまう
+        rm -f "$ASSET_DIR/model/surface_reranker.onnx"
+        if [[ "${NAYUTA_SURFACE_REQUIRED:-0}" == 1 ]]; then
+            echo "error: surface_reranker.onnx の取得に失敗しました" >&2
+            exit 1
+        fi
+        echo "warning: surface_reranker.onnx を取得できませんでした（2 段目なしで続行）" >&2
+    fi
+fi
+
+# ---------------------------------------------------------------------------
 # v3 辞書 / bigram overlay（GitHub: Mineral232323/nayuta-assets の v3 リリース）
 #
 # 前回リリースの APK に入っている dict/ は旧世代（22万語辞書 / 10万語 bigram）。
