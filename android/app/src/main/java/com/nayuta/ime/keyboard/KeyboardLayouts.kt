@@ -184,11 +184,12 @@ object KeyboardLayouts {
 
     // ---------------- 数字テンキー ----------------
 
-    /** 数字テンキーの補助列は 0.5 キー幅（数字を広く取る）。 */
-    private const val NUM_AUX = 0.5f
-
+    /**
+     * 数字テンキーの補助列もかな 12 キーと同じ [AUX] 幅に揃える（#18）。
+     * パレットを切り替えても 5 列 × 4 行すべてのキー位置・サイズが動かない。
+     */
     private fun numAux(label: String, action: KeyAction): FunctionKey =
-        FunctionKey(label = label, action = action, widthWeight = NUM_AUX)
+        FunctionKey(label = label, action = action, widthWeight = AUX)
 
     private fun digit(label: String): FlickKey = FlickKey(label = label, center = label)
 
@@ -205,35 +206,33 @@ object KeyboardLayouts {
         ),
         KeyboardRow(
             listOf(
-                cursorKey("◀", KeyAction.CURSOR_LEFT, NUM_AUX),
+                cursorKey("◀", KeyAction.CURSOR_LEFT, AUX),
                 digit("4"),
                 digit("5"),
                 digit("6"),
-                cursorKey("▶", KeyAction.CURSOR_RIGHT, NUM_AUX),
+                cursorKey("▶", KeyAction.CURSOR_RIGHT, AUX),
             ),
         ),
         KeyboardRow(
             listOf(
-                // ピリオドは 0.5 キー
                 FlickKey(
                     label = ".",
                     center = ".",
                     up = "-",
                     left = "/",
                     down = ":",
-                    widthWeight = NUM_AUX,
+                    widthWeight = AUX,
                 ),
                 digit("7"),
                 digit("8"),
                 digit("9"),
-                // カンマも 0.5 キー
                 FlickKey(
                     label = ",",
                     center = ",",
                     up = "+",
                     left = "=",
                     down = "\\",
-                    widthWeight = NUM_AUX,
+                    widthWeight = AUX,
                 ),
             ),
         ),
@@ -244,7 +243,7 @@ object KeyboardLayouts {
                     center = "ー",
                     up = "〜",
                     right = "…",
-                    widthWeight = NUM_AUX,
+                    widthWeight = AUX,
                 ),
                 // かっこ。タップで「（」、上フリックで「）」
                 FlickKey(
