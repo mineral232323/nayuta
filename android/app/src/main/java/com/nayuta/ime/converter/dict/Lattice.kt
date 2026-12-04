@@ -418,3 +418,171 @@ internal fun rerankBySurface(
     for (i in k until unique.size) out.add(unique[i].third)
     return SurfaceRerankResult(out, triggered = true)
 }
+
+// ----------------------------------------------------------------------
+// 単語ごとの変換モード（候補列の組み立て・曖昧さの評価・巡回ナビゲーション）
+// ----------------------------------------------------------------------
+
+/**
+ * 辞書候補を**辞書コスト昇順**に並べ直す。
+ *
+ * `lexicon.ndict` は同一読み内のエントリを Unicode 順で持っており、コスト順ではない
+ * （例: `くうこう` の 0 番目が `空孔`、`ちゃくりく` の 0 番目が `ちゃく陸`）。
+ * 並べ直さずに候補欄へ出すと「変換」を押した瞬間に誤変換へ飛ぶので、必ず通す。
+ *
+ * 同コストのときは安定ソートなので `.ndict` の並び（Unicode 順）が保たれる。
+ */
+internal fun sortCandidatesByCost(cands: List<ArcCandidate>): List<ArcCandidate> =
+    cands.sortedBy { it.cost }
+
+/** ひらがなをカタカナにする（長音などはそのまま）。 */
+internal fun hira2kata(s: String): String = buildString {
+    for (ch in s) {
+        val o = ch.code
+        append(if (o in 0x3041..0x3096) (o + 0x60).toChar() else ch)
+    }
+}
+
+/**
+ * 単語 1 語分の表記候補を組む（[LatticeConverter.segments] と [LatticeConverter.candidatesFor] 用）。
+ *
+ * **0 番目は必ず [chosenSurface]**（＝ライブ変換が採用した表記）。これが単語モードで
+ * 「変換を押した瞬間に文が崩れる」バグの根本対策になる。
+ *
+ * 2 番目以降は ユーザー辞書 → 英語 → スパン候補（BERT `logP` 降順、スコア無しは
+ * 辞書コスト昇順） → カタカナ → ひらがな の順で、重複は除く。
+ *
+ * @param spanCandidates 同一スパンの辞書候補（未ソートでよい。ここで並べ直す）
+ * @param logp 1 段目 BERT の `log_softmax` 済み対数確率（候補が採点対象に無ければ null）
+ */
+internal fun buildSegmentCandidates(
+    chosenSurface: String,
+    userCandidates: List<String>,
+    englishCandidate: String?,
+    spanCandidates: List<ArcCandidate>,
+    logp: Map<String, Float>?,
+    reading: String,
+): List<String> {
+    val out = LinkedHashSet<String>()
+    if (chosenSurface.isNotEmpty()) out.add(chosenSurface)
+    for (u in userCandidates) if (u.isNotEmpty()) out.add(u)
+    englishCandidate?.let { if (it.isNotEmpty()) out.add(it) }
+
+    // BERT の logP が高い順。採点対象外（スコア無し）は最も低い扱いにして、
+    // 同じ「スコア無し」同士は辞書コストの安い順に並べる。
+    val ordered = spanCandidates
+        .filter { it.surface.isNotEmpty() }
+        .sortedWith(
+            compareByDescending<ArcCandidate> { logp?.get(it.surface) ?: Float.NEGATIVE_INFINITY }
+                .thenBy { it.cost },
+        )
+    for (c in ordered) out.add(c.surface)
+
+    out.add(hira2kata(reading))
+    out.add(reading)
+    return out.toList()
+}
+
+/** 曖昧とみなす統合スコア差の閾値（nat）。 */
+internal const val AMBIGUITY_MARGIN = 2.5f
+
+/**
+ * 1 語が「曖昧（誤変換の可能性がある）」かを判定する。
+ *
+ * 統合スコアは `score(c) = -(c.cost / 100) + beta * logp(c)`（`logp` が無ければ辞書コストのみ）。
+ * `chosen`（採用表記）と「それ以外の最良候補」の差 `margin` が [marginThreshold] 未満なら
+ * 接戦とみなして曖昧とする。
+ *
+ * 戻り値は `(ambiguous, ambiguityScore)` で、`ambiguityScore = -margin`
+ * （接戦・逆転に近いほど大きい）。除外条件に当てはまる語は
+ * `ambiguous = false`, `ambiguityScore = -Infinity`（フォールバック先比較で絶対に選ばれない）。
+ *
+ * 除外条件:
+ * * ユーザー辞書弧（`chosenCost == userCost`）— 利用者の登録は常に正
+ * * 同一スパンの候補が 1 個以下 — 迷いようがない
+ * * 1 文字のひらがな（助詞 `は/の/に/を/が` 等）— 候補を出しても邪魔なだけ
+ */
+internal fun evaluateSegmentAmbiguity(
+    chosenSurface: String,
+    chosenCost: Int,
+    userCost: Int,
+    spanCandidates: List<ArcCandidate>,
+    logp: Map<String, Float>?,
+    beta: Float,
+    marginThreshold: Float = AMBIGUITY_MARGIN,
+): Pair<Boolean, Float> {
+    if (chosenCost == userCost) return false to Float.NEGATIVE_INFINITY
+
+    val distinct = ArrayList<String>(spanCandidates.size)
+    for (c in spanCandidates) if (c.surface !in distinct) distinct.add(c.surface)
+    if (distinct.size <= 1) return false to Float.NEGATIVE_INFINITY
+
+    if (chosenSurface.length == 1 && chosenSurface[0] in '\u3041'..'\u3096') {
+        return false to Float.NEGATIVE_INFINITY
+    }
+
+    fun score(surface: String): Float {
+        val cost = spanCandidates.firstOrNull { it.surface == surface }?.cost ?: chosenCost
+        val base = -(cost / 100f)
+        val lp = logp?.get(surface) ?: return base
+        return base + beta * lp
+    }
+
+    val chosenScore = score(chosenSurface)
+    var altScore = Float.NEGATIVE_INFINITY
+    for (s in distinct) {
+        if (s == chosenSurface) continue
+        val sc = score(s)
+        if (sc > altScore) altScore = sc
+    }
+    if (altScore == Float.NEGATIVE_INFINITY) return false to Float.NEGATIVE_INFINITY
+
+    val margin = chosenScore - altScore
+    return (margin < marginThreshold) to -margin
+}
+
+/**
+ * 単語モードに入ったときの最初の選択位置。
+ *
+ * ベータ OFF は従来どおり先頭（0）。ベータ ON は**最初の曖昧な語**へ飛び、
+ * 曖昧な語が 1 つも無ければ [scores] が最大の語（すべて `-Infinity` なら 0）に置く。
+ */
+internal fun initialSegmentIndex(
+    ambiguous: List<Boolean>,
+    scores: List<Float>,
+    betaEnabled: Boolean,
+): Int {
+    if (!betaEnabled || ambiguous.isEmpty()) return 0
+    val first = ambiguous.indexOfFirst { it }
+    if (first >= 0) return first
+    var best = 0
+    var bestScore = Float.NEGATIVE_INFINITY
+    for (i in scores.indices) {
+        if (i >= ambiguous.size) break
+        if (scores[i] > bestScore) {
+            bestScore = scores[i]
+            best = i
+        }
+    }
+    return best
+}
+
+/**
+ * 確定したときの次の選択位置。`null` は「もう後ろに曖昧な語が無い＝全文確定」。
+ *
+ * ベータ OFF は従来どおり 1 語ずつ後ろへ進む。ベータ ON は次の曖昧な語だけを巡回する
+ * （自信のある語は飛ばすので、確定キーだけで曖昧な語だけを直していける）。
+ */
+internal fun nextSegmentIndex(
+    current: Int,
+    ambiguous: List<Boolean>,
+    betaEnabled: Boolean,
+): Int? {
+    if (!betaEnabled) return if (current < ambiguous.size - 1) current + 1 else null
+    var i = current + 1
+    while (i < ambiguous.size) {
+        if (ambiguous[i]) return i
+        i++
+    }
+    return null
+}
