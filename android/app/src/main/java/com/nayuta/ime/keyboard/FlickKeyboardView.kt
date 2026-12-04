@@ -55,6 +55,26 @@ class FlickKeyboardView @JvmOverloads constructor(
         fun onShift()
         fun onSymbolToggle()
         fun onAlphabetToggle()
+
+        /**
+         * Shift ダブルタップで CapsLock を切り替えた。
+         * 既定は何もしない（Wave 1 以降でサービス側が実装する）。
+         */
+        fun onCapsLock() {}
+
+        /** 記号 1 ページ目 ⇄ 2 ページ目の切替。 */
+        fun onSymbolPage2Toggle() {}
+
+        /** スペースバーの左右スワイプによるカーソル移動（負=左、正=右）。 */
+        fun onSpaceSwipeCursor(steps: Int) {}
+
+        /** Backspace 左スワイプによる単語削除。 */
+        fun onDeleteWord() {}
+
+        /** 長押しポップアップで選ばれた文字列の入力。既定では [onText] にフォールバック。 */
+        fun onPopupText(text: String) {
+            onText(text)
+        }
     }
 
     var listener: Listener? = null
@@ -506,6 +526,10 @@ class FlickKeyboardView @JvmOverloads constructor(
             KeyAction.SHIFT -> listener?.onShift()
             KeyAction.SYMBOL_TOGGLE -> listener?.onSymbolToggle()
             KeyAction.ALPHABET_TOGGLE -> listener?.onAlphabetToggle()
+            KeyAction.CAPS_LOCK -> listener?.onCapsLock()
+            KeyAction.SYMBOL_PAGE_2_TOGGLE -> listener?.onSymbolPage2Toggle()
+            // 英字 QWERTY ⇄ 12 キーの切替は Wave 2 で結線する。それまでは何もしない。
+            KeyAction.ALPHABET_LAYOUT_TOGGLE -> Unit
         }
     }
 

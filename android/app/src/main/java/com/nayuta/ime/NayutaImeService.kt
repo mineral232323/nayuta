@@ -136,7 +136,14 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
                     NayutaSettings.KEY_ENGLISH,
                     NayutaSettings.KEY_SURFACE_RERANK,
                     NayutaSettings.KEY_AMBIGUOUS_FOCUS_BETA,
-                    NayutaSettings.KEY_FLICK_SENSITIVITY -> Unit
+                    NayutaSettings.KEY_FLICK_SENSITIVITY,
+                    // 英字 UX のうち、ロジック参照だけで足りるものは再構築しない
+                    NayutaSettings.KEY_AUTO_CAPITALIZE,
+                    NayutaSettings.KEY_DOUBLE_SPACE_PERIOD,
+                    NayutaSettings.KEY_SPACE_SWIPE_CURSOR,
+                    NayutaSettings.KEY_DELETE_SWIPE_WORD,
+                    NayutaSettings.KEY_ENGLISH_PREDICTION,
+                    NayutaSettings.KEY_AUTO_SWITCH_INPUT_TYPE -> Unit
                     else -> {
                         KeyboardColors.resolve(this)
                         setInputView(onCreateInputView())
@@ -321,6 +328,11 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
     // ------------------------------------------------------------------
 
     override fun onText(text: String) {
+        // 英字・記号は日本語の未確定読み・変換を通さず直接コミットする
+        if (mode.isDirectInput) {
+            commitDirectText(text)
+            return
+        }
         if (segMode) exitSegmentMode()
         if (state == ComposingState.CONVERTING) commitCurrent()
 
@@ -343,6 +355,22 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         state = if (reading.isEmpty()) ComposingState.IDLE else ComposingState.COMPOSING
         render()
         scheduleLiveConversion()
+    }
+
+    /**
+     * 直接入力モード（英字・記号）での 1 文字入力。
+     *
+     * 未確定の読みが残っていれば先に確定し、[text] をそのままコミットする。
+     * ライブ変換・候補表示は行わない。Shift は 1 文字入力で解除する。
+     */
+    private fun commitDirectText(text: String) {
+        if (segMode) exitSegmentMode()
+        if (state != ComposingState.IDLE || reading.isNotEmpty()) commitCurrent()
+        currentInputConnection?.commitText(text, 1)
+        if (shiftOn) {
+            shiftOn = false
+            keyboardView?.setLayout(layoutFor(mode))
+        }
     }
 
     /** 入力が 500ms 止まったら変換を走らせる（ライブ変換）。 */
@@ -448,6 +476,13 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
     }
 
     override fun onSpace() {
+        // 英字・記号では未確定の読みを確定してから半角スペースを直接入れる
+        // （文節変換モードには入らない）
+        if (mode.isDirectInput) {
+            if (state != ComposingState.IDLE || reading.isNotEmpty()) commitCurrent()
+            insertText(spaceForMode())
+            return
+        }
         if (segMode) {
             cycleSegmentCandidate()
             return

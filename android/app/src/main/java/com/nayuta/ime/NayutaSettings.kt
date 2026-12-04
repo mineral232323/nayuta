@@ -26,6 +26,16 @@ object NayutaSettings {
     const val KEY_LAST_NOTIFIED_TAG = "last_notified_tag"
     const val KEY_LAST_UPDATE_CHECK_MS = "last_update_check_ms"
 
+    // ---- 英字（アルファベット）入力 UX のキー ----
+    const val KEY_AUTO_CAPITALIZE = "auto_capitalize"
+    const val KEY_DOUBLE_SPACE_PERIOD = "double_space_period"
+    const val KEY_SPACE_SWIPE_CURSOR = "space_swipe_cursor"
+    const val KEY_DELETE_SWIPE_WORD = "delete_swipe_word"
+    const val KEY_ENGLISH_PREDICTION = "english_prediction"
+    const val KEY_ALPHABET_TOOLBAR = "alphabet_toolbar"
+    const val KEY_AUTO_SWITCH_INPUT_TYPE = "auto_switch_input_type"
+    const val KEY_ALPHABET_LAYOUT = "alphabet_layout"
+
     // ---- 既定値 ----
     const val DEFAULT_LIVE_DELAY = 500
     const val DEFAULT_ENGLISH = true
@@ -38,6 +48,16 @@ object NayutaSettings {
     const val DEFAULT_FLICK_SENSITIVITY = 2 // 0=とても低い / 1=低い / 2=標準 / 3=高い / 4=とても高い
     const val DEFAULT_NUMBER_ROW = true     // 英字の上に数字行を出す
     const val DEFAULT_AUTO_UPDATE_CHECK = true
+
+    // ---- 英字（アルファベット）入力 UX の既定値 ----
+    const val DEFAULT_AUTO_CAPITALIZE = true
+    const val DEFAULT_DOUBLE_SPACE_PERIOD = true
+    const val DEFAULT_SPACE_SWIPE_CURSOR = true
+    const val DEFAULT_DELETE_SWIPE_WORD = true
+    const val DEFAULT_ENGLISH_PREDICTION = true
+    const val DEFAULT_ALPHABET_TOOLBAR = true
+    const val DEFAULT_AUTO_SWITCH_INPUT_TYPE = true
+    const val DEFAULT_ALPHABET_LAYOUT = 0 // 0=QWERTY / 1=12 キーフリック英字
 
     /** ライブ変換の待ち時間の選択肢（0 はオフ）。 */
     val LIVE_DELAY_OPTIONS = intArrayOf(0, 300, 500, 800, 1000)
@@ -152,4 +172,54 @@ object NayutaSettings {
     var themeMode: Int
         get() = p()?.getInt(KEY_THEME, DEFAULT_THEME) ?: DEFAULT_THEME
         set(value) = p()?.edit()?.putInt(KEY_THEME, value)?.apply() ?: Unit
+
+    // ---- 英字（アルファベット）入力 UX ----
+
+    /** 文頭・ピリオド後の自動大文字化を行うか。 */
+    var autoCapitalizeEnabled: Boolean
+        get() = p()?.getBoolean(KEY_AUTO_CAPITALIZE, DEFAULT_AUTO_CAPITALIZE)
+            ?: DEFAULT_AUTO_CAPITALIZE
+        set(value) = p()?.edit()?.putBoolean(KEY_AUTO_CAPITALIZE, value)?.apply() ?: Unit
+
+    /** スペース 2 回押しで「. 」を入力するか。 */
+    var doubleSpacePeriodEnabled: Boolean
+        get() = p()?.getBoolean(KEY_DOUBLE_SPACE_PERIOD, DEFAULT_DOUBLE_SPACE_PERIOD)
+            ?: DEFAULT_DOUBLE_SPACE_PERIOD
+        set(value) = p()?.edit()?.putBoolean(KEY_DOUBLE_SPACE_PERIOD, value)?.apply() ?: Unit
+
+    /** スペースバーの左右スワイプでカーソル移動するか。 */
+    var spaceSwipeCursorEnabled: Boolean
+        get() = p()?.getBoolean(KEY_SPACE_SWIPE_CURSOR, DEFAULT_SPACE_SWIPE_CURSOR)
+            ?: DEFAULT_SPACE_SWIPE_CURSOR
+        set(value) = p()?.edit()?.putBoolean(KEY_SPACE_SWIPE_CURSOR, value)?.apply() ?: Unit
+
+    /** ⌫ キーの左スワイプで単語削除するか。 */
+    var deleteSwipeWordEnabled: Boolean
+        get() = p()?.getBoolean(KEY_DELETE_SWIPE_WORD, DEFAULT_DELETE_SWIPE_WORD)
+            ?: DEFAULT_DELETE_SWIPE_WORD
+        set(value) = p()?.edit()?.putBoolean(KEY_DELETE_SWIPE_WORD, value)?.apply() ?: Unit
+
+    /** 英字モードで英単語の予測・簡易スペル補完を行うか。 */
+    var englishPredictionEnabled: Boolean
+        get() = p()?.getBoolean(KEY_ENGLISH_PREDICTION, DEFAULT_ENGLISH_PREDICTION)
+            ?: DEFAULT_ENGLISH_PREDICTION
+        set(value) = p()?.edit()?.putBoolean(KEY_ENGLISH_PREDICTION, value)?.apply() ?: Unit
+
+    /** 英字モードで上部クイック記号バーを表示するか。 */
+    var alphabetToolbarEnabled: Boolean
+        get() = p()?.getBoolean(KEY_ALPHABET_TOOLBAR, DEFAULT_ALPHABET_TOOLBAR)
+            ?: DEFAULT_ALPHABET_TOOLBAR
+        set(value) = p()?.edit()?.putBoolean(KEY_ALPHABET_TOOLBAR, value)?.apply() ?: Unit
+
+    /** 入力欄の種類（パスワード / URL / メール / 数値）に応じて自動でモードを切り替えるか。 */
+    var autoSwitchInputTypeEnabled: Boolean
+        get() = p()?.getBoolean(KEY_AUTO_SWITCH_INPUT_TYPE, DEFAULT_AUTO_SWITCH_INPUT_TYPE)
+            ?: DEFAULT_AUTO_SWITCH_INPUT_TYPE
+        set(value) = p()?.edit()?.putBoolean(KEY_AUTO_SWITCH_INPUT_TYPE, value)?.apply() ?: Unit
+
+    /** 英字キーボードの配列（0=QWERTY / 1=12 キーフリック英字）。 */
+    var alphabetLayoutMode: Int
+        get() = (p()?.getInt(KEY_ALPHABET_LAYOUT, DEFAULT_ALPHABET_LAYOUT)
+            ?: DEFAULT_ALPHABET_LAYOUT).coerceIn(0, 1)
+        set(value) = p()?.edit()?.putInt(KEY_ALPHABET_LAYOUT, value.coerceIn(0, 1))?.apply() ?: Unit
 }

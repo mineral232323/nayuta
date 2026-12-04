@@ -349,5 +349,8 @@ object KeyboardLayouts {
         KeyboardMode.ALPHABET -> alphabet(shift = false)
         KeyboardMode.NUMBER -> KeyboardLayout(numberRows)
         KeyboardMode.SYMBOL -> KeyboardLayout(symbolRows, heightScale = ALPHA_HEIGHT_SCALE)
+        // 記号 2 ページ目は Task B（02-layouts-and-symbols）が本実装する。
+        // Wave 0 では網羅性のために 1 ページ目を仮表示するだけ。
+        KeyboardMode.SYMBOL_2 -> KeyboardLayout(symbolRows, heightScale = ALPHA_HEIGHT_SCALE)
     }
 }
