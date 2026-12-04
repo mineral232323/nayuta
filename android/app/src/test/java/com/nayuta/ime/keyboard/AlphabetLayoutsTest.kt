@@ -66,17 +66,17 @@ class AlphabetLayoutsTest {
     fun `qwerty の下段は指定どおりのキー並び`() {
         val text = KeyboardLayouts.alphabet()
         val labels = text.rows.last().keys.map { it.label }
-        assertEquals(listOf("123", "あa", ",", "Space", ".", "✓"), labels)
+        assertEquals(listOf("あa", "123", ",", "Space", ".", "✓"), labels)
 
         val email = KeyboardLayouts.alphabet(editorContext = EditorContext(fieldKind = EditorFieldKind.EMAIL))
         assertEquals(
-            listOf("123", "あa", "@", "Space", ".", "✓"),
+            listOf("あa", "123", "@", "Space", ".", "✓"),
             email.rows.last().keys.map { it.label },
         )
 
         val uri = KeyboardLayouts.alphabet(editorContext = EditorContext(fieldKind = EditorFieldKind.URI))
         assertEquals(
-            listOf("123", "あa", "/", "Space", ".", "✓"),
+            listOf("あa", "123", "/", "Space", ".", "✓"),
             uri.rows.last().keys.map { it.label },
         )
 
@@ -136,7 +136,8 @@ class AlphabetLayoutsTest {
         val page2 = KeyboardLayouts.symbolPage2().rows.last().keys.map { it.widthWeight }
         assertEquals(alphabet, page1)
         assertEquals(alphabet, page2)
-        assertEquals("ABC", KeyboardLayouts.symbolPage1().rows.last().keys.first().label)
+        assertEquals("あa", KeyboardLayouts.symbolPage1().rows.last().keys[0].label)
+        assertEquals("ABC", KeyboardLayouts.symbolPage1().rows.last().keys[1].label)
     }
 
     // ---- 3. 印刷可能 ASCII 記号の網羅性 ----

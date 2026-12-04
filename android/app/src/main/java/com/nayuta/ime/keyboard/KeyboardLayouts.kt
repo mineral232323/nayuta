@@ -399,18 +399,19 @@ object KeyboardLayouts {
 
     /**
      * 英字 QWERTY の 4 段目（下段）。入力欄の用途に応じて `,` `.` の位置に専用キーを置く。
+     * 左下はかな 12 キーと同じ「あa」に揃え、隣に「123」を置く。
      *
-     * - `TEXT` / `PASSWORD` / `NUMBER`: `123 あa , Space . Enter`
-     * - `EMAIL`: `123 あa @ Space . Enter`
-     * - `URI`: `123 あa / Space . Enter`
+     * - `TEXT` / `PASSWORD` / `NUMBER`: `あa 123 , Space . Enter`
+     * - `EMAIL`: `あa 123 @ Space . Enter`
+     * - `URI`: `あa 123 / Space . Enter`
      */
     private fun alphabetBottomRow(editorContext: EditorContext): KeyboardRow {
         val enter = enterKey(editorContext, 1.5f)
         return when (editorContext.fieldKind) {
             EditorFieldKind.EMAIL -> KeyboardRow(
                 listOf(
-                    symbolToggleKey(1.4f),
-                    kanaToggleKey(1.1f, KeyAction.MODE_TOGGLE),
+                    kanaToggleKey(1.4f, KeyAction.MODE_TOGGLE),
+                    symbolToggleKey(1.1f),
                     FlickKey(
                         label = "@",
                         center = "@",
@@ -425,8 +426,8 @@ object KeyboardLayouts {
 
             EditorFieldKind.URI -> KeyboardRow(
                 listOf(
-                    symbolToggleKey(1.4f),
-                    kanaToggleKey(1.1f, KeyAction.MODE_TOGGLE),
+                    kanaToggleKey(1.4f, KeyAction.MODE_TOGGLE),
+                    symbolToggleKey(1.1f),
                     FlickKey(
                         label = "/",
                         center = "/",
@@ -442,8 +443,8 @@ object KeyboardLayouts {
             // TEXT / PASSWORD / NUMBER は同じ並び
             else -> KeyboardRow(
                 listOf(
-                    symbolToggleKey(1.5f),
-                    kanaToggleKey(1.2f, KeyAction.MODE_TOGGLE),
+                    kanaToggleKey(1.5f, KeyAction.MODE_TOGGLE),
+                    symbolToggleKey(1.2f),
                     FlickKey(
                         label = ",",
                         center = ",",
@@ -665,11 +666,11 @@ object KeyboardLayouts {
 
     // ---------------- 記号 1 / 2 ページ目 ----------------
 
-    /** 記号ページの下段（`ABC` の位置は英字の `123` と同じ）。 */
+    /** 記号ページの下段（左下の「あa」と隣の「ABC」の位置を英字の「あa」「123」と揃える）。 */
     private fun symbolBottomRow(editorContext: EditorContext): KeyboardRow = KeyboardRow(
         listOf(
-            alphabetToggleKey(1.5f),
-            kanaToggleKey(1.2f),
+            kanaToggleKey(1.5f),
+            alphabetToggleKey(1.2f),
             FlickKey(label = ",", center = ",", widthWeight = 0.9f),
             spaceKey(4.0f),
             FlickKey(label = ".", center = ".", widthWeight = 0.9f),
@@ -787,8 +788,8 @@ object KeyboardLayouts {
             ),
             KeyboardRow(
                 listOf(
-                    alphabetToggleKey(1.5f),
-                    kanaToggleKey(1.2f),
+                    kanaToggleKey(1.5f),
+                    alphabetToggleKey(1.2f),
                     FlickKey(label = "<", center = "<", widthWeight = 0.9f),
                     spaceKey(4.0f),
                     FlickKey(label = ">", center = ">", widthWeight = 0.9f),
