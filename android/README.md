@@ -6,6 +6,15 @@ BERT 採点つきの日本語 IME 本体（Kotlin）。プロジェクト全体�
 - `InputMethodService` ベース。キーボードは**自前 View で描画**（フリック判定・候補バー・配色も自前）
 - 変換は端末内で完結（ラティス + Viterbi + BERT 再ランク + bigram）
 - 設定画面だけ Material 3（`MaterialCardView` / `ExposedDropdownMenu` など）を使っている
+- アップデート確認・アプリ内更新だけがネットワークを使う（[設計](../docs/in-app-update.md)）。
+  入力・変換は完全に端末内で完結し、入力内容は外部送信しない
+
+## 権限と通信
+
+`INTERNET` / `REQUEST_INSTALL_PACKAGES` / `POST_NOTIFICATIONS` /
+`RECEIVE_BOOT_COMPLETED` は、いずれも GitHub Releases のアップデート確認と
+アプリ内更新（通知・APK の取得・インストール・定期チェックの維持）だけに使う。
+入力内容を送る通信は無い。
 
 ## ビルド
 
@@ -59,20 +68,32 @@ app/src/main/java/com/nayuta/ime/
 │       ├── BigramLM.kt          単語 bigram
 │       ├── EnglishLexicon.kt    カタカナ語 → 英単語
 │       └── UserDictionary.kt    ユーザー辞書
-└── keyboard/
-    ├── KeyboardLayout.kt        KeySpec / FlickKey / FunctionKey / SpacerKey
-    ├── KeyboardLayouts.kt       かな / 英字(QWERTY) / 数字テンキー / 記号 の配列
-    ├── FlickKeyboardView.kt     描画・フリック判定・長押し・ポップアップ
-    ├── FlickGesture.kt          フリック方向の判定（純粋関数・単体テスト対象）
-    ├── KeyboardGeometry.kt      キー矩形の読み出し（デバッグ用）
-    ├── CandidateView.kt         横スクロールの候補バー
-    └── KeyboardColors.kt        配色（ライト / ダーク）
+├── keyboard/
+│   ├── KeyboardLayout.kt            KeySpec / FlickKey / FunctionKey / SpacerKey
+│   ├── KeyboardLayouts.kt           かな / 英字(QWERTY) / 数字テンキー / 記号 の配列
+│   ├── FlickKeyboardView.kt         描画・フリック判定・長押し・ポップアップ
+│   ├── FlickGesture.kt              フリック方向の判定（純粋関数・単体テスト対象）
+│   ├── KeyboardGeometry.kt          キー矩形の読み出し（デバッグ用）
+│   ├── CandidateView.kt             横スクロールの候補バー
+│   └── KeyboardColors.kt            配色（ライト / ダーク）
+└── update/
+    ├── UpdateVersion.kt             SemVer のパース・比較
+    ├── UpdateUrls.kt                HTTPS / 許可ホストの検証
+    ├── GitHubReleaseParser.kt       Releases JSON のパースと最新選定
+    ├── UpdateClient.kt              リリース取得・APK ダウンロード
+    ├── ApkVerifier.kt               パッケージ名・署名・バージョンコード検証
+    ├── ApkInstaller.kt              FileProvider 経由のインストールとキャッシュ掃除
+    ├── UpdateNotifier.kt            更新通知
+    ├── UpdateScheduler.kt           24 時間周期の JobScheduler 登録
+    ├── UpdateCheckJobService.kt     バックグラウンド更新チェック
+    └── UpdateManager.kt             UI と共有する状態管理
 ```
 
 ## デバッグ API（debug ビルドのみ）
 
 `app/src/debug/` に、端末内で待ち受ける小さな HTTP API がある。
-`localabstract:nayuta_debug` を `adb forward` して使う（`INTERNET` 権限は不要）。
+`localabstract:nayuta_debug` を `adb forward` して使う（この API 自体は
+`INTERNET` 権限を使わない。メイン Manifest の `INTERNET` はアップデート確認専用）。
 
 ```bash
 bash scripts/android/build.sh

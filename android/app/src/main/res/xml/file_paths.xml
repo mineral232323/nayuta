@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  アプリ内更新で共有するファイルの場所。
+  APK は cacheDir/updates/ にだけ置き、それ以外は FileProvider で公開しない。
+-->
+<paths>
+    <cache-path name="updates" path="updates/" />
+</paths>

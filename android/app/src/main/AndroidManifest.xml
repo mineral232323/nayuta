@@ -3,6 +3,20 @@
     xmlns:tools="http://schemas.android.com/tools">
 
     <!--
+      通信・権限はアップデート確認とアプリ内更新だけで使う。
+      入力・変換は完全に端末内で完結し、入力内容は外部へ送信しない
+      （docs/in-app-update.md）。
+    -->
+    <!-- GitHub Releases の更新確認と APK ダウンロード専用。 -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- ダウンロードした APK のインストール画面を開くため（Android 8.0+）。 -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!-- アップデート通知用（Android 13+ は実行時許可。拒否してもアプリ内更新は使える）。 -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- setPersisted(true) の JobScheduler を再起動後も維持するため。 -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+
+    <!--
       IME 本体に加えて、動作確認用の入力画面（TestInputActivity）を持つ。
       実機テストはこの画面で行い、メッセージアプリなど個人情報を含む
       アプリをテストに使わない。
@@ -24,6 +38,7 @@
             android:name=".SettingsActivity"
             android:exported="true"
             android:label="@string/settings_title"
+            android:launchMode="singleTop"
             android:theme="@style/NayutaActivityTheme">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -52,5 +67,25 @@
                 android:name="android.view.im"
                 android:resource="@xml/method" />
         </service>
+
+        <!--
+          アプリ内更新用の FileProvider。APK は cacheDir/updates/ のみ共有する。
+          file:// を外部アプリへ渡さないため exported=false + grantUriPermissions。
+        -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+
+        <!-- 24 時間ごとのバックグラウンド更新確認。 -->
+        <service
+            android:name=".update.UpdateCheckJobService"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
     </application>
 </manifest>
