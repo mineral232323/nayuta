@@ -7,6 +7,7 @@ import android.widget.HorizontalScrollView
 import android.widget.TextView
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -127,6 +128,24 @@ class AlphabetToolbarViewTest {
 
         // 高さ 48dp の帯に収まる
         assertTrue(chipViews().all { it.top >= 0 && it.bottom <= toolbar.height })
+    }
+
+    @Test
+    fun `カーソルボタンの大きさはボタン自身に設定される`() {
+        layout()
+
+        val left = findTextView("◀")
+        val right = findTextView("▶")
+        assertEquals(dp(40f), left.layoutParams.width)
+        assertEquals(dp(36f), left.layoutParams.height)
+        assertEquals(dp(40f), right.layoutParams.width)
+        assertEquals(dp(36f), right.layoutParams.height)
+        // 実際にレイアウトされた幅も指定どおり（親の layoutParams を壊していない）
+        assertEquals(dp(40f), left.width)
+        assertEquals(dp(40f), right.width)
+
+        // バー自身の layoutParams は親（サービス側）が決めるので、ここで設定しない
+        assertNull(toolbar.layoutParams)
     }
 
     @Test

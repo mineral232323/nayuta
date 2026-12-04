@@ -46,7 +46,8 @@ class AlphabetToolbarView @JvmOverloads constructor(
     private val separator = View(context)
     private val chipRow = LinearLayout(context)
     private val scroller = HorizontalScrollView(context)
-    private val dividerPaint = Paint()
+    // 初回描画（applyTheme 前）からテーマ色の hairline を引くため、生成時に色を入れる
+    private val dividerPaint = Paint().apply { color = KeyboardColors.divider }
 
     private val sans = Typeface.create("sans-serif", Typeface.NORMAL)
     private val sansMedium = Typeface.create("sans-serif-medium", Typeface.NORMAL)
@@ -161,10 +162,10 @@ class AlphabetToolbarView @JvmOverloads constructor(
         view.text = label
         view.gravity = Gravity.CENTER
         view.isClickable = true
-        layoutParams = LayoutParams(dp(40f).toInt(), dp(36f).toInt())
         styleCursorButton(view)
         view.setOnClickListener { action() }
-        addView(view)
+        // 幅・高さはボタン自身に設定する（親である自分自身の layoutParams を壊さない）
+        addView(view, LayoutParams(dp(40f).toInt(), dp(36f).toInt()))
     }
 
     private fun styleCursorButton(view: TextView) {
