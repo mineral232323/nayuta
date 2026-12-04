@@ -123,6 +123,46 @@ class FlickKeyboardViewTest {
         assertTrue(resolution.matchCount >= 1)
     }
 
+    @Test
+    fun `numpad keys without flick are not swallowed by finger movement`() {
+        view.setLayout(KeyboardLayouts.forMode(KeyboardMode.NUMBER))
+        view.measure(
+            View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(760, View.MeasureSpec.EXACTLY),
+        )
+        view.layout(0, 0, 1080, 760)
+
+        // フリック出力のない数字キーは閾値を超えて指が動いても CENTER のまま入力される（#17）
+        flick("1", FlickDirection.DOWN, distanceDp = 40.0)
+        flick("5", FlickDirection.LEFT, distanceDp = 40.0)
+        flick("00", FlickDirection.UP, distanceDp = 40.0)
+        // フリックを持つ記号キー（. の上 = -）は通常どおりフリック入力できる
+        flick(".", FlickDirection.UP, distanceDp = 40.0)
+
+        assertEquals(listOf("text:1", "text:5", "text:00", "text:-"), listener.events)
+    }
+
+    @Test
+    fun `kana and number pad share identical key cell geometry`() {
+        val kanaGeom = view.keyGeometry()
+
+        view.setLayout(KeyboardLayouts.forMode(KeyboardMode.NUMBER))
+        view.measure(
+            View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(760, View.MeasureSpec.EXACTLY),
+        )
+        view.layout(0, 0, 1080, 760)
+        val numberGeom = view.keyGeometry()
+
+        assertEquals(kanaGeom.size, numberGeom.size)
+        for (i in kanaGeom.indices) {
+            assertEquals("cell $i left", kanaGeom[i].left, numberGeom[i].left, 0.5f)
+            assertEquals("cell $i top", kanaGeom[i].top, numberGeom[i].top, 0.5f)
+            assertEquals("cell $i right", kanaGeom[i].right, numberGeom[i].right, 0.5f)
+            assertEquals("cell $i bottom", kanaGeom[i].bottom, numberGeom[i].bottom, 0.5f)
+        }
+    }
+
     /** 文字列入力だけを記録する簡易リスナー。 */
     private class RecordingListener : FlickKeyboardView.Listener {
         val events = mutableListOf<String>()

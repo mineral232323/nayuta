@@ -529,6 +529,10 @@ class FlickKeyboardView @JvmOverloads constructor(
                 if (pressedRow < 0) return false
                 val index = event.findPointerIndex(activePointerId)
                 if (index < 0) return false
+                val pressedKey = layout.rows.getOrNull(pressedRow)?.keys?.getOrNull(pressedCol)
+                // フリック出力・フリック動作を持たないキー（数字キー・通常の機能キー等）では
+                // 指が少し動いてもフリック判定に吸われないよう常に CENTER を維持する（#17）
+                if (!hasFlick(pressedKey)) return true
                 val direction = directionFor(
                     event.getX(index) - downX,
                     event.getY(index) - downY,
@@ -679,6 +683,13 @@ class FlickKeyboardView @JvmOverloads constructor(
     /** 指の移動量からフリック方向を決める。閾値未満はタップ扱い。 */
     private fun directionFor(dx: Float, dy: Float): FlickDirection =
         flickDirectionFor(dx, dy, flickThresholdPx)
+
+    /** フリック方向ごとの出力または動作を 1 つでも持つキーか（#17）。 */
+    private fun hasFlick(key: KeySpec?): Boolean = when (key) {
+        is FlickKey -> key.subLabels.isNotEmpty()
+        is FunctionKey -> key.flickActions.isNotEmpty()
+        is SpacerKey, null -> false
+    }
 
     private fun hitTest(x: Float, y: Float): Pair<Int, Int>? {
         // キー間の隙間も押せるように、矩形を少し広げて判定する（タップの取りこぼし防止）。

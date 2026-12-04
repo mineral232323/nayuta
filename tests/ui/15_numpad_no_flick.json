@@ -1,0 +1,18 @@
+{
+  "name": "数字テンキーの非フリックキーは指ズレで吸われない（#17）",
+  "description": "数字キーのようにフリック出力を持たないキーで閾値を超えて指が動いても、入力が消えずそのまま入力されること。フリックを持つ記号キーは通常どおりフリック入力できること。",
+  "steps": [
+    {"set": {"live_delay_ms": 0}},
+    {"clear": true},
+    {"press": "KANA_TOGGLE"},
+    {"flick": "数字", "direction": "center"},
+    {"expect": {"mode": "NUMBER"}},
+    {"flick": "1", "direction": "down", "distance_dp": 50},
+    {"flick": "5", "direction": "left", "distance_dp": 50},
+    {"flick": "00", "direction": "up", "distance_dp": 50},
+    {"flick": ".", "direction": "up", "distance_dp": 50},
+    {"expect": {"reading": "1500-"}},
+    {"clear": true},
+    {"press": "KANA_TOGGLE"}
+  ]
+}
