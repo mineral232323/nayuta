@@ -30,6 +30,7 @@ import torch.nn as nn
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from train.surface_reranker import (  # noqa: E402
+    MAX_CTX_LEN,
     PRETRAINED_NAME,
     SurfaceReranker,
     build_surface_reranker,
@@ -37,16 +38,18 @@ from train.surface_reranker import (  # noqa: E402
 
 
 class ExportWrapper(nn.Module):
+    """``SurfaceReranker`` をそのまま ONNX に載せるための薄いラッパー。
+
+    プーリング（``cls`` / ``cls_surf_mean_max``）の違いを透過的に反映するため、
+    ヘッドやプーリングをここで組み直さず [SurfaceReranker.forward] に委譲する。
+    """
+
     def __init__(self, reranker: SurfaceReranker):
         super().__init__()
-        self.encoder = reranker.encoder
-        self.head = reranker.head
+        self.reranker = reranker
 
     def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
-        h = self.encoder(
-            input_ids=input_ids, attention_mask=attention_mask
-        ).last_hidden_state
-        return self.head(h[:, 0, :]).squeeze(-1)
+        return self.reranker(input_ids, attention_mask)
 
 
 def _attach_metadata(onnx_path: str, meta: dict) -> None:
@@ -88,8 +91,21 @@ def main() -> None:
     vocab_size = int(ck.get("vocab_size", 7027))
     model_name = ck.get("model_name", PRETRAINED_NAME)
     gamma = float(ck.get("gamma", 1.0))
+    # 旧 v1 チェックポイントには pooling 等が無いので、その場合は v1 互換の
+    # "cls" プーリング・[SEP]=2・layer_select="first" として読み込む。
+    pooling = ck.get("pooling", "cls")
+    sep_id = int(ck.get("sep_id", 2))
+    layer_select = ck.get("layer_select", "first")
+    max_ctx = int(ck.get("max_ctx", MAX_CTX_LEN))
 
-    model = build_surface_reranker(arch, vocab_size=vocab_size, model_name=model_name)
+    model = build_surface_reranker(
+        arch,
+        vocab_size=vocab_size,
+        model_name=model_name,
+        pooling=pooling,
+        sep_id=sep_id,
+        layer_select=layer_select,
+    )
     model.load_state_dict(ck["model"])
     model.eval()
     net = ExportWrapper(model).eval()
@@ -120,6 +136,8 @@ def main() -> None:
         "hidden": model.hidden,
         "vocab_size": vocab_size,
         "gamma": f"{gamma:.6f}",
+        "pooling": pooling,
+        "max_ctx": max_ctx,
     }
     _attach_metadata(args.fp32_out, meta)
     fp_mb = os.path.getsize(args.fp32_out) / 1e6

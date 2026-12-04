@@ -27,17 +27,22 @@ class SurfaceReranker private constructor(
     private val vocab: CharVocab,
     /** 学習済みの統合重み（ONNX メタデータから読み取り。未設定時は [DEFAULT_GAMMA]）。 */
     val gamma: Float,
+    /**
+     * 入力に含める直前文脈の最大文字数（ONNX メタデータ `max_ctx` から読み取り。
+     * 未設定時は [DEFAULT_MAX_CTX]）。モデル側の学習設定と必ず一致させる。
+     */
+    val maxCtx: Int,
 ) {
 
     /**
      * 候補表記列 [surfaces] を 1 回のバッチ forward で採点し、自然さスコア配列を返す。
      *
-     * 入力形式: `[CLS] context(末尾最大64文字) [SEP] surface(先頭最大64文字) [SEP]`
+     * 入力形式: `[CLS] context(末尾最大 [maxCtx] 文字) [SEP] surface(先頭最大 [MAX_SURF] 文字) [SEP]`
      */
     fun score(context: String, surfaces: List<String>): FloatArray {
         if (surfaces.isEmpty()) return FloatArray(0)
 
-        val ctx = context.takeLast(MAX_CTX)
+        val ctx = context.takeLast(maxCtx)
         val ctxIds = if (ctx.isEmpty()) LongArray(0) else vocab.encode(ctx)
         val encoded = ArrayList<LongArray>(surfaces.size)
         var maxLen = 1
@@ -92,7 +97,9 @@ class SurfaceReranker private constructor(
 
     companion object {
         const val ASSET = "model/surface_reranker.onnx"
-        const val MAX_CTX = 64
+
+        /** ONNX メタデータに `max_ctx` が無い場合の既定値（v2 の学習設定と同じ 32）。 */
+        const val DEFAULT_MAX_CTX = 32
         const val MAX_SURF = 64
         const val DEFAULT_GAMMA = 1.0f
 
@@ -117,13 +124,22 @@ class SurfaceReranker private constructor(
                     setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
                 }
                 val session = env.createSession(bytes, opts)
-                val gamma = session.metadata?.customMetadata?.get("gamma")
+                val meta = session.metadata?.customMetadata
+                val gamma = meta?.get("gamma")
                     ?.toFloatOrNull()
                     ?.takeIf { it.isFinite() && it > 0f }
                     ?: DEFAULT_GAMMA
+                // 文脈長もモデル側の学習設定に合わせる（将来 64 文字モデルに戻しても安全）
+                val maxCtx = meta?.get("max_ctx")
+                    ?.toIntOrNull()
+                    ?.takeIf { it > 0 }
+                    ?: DEFAULT_MAX_CTX
                 val vocab = CharVocab.get(context)
-                Log.d("NayutaSurface", "loaded $ASSET (${bytes.size} bytes, gamma=$gamma)")
-                SurfaceReranker(env, session, vocab, gamma)
+                Log.d(
+                    "NayutaSurface",
+                    "loaded $ASSET (${bytes.size} bytes, gamma=$gamma, max_ctx=$maxCtx)",
+                )
+                SurfaceReranker(env, session, vocab, gamma, maxCtx)
             } catch (e: Throwable) {
                 Log.e("NayutaSurface", "failed to create ONNX session", e)
                 null

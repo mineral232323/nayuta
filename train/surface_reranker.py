@@ -4,9 +4,13 @@
 「変換済み表記文（漢字列）」を、小型の文字レベル BERT で 1 回のバッチ forward で採点する。
 
 入力:
-  ``[CLS] <直前の確定済み文脈（末尾最大 64 文字）> [SEP] <候補表記文（先頭最大 64 文字）> [SEP]``
+  ``[CLS] <直前の確定済み文脈（末尾最大 32 文字）> [SEP] <候補表記文（先頭最大 64 文字）> [SEP]``
 出力:
   ``scores: (B,)`` — 各候補の自然さスコア（大きいほど自然）
+
+文脈長を 32 文字に短縮しているのは、CPU 推論の系列長を最大 129 → 99 トークンへ縮めて
+（表記プーリングの追加コストを差し引いても実測で約 1.5 倍高速）、2 段目が表記の自然さを
+判断するのに必要な直前文脈は十分に残るため。
 
 推論時のスコア統合式（学習時と 100% 一致させる）:
   ``final_cost(k) = stage1_cost(k) - gamma * scores[k]``
@@ -19,7 +23,7 @@
 
 from __future__ import annotations
 
-from typing import List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -28,7 +32,7 @@ import torch.nn.functional as F
 
 from train.scorer import CharVocab, build_encoder
 
-MAX_CTX_LEN = 64
+MAX_CTX_LEN = 32
 MAX_SURF_LEN = 64
 PRETRAINED_NAME = "tohoku-nlp/bert-base-japanese-char-v3"
 
@@ -72,7 +76,13 @@ def encode_surface_batch(
 
 
 class SurfaceReranker(nn.Module):
-    """表記文全体を読んで自然さスコア（スカラー）を返す文字レベル BERT リランカー。"""
+    """表記文全体を読んで自然さスコア（スカラー）を返す文字レベル BERT リランカー。
+
+    ``pooling="cls"`` は v1 互換（``[CLS]`` 単独プーリング）。``pooling="cls_surf_mean_max"``
+    は表記スパン（``[SEP] surface [SEP]`` の間）の平均・最大プーリングを ``[CLS]`` に
+    連結する。CLS 単独では表記全体の情報が 1 ベクトルに潰れて dev 偏りに弱かったため、
+    表記トークンの統計量を明示的にヘッドへ渡す。
+    """
 
     def __init__(
         self,
@@ -80,13 +90,25 @@ class SurfaceReranker(nn.Module):
         hidden: int,
         dropout: float = 0.1,
         init_gamma: float = 1.0,
+        pooling: str = "cls_surf_mean_max",
+        sep_id: int = 2,
     ):
         super().__init__()
         self.encoder = encoder
         self.hidden = hidden
+        self.pooling = pooling
+        self.sep_id = int(sep_id)
+        if pooling == "cls":
+            head_in = hidden
+        elif pooling == "cls_surf_mean_max":
+            head_in = 3 * hidden
+        else:
+            raise ValueError(
+                f"未対応の pooling={pooling!r} です（cls / cls_surf_mean_max のみ）"
+            )
         self.head = nn.Sequential(
             nn.Dropout(dropout),
-            nn.Linear(hidden, hidden),
+            nn.Linear(head_in, hidden),
             nn.GELU(),
             nn.Dropout(dropout),
             nn.Linear(hidden, 1),
@@ -107,13 +129,51 @@ class SurfaceReranker(nn.Module):
             input_ids=input_ids, attention_mask=attention_mask
         ).last_hidden_state
 
+    def surface_mask(
+        self, input_ids: torch.Tensor, attention_mask: torch.Tensor
+    ) -> torch.Tensor:
+        """表記スパン（1 個目の [SEP] の後ろ〜2 個目の [SEP] の手前）のマスク (B, L)。
+
+        ONNX の入力契約を増やさないため、``input_ids`` と ``attention_mask`` だけで
+        ``[SEP]`` の累積出現数から表記区間を求める。戻り値は float（1.0 = 表記トークン）で、
+        ORT が bool の ``Where`` を実装していない（opset 17 で NOT_IMPLEMENTED）ため
+        選択も float で行う。
+        """
+        sep_cumsum = (input_ids == self.sep_id).to(torch.long).cumsum(dim=1)
+        surf_mask = (
+            (sep_cumsum == 1)
+            & (input_ids != self.sep_id)
+            & (attention_mask != 0)
+        )
+        # 万一表記が空（例: 表記候補が 1 文字も符号化できなかった）なら
+        # attention_mask 全体にフォールバックして平均が 0 ベクトルに潰れるのを防ぐ。
+        has_surf = surf_mask.any(dim=1, keepdim=True)
+        return torch.where(
+            has_surf,
+            surf_mask.to(torch.float32),
+            (attention_mask != 0).to(torch.float32),
+        )
+
+    def pool_features(
+        self, h: torch.Tensor, input_ids: torch.Tensor, attention_mask: torch.Tensor
+    ) -> torch.Tensor:
+        """隠れ状態 (B, L, H) からヘッド入力特徴 (B, F) を作る。"""
+        if self.pooling == "cls":
+            return h[:, 0, :]
+        m = self.surface_mask(input_ids, attention_mask).unsqueeze(-1).to(h.dtype)
+        cls_h = h[:, 0, :]  # (B, H)
+        surf_mean = (h * m).sum(dim=1) / m.sum(dim=1).clamp(min=1.0)  # (B, H)
+        # masked_fill(-1e4) 相当。bool の Where を避けるため算術で作る
+        surf_max = (h * m + (1.0 - m) * (-1e4)).max(dim=1).values  # (B, H)
+        return torch.cat([cls_h, surf_mean, surf_max], dim=-1)  # (B, 3H)
+
     def forward(
         self, input_ids: torch.Tensor, attention_mask: torch.Tensor
     ) -> torch.Tensor:
         """各表記文の自然さスコア (B,) を返す。"""
         h = self.encode_hidden(input_ids, attention_mask)
-        cls = h[:, 0, :]  # (B, H)
-        return self.head(cls).squeeze(-1)  # (B,)
+        feat = self.pool_features(h, input_ids, attention_mask)
+        return self.head(feat).squeeze(-1)  # (B,)
 
 
 def init_student_embeddings_svd(
@@ -150,14 +210,53 @@ def init_student_embeddings_svd(
 
 def truncate_encoder_layers(encoder: nn.Module, n_layers: int) -> nn.Module:
     """事前学習済み ``BertModel`` の先頭 ``n_layers`` 層だけを残す（in-place）。"""
+    return select_encoder_layers(encoder, list(range(n_layers)))
+
+
+def select_encoder_layers(encoder: nn.Module, keep_indices: Sequence[int]) -> nn.Module:
+    """事前学習済み ``BertModel`` の ``keep_indices`` 層だけを残す（in-place）。
+
+    残す層より後ろを捨てる。config も合わせないと ONNX 書き出し時の
+    位置埋め込み利用長などが食い違う（transformers は config を見て forward する）。
+    """
     layers = list(encoder.encoder.layer)
-    if n_layers <= 0 or n_layers > len(layers):
-        raise ValueError(f"n_layers={n_layers} が層数 {len(layers)} の範囲外です")
-    # 残す層より後ろを捨てる。config も合わせないと ONNX 書き出し時の
-    # 位置埋め込み利用長などが食い違う（transformers は config を見て forward する）。
-    encoder.encoder.layer = nn.ModuleList(layers[:n_layers])
-    encoder.config.num_hidden_layers = n_layers
+    idx = list(keep_indices)
+    if not idx:
+        raise ValueError("keep_indices が空です")
+    for i in idx:
+        if i < 0 or i >= len(layers):
+            raise ValueError(f"層 index {i} が層数 {len(layers)} の範囲外です")
+    encoder.encoder.layer = nn.ModuleList([layers[i] for i in idx])
+    encoder.config.num_hidden_layers = len(idx)
     return encoder
+
+
+def even_layer_indices(n: int, total: int) -> List[int]:
+    """``total`` 層から等間隔に ``n`` 層を選ぶ index 列（先頭と最終層は必ず含む）。"""
+    if total <= 0:
+        raise ValueError(f"total={total} は不正です")
+    if n <= 0 or n > total:
+        raise ValueError(f"n={n} が層数 {total} の範囲外です")
+    if n == 1:
+        return [0]
+    if n == 2:
+        return [0, total - 1]
+    if n == 3:
+        return [0, total // 2, total - 1]
+    if n == 4:
+        return [0, total // 3, (2 * total) // 3, total - 1]
+    return [int(round(i * (total - 1) / (n - 1))) for i in range(n)]
+
+
+def student_layer_indices(
+    n_layers: int, total: int, layer_select: str = "even"
+) -> List[int]:
+    """生徒が残す教師層の index 列を返す。"""
+    if layer_select == "even":
+        return even_layer_indices(n_layers, total)
+    if layer_select == "first":
+        return list(range(n_layers))
+    raise ValueError(f"未対応の layer_select={layer_select!r} です（even / first のみ）")
 
 
 def build_surface_reranker(
@@ -166,11 +265,15 @@ def build_surface_reranker(
     model_name: str = PRETRAINED_NAME,
     dropout: float = 0.1,
     init_gamma: float = 1.0,
+    pooling: str = "cls_surf_mean_max",
+    sep_id: int = 2,
+    layer_select: str = "even",
 ) -> SurfaceReranker:
     """``arch`` からモデルを構築する。
 
     - ``pretrained``: 12 層事前学習済み char-BERT をそのまま使う（教師モデル）
-    - ``pretrained-{1,2,3,4}l``: 事前学習済みの先頭 n 層だけを切り出した生徒
+    - ``pretrained-{1,2,3,4}l``: 事前学習済みの層を ``layer_select`` に従って切り出した生徒
+      （``even`` は先頭＋最終層など等間隔、``first`` は先頭 N 層）
     - ``scratch-small`` / ``scratch-tiny``: ランダム初期化の生徒
     """
     if arch == "scratch-tiny":
@@ -186,14 +289,95 @@ def build_surface_reranker(
         )
         encoder = BertModel(cfg)
     elif arch in PRETRAINED_LAYER_ARCHS:
-        # 事前学習済み重みをロードしてから先頭 n 層へ切り詰める。
-        # 埋め込み・先頭層は学習済みのまま使うので --init-svd は不要。
+        # 事前学習済み重みをロードしてから n 層へ切り詰める。
+        # 埋め込み・選択層は学習済みのまま使うので --init-svd は不要。
         encoder = build_encoder("pretrained", vocab_size, model_name)
-        truncate_encoder_layers(encoder, PRETRAINED_LAYER_ARCHS[arch])
+        total = len(encoder.encoder.layer)
+        keep = student_layer_indices(PRETRAINED_LAYER_ARCHS[arch], total, layer_select)
+        select_encoder_layers(encoder, keep)
     else:
         encoder = build_encoder(arch, vocab_size, model_name)
     hidden = int(encoder.config.hidden_size)
-    return SurfaceReranker(encoder, hidden, dropout=dropout, init_gamma=init_gamma)
+    return SurfaceReranker(
+        encoder,
+        hidden,
+        dropout=dropout,
+        init_gamma=init_gamma,
+        pooling=pooling,
+        sep_id=sep_id,
+    )
+
+
+def _count_encoder_layers(state_dict: Mapping[str, Any]) -> int:
+    prefix = "encoder.encoder.layer."
+    idx = set()
+    for k in state_dict:
+        if k.startswith(prefix):
+            idx.add(int(k[len(prefix) :].split(".", 1)[0]))
+    return (max(idx) + 1) if idx else 0
+
+
+def init_student_from_teacher(
+    student: SurfaceReranker,
+    teacher_ckpt_path: str,
+    layer_select: str = "even",
+) -> Dict[str, int]:
+    """教師チェックポイント（``teacher_12l.pt``）から生徒を初期化する。
+
+    生徒が ``pretrained-*``（教師と同じ hidden）のときだけ、埋め込み
+    ``encoder.embeddings.*`` と、``layer_select`` に従って選んだ教師層
+    ``encoder.encoder.layer.{src}.*`` → ``encoder.encoder.layer.{dst}.*`` をコピーする。
+    ヘッドは形状が一致したときのみコピーする（プーリングが同じ場合のみ）。
+
+    Returns:
+        コピーしたパラメータ数の内訳 ``{"embeddings": n, "layers": n, "head": n}``
+    """
+    ck = torch.load(teacher_ckpt_path, map_location="cpu", weights_only=False)
+    t_state = ck["model"] if isinstance(ck, dict) and "model" in ck else ck
+    s_state = student.state_dict()
+    n_src = _count_encoder_layers(t_state)
+    n_dst = len(student.encoder.encoder.layer)
+    if n_src <= 0:
+        raise ValueError(f"教師チェックポイントに encoder 層がありません: {teacher_ckpt_path}")
+
+    keep = student_layer_indices(n_dst, n_src, layer_select)
+
+    copied = {"embeddings": 0, "layers": 0, "head": 0}
+    new_state = dict(s_state)
+
+    emb_prefix = "encoder.embeddings."
+    for k, v in s_state.items():
+        if not k.startswith(emb_prefix):
+            continue
+        tk = k
+        if tk in t_state and t_state[tk].shape == v.shape:
+            new_state[k] = t_state[tk].clone()
+            copied["embeddings"] += 1
+
+    layer_prefix = "encoder.encoder.layer."
+    for dst_i, src_i in enumerate(keep):
+        src_base = f"{layer_prefix}{src_i}."
+        dst_base = f"{layer_prefix}{dst_i}."
+        for k, v in s_state.items():
+            if not k.startswith(dst_base):
+                continue
+            tk = src_base + k[len(dst_base) :]
+            if tk in t_state and t_state[tk].shape == v.shape:
+                new_state[k] = t_state[tk].clone()
+                copied["layers"] += 1
+
+    if student.pooling == "cls":
+        # プーリングが v1 互換（CLS 単独）のときだけヘッドを引き継げる
+        for k, v in s_state.items():
+            if not k.startswith("head."):
+                continue
+            if k in t_state and t_state[k].shape == v.shape:
+                new_state[k] = t_state[k].clone()
+                copied["head"] += 1
+
+    student.load_state_dict(new_state)
+    del ck, t_state
+    return copied
 
 
 class OnnxSurfaceReranker:
@@ -207,6 +391,7 @@ class OnnxSurfaceReranker:
         threads: int = 2,
         gamma: float = 1.0,
         providers: Optional[Sequence[str]] = None,
+        max_ctx: int = 0,
     ):
         import onnxruntime as ort
 
@@ -227,12 +412,23 @@ class OnnxSurfaceReranker:
         self.meta_gamma: Optional[float] = (
             float(meta["gamma"]) if "gamma" in meta else None
         )
+        # 文脈長はモデル側の設定（ONNX メタデータ）に合わせる。古いモデルには
+        # max_ctx が無いので既定値（MAX_CTX_LEN）にフォールバックする。
+        meta_ctx = meta.get("max_ctx")
+        if max_ctx > 0:
+            self.max_ctx = int(max_ctx)
+        elif meta_ctx is not None and str(meta_ctx).isdigit():
+            self.max_ctx = int(meta_ctx)
+        else:
+            self.max_ctx = MAX_CTX_LEN
 
     def score(self, ctx: str, surfaces: Sequence[str]) -> np.ndarray:
         """候補表記リストの自然さスコア ``(K,)`` を返す。"""
         if not surfaces:
             return np.zeros((0,), dtype=np.float32)
-        input_ids, attention_mask = encode_surface_batch(ctx, surfaces, self.vocab)
+        input_ids, attention_mask = encode_surface_batch(
+            ctx, surfaces, self.vocab, max_ctx=self.max_ctx
+        )
         out = self.sess.run(
             None,
             {"input_ids": input_ids, "attention_mask": attention_mask},

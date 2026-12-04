@@ -7,12 +7,12 @@
     colab exec -s nayuta-surface -f scripts/colab_train_surface.py
 
     # 完了後に生成物を回収し、必ず VM を停止する
-    colab download -s nayuta-surface /content/drive/MyDrive/nayuta-surface/surface_reranker_pretrained-2l.onnx android/app/src/main/assets/model/surface_reranker.onnx
-    colab download -s nayuta-surface /content/drive/MyDrive/nayuta-surface/eval_pretrained-2l_int8.json logs/surface/eval_pretrained-2l_int8.json
+    colab download -s nayuta-surface /content/drive/MyDrive/nayuta-surface-v2/surface_reranker_pretrained-2l.onnx android/app/src/main/assets/model/surface_reranker.onnx
+    colab download -s nayuta-surface /content/drive/MyDrive/nayuta-surface-v2/eval_pretrained-2l_int8.json logs/surface/eval_pretrained-2l_int8.json
     colab stop -s nayuta-surface
 
 出力先は ``--out-dir`` で指定する。省略時は Google Drive がマウント済み（``/content/drive/MyDrive``
-が存在する）なら ``/content/drive/MyDrive/nayuta-surface``、無ければ ``<repo-root>/logs/surface``
+が存在する）なら ``/content/drive/MyDrive/nayuta-surface-v2``、無ければ ``<repo-root>/logs/surface``
 にフォールバックする。Drive 上に置くと VM が切断されても生成物が残る。
 
 すべてのステップは出力ファイルが存在すればスキップする（冪等・途中再開可能）。
@@ -32,8 +32,9 @@ import urllib.request
 from pathlib import Path
 
 # Drive がマウントされていれば生成物を Drive 配下に置く（VM 切断でも残る）。
+# v1 の成果物（nayuta-surface）を消さずに残すため、v2 は別ディレクトリに書く。
 DRIVE_ROOT = "/content/drive/MyDrive"
-DRIVE_OUT_DIRNAME = "nayuta-surface"
+DRIVE_OUT_DIRNAME = "nayuta-surface-v2"
 DEFAULT_STUDENT_ARCHS = "pretrained-2l,pretrained-1l,scratch-small"
 
 # 生徒アーキテクチャごとの蒸留学習ハイパーパラメータ。
@@ -41,18 +42,25 @@ DEFAULT_STUDENT_ARCHS = "pretrained-2l,pretrained-1l,scratch-small"
 # scratch-* は SVD 初期化から育てるため lr を大きくエポックも多めに取る。
 PRETRAINED_STUDENT_HP = {
     "lr": "5e-5",
-    "epochs": 3,
+    "epochs": 4,
     "batch_sentences": 16,
     "grad_accum": 2,
 }
 SCRATCH_STUDENT_HP = {
     "lr": "3e-4",
-    "epochs": 6,
+    "epochs": 8,
     "batch_sentences": 32,
     "grad_accum": 1,
 }
-DISTILL_ALPHA = "0.5"
+# v2 共通の蒸留設定。CLS 単独プーリングの伸び悩みを潰すため、
+# 表記スパンの平均・最大も見る cls_surf_mean_max にし、教師の生スコア分布
+# （水準 + 相対順序）も併せて転写する。
+STUDENT_POOLING = "cls_surf_mean_max"
+DISTILL_ALPHA = "0.3"
+DISTILL_RAW_MSE = "0.5"
+DISTILL_RAW_KL = "0.5"
 DISTILL_TEMP = "2.0"
+TEACHER_POOLING = "cls_surf_mean_max"
 
 
 def resolve_out_dir(root: str, explicit: str) -> str:
@@ -71,6 +79,7 @@ def build_student_train_cmd(
     train_jsonl: str,
     dev_jsonl: str,
     scratch_epochs: int,
+    teacher_pt: str = "",
 ) -> list[str]:
     """生徒 1 アーキ分の蒸留学習コマンドを組み立てる（アーキ系統で HP を変える）。"""
     hp = dict(
@@ -88,10 +97,18 @@ def build_student_train_cmd(
         "--batch-sentences", str(hp["batch_sentences"]),
         "--grad-accum", str(hp["grad_accum"]),
         "--lr", hp["lr"],
+        "--pooling", STUDENT_POOLING,
         "--distill-alpha", DISTILL_ALPHA,
+        "--distill-raw-mse", DISTILL_RAW_MSE,
+        "--distill-raw-kl", DISTILL_RAW_KL,
         "--distill-temp", DISTILL_TEMP,
     ]
-    if arch.startswith("scratch-"):
+    if arch.startswith("pretrained-"):
+        # 教師の埋め込みと等間隔層をコピーして初期化する（ゼロから蒸留しない）
+        cmd += ["--layer-select", "even"]
+        if teacher_pt:
+            cmd += ["--init-from-teacher", teacher_pt]
+    else:
         # 事前学習埋め込みを持たないランダム初期化生徒だけ SVD 初期化する
         cmd.append("--init-svd")
     return cmd
@@ -210,7 +227,7 @@ def main() -> None:
         default="",
         help=(
             "生成物の保存先。省略時は /content/drive/MyDrive があれば "
-            "/content/drive/MyDrive/nayuta-surface、無ければ <repo-root>/logs/surface"
+            "/content/drive/MyDrive/nayuta-surface-v2、無ければ <repo-root>/logs/surface"
         ),
     )
     ap.add_argument(
@@ -221,15 +238,15 @@ def main() -> None:
             "pretrained-{1,2,3,4}l / scratch-small / scratch-tiny が使える"
         ),
     )
-    ap.add_argument("--wiki-train-n", type=int, default=30000, help="学習用 Wikipedia 文数")
-    ap.add_argument("--sns-train-n", type=int, default=20000, help="学習用 国会会議録 文数")
+    ap.add_argument("--wiki-train-n", type=int, default=35000, help="学習用 Wikipedia 文数")
+    ap.add_argument("--sns-train-n", type=int, default=25000, help="学習用 国会会議録 文数")
     ap.add_argument("--nbest-workers", type=int, default=max((os.cpu_count() or 2) // 2, 1))
     ap.add_argument("--teacher-epochs", type=int, default=2)
     ap.add_argument(
         "--student-epochs",
         type=int,
         default=SCRATCH_STUDENT_HP["epochs"],
-        help="scratch-* 生徒のエポック数（pretrained-* は 3 固定）",
+        help="scratch-* 生徒のエポック数（pretrained-* は 4 固定）",
     )
     ap.add_argument("--eval-limit", type=int, default=500, help="4 評価セットの文数上限（0=全件）")
     args = ap.parse_args()
@@ -391,6 +408,7 @@ def main() -> None:
                 "--batch-sentences", "16",
                 "--grad-accum", "2",
                 "--lr", "3e-5",
+                "--pooling", TEACHER_POOLING,
                 "--dump-teacher-out", train_with_teacher,
                 "--dump-teacher-dev-out", dev_with_teacher,
             ],
@@ -418,6 +436,7 @@ def main() -> None:
                     train_with_teacher,
                     dev_with_teacher,
                     args.student_epochs,
+                    teacher_pt,
                 ),
                 cwd=root,
             )

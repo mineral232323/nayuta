@@ -39,6 +39,7 @@ from train.evaluate_rerank import edit_distance  # noqa: E402
 from train.evaluate_v2 import OnnxScorer, gold_info, load_rows  # noqa: E402
 from train.scorer import CharVocab  # noqa: E402
 from train.surface_reranker import (  # noqa: E402
+    MAX_CTX_LEN,
     PRETRAINED_NAME,
     OnnxSurfaceReranker,
     build_surface_reranker,
@@ -61,10 +62,15 @@ class TorchSurfaceScorer:
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.vocab = CharVocab(vocab_path)
         ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        # 旧 v1 チェックポイントには pooling 等が無いので v1 互換値へフォールバックする
+        self.max_ctx = int(ck.get("max_ctx", MAX_CTX_LEN))
         self.model = build_surface_reranker(
             ck.get("arch", "scratch-small"),
             vocab_size=int(ck.get("vocab_size", self.vocab.size)),
             model_name=ck.get("model_name", PRETRAINED_NAME),
+            pooling=ck.get("pooling", "cls"),
+            sep_id=int(ck.get("sep_id", 2)),
+            layer_select=ck.get("layer_select", "first"),
         )
         self.model.load_state_dict(ck["model"])
         self.model.to(self.device).eval()
@@ -74,7 +80,9 @@ class TorchSurfaceScorer:
     def score(self, ctx: str, surfaces: Sequence[str]) -> np.ndarray:
         if not surfaces:
             return np.zeros((0,), dtype=np.float32)
-        ids, mask = encode_surface_batch(ctx, surfaces, self.vocab)
+        ids, mask = encode_surface_batch(
+            ctx, surfaces, self.vocab, max_ctx=self.max_ctx
+        )
         t_ids = torch.from_numpy(ids).to(self.device)
         t_mask = torch.from_numpy(mask).to(self.device)
         out = self.model(t_ids, t_mask).float().cpu().numpy()

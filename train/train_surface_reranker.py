@@ -31,6 +31,14 @@
         --train logs/surface/train_with_teacher.jsonl --dev logs/surface/dev_with_teacher.jsonl \
         --out logs/surface/student_pretrained-2l.pt --epochs 3 --lr 5e-5 \
         --batch-sentences 16 --grad-accum 2 --distill-alpha 0.5 --distill-temp 2.0
+
+例（v2 生徒・表記スパンプーリング + 教師からの初期化 + 生スコア蒸留）:
+    uv run python -m train.train_surface_reranker \
+        --arch pretrained-2l --layer-select even \
+        --pooling cls_surf_mean_max --init-from-teacher logs/surface/teacher_12l.pt \
+        --train logs/surface/train_with_teacher.jsonl --dev logs/surface/dev_with_teacher.jsonl \
+        --out logs/surface/student_pretrained-2l_v2.pt --epochs 4 --lr 5e-5 \
+        --distill-alpha 0.3 --distill-raw-mse 0.5 --distill-raw-kl 0.5 --distill-temp 2.0
 """
 
 from __future__ import annotations
@@ -59,6 +67,7 @@ from train.surface_reranker import (  # noqa: E402
     SurfaceReranker,
     build_surface_reranker,
     init_student_embeddings_svd,
+    init_student_from_teacher,
 )
 
 
@@ -157,9 +166,21 @@ def compute_batch_loss(
     fuse_cost: bool = True,
     distill_alpha: float = 0.0,
     distill_temp: float = 2.0,
+    distill_raw_mse: float = 0.0,
+    distill_raw_kl: float = 0.0,
     amp_dtype: Optional[torch.dtype] = None,
 ) -> Tuple[torch.Tensor, int, int, int]:
-    """バッチの損失と (文数, 1段目正解数, 2段目正解数) を返す。"""
+    """バッチの損失と (文数, 1段目正解数, 2段目正解数) を返す。
+
+    教師スコアがあるときの損失は
+
+    ``loss = (1 - alpha) * ce + alpha * kl_fused + mse_w * mse_raw + klraw_w * kl_raw``
+
+    （``kl_fused`` / ``mse_raw`` / ``kl_raw`` は対応する重みが 0 より大きいときだけ加算）。
+    ``mse_raw`` は文内で中心化した生スコアの SmoothL1、``kl_raw`` は ``stage1_cost`` を
+    除いた純粋な「表記の自然さ」分布の KL で、教師の絶対水準と相対順序の両方を
+    素直に転写するために併用する。
+    """
     input_ids = batch_tensors["input_ids"].to(device, non_blocking=True)
     attention_mask = batch_tensors["attention_mask"].to(device, non_blocking=True)
 
@@ -176,6 +197,8 @@ def compute_batch_loss(
     gold_list = batch_tensors["gold"]
     teacher_list = batch_tensors["teacher_scores"]
     t_gamma = float(batch_tensors["teacher_gamma"])
+    has_teacher = teacher_list is not None
+    temp = max(distill_temp, 1e-3)
 
     losses: List[torch.Tensor] = []
     n_sent = len(slices)
@@ -194,17 +217,27 @@ def compute_batch_loss(
 
         target = torch.tensor(gi, dtype=torch.long, device=device)
         ce = F.cross_entropy(z.unsqueeze(0), target.unsqueeze(0))
+        loss = ce
 
-        if teacher_list is not None and distill_alpha > 0.0:
+        if has_teacher:
             t_sc = torch.tensor(teacher_list[idx], dtype=torch.float32, device=device)
-            z_t = (-c_t + t_gamma * t_sc) if fuse_cost else t_sc
-            temp = max(distill_temp, 1e-3)
-            p_t = F.softmax(z_t / temp, dim=-1)
-            log_p_s = F.log_softmax(z / temp, dim=-1)
-            kl = F.kl_div(log_p_s, p_t, reduction="sum") * (temp * temp)
-            loss = (1.0 - distill_alpha) * ce + distill_alpha * kl
-        else:
-            loss = ce
+            if distill_alpha > 0.0:
+                z_t = (-c_t + t_gamma * t_sc) if fuse_cost else t_sc
+                p_t = F.softmax(z_t / temp, dim=-1)
+                log_p_s = F.log_softmax(z / temp, dim=-1)
+                kl_fused = F.kl_div(log_p_s, p_t, reduction="sum") * (temp * temp)
+                loss = (1.0 - distill_alpha) * ce + distill_alpha * kl_fused
+            if distill_raw_mse > 0.0 and sc.numel() > 1:
+                mse_raw = F.smooth_l1_loss(
+                    sc - sc.mean(), t_sc - t_sc.mean()
+                )
+                loss = loss + distill_raw_mse * mse_raw
+            if distill_raw_kl > 0.0:
+                # stage1_cost を除いた「表記の自然さ」分布のみを蒸留する
+                p_raw = F.softmax(t_sc / temp, dim=-1)
+                log_p_raw = F.log_softmax(sc / temp, dim=-1)
+                kl_raw = F.kl_div(log_p_raw, p_raw, reduction="sum") * (temp * temp)
+                loss = loss + distill_raw_kl * kl_raw
         losses.append(loss)
 
     return torch.stack(losses).mean(), n_sent, n_s1_ok, n_s2_ok
@@ -311,6 +344,8 @@ def save_checkpoint(
     vocab_size: int,
     model_name: str,
     metrics: Dict[str, Any],
+    *,
+    layer_select: str = "even",
 ) -> None:
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     torch.save(
@@ -321,6 +356,11 @@ def save_checkpoint(
             "model_name": model_name,
             "gamma": float(model.gamma.item()),
             "metrics": metrics,
+            # 推論側（ONNX / Kotlin）が入力契約を合わせるためのモデル設定
+            "pooling": model.pooling,
+            "sep_id": int(model.sep_id),
+            "layer_select": layer_select,
+            "max_ctx": MAX_CTX_LEN,
             "model": model.state_dict(),
         },
         path,
@@ -346,7 +386,7 @@ def main() -> None:
     ap.add_argument("--model-name", default=PRETRAINED_NAME)
     ap.add_argument("--vocab", default="android/app/src/main/assets/model/vocab.txt")
     ap.add_argument("--train", required=True, help="学習用 N-best JSONL")
-    ap.add_argument("--dev", default="", help="検証用 N-best JSONL（省略時は train の末尾 5% を分割）")
+    ap.add_argument("--dev", default="", help="検証用 N-best JSONL（省略時は train の末尾 5%% を分割。分割前にシャッフルする）")
     ap.add_argument("--out", required=True, help="最良チェックポイント保存先 .pt")
     ap.add_argument("--init-ckpt", default="", help="既存チェックポイントから再開")
     ap.add_argument("--init-svd", action="store_true", help="生徒の文字埋め込みを事前学習 BERT の SVD で初期化")
@@ -364,6 +404,35 @@ def main() -> None:
     ap.add_argument("--no-fuse-cost", dest="fuse_cost", action="store_false", default=True)
     ap.add_argument("--distill-alpha", type=float, default=0.0, help="蒸留 KL 重み (0=CEのみ)")
     ap.add_argument("--distill-temp", type=float, default=2.0, help="蒸留温度 T")
+    ap.add_argument(
+        "--distill-raw-mse",
+        type=float,
+        default=0.0,
+        help="蒸留時の文内中心化生スコア SmoothL1 損失の重み（0=使わない）",
+    )
+    ap.add_argument(
+        "--distill-raw-kl",
+        type=float,
+        default=0.0,
+        help="蒸留時の表記自然さ分布（stage1_cost 抜き）KL 損失の重み（0=使わない）",
+    )
+    ap.add_argument(
+        "--pooling",
+        default="cls_surf_mean_max",
+        choices=["cls_surf_mean_max", "cls"],
+        help="ヘッド入力のプーリング（cls=旧 v1 互換 / cls_surf_mean_max=CLS+表記平均+表記最大）",
+    )
+    ap.add_argument(
+        "--layer-select",
+        default="even",
+        choices=["even", "first"],
+        help="pretrained-Nl の層抽出方法（even=等間隔 / first=先頭 N 層）",
+    )
+    ap.add_argument(
+        "--init-from-teacher",
+        default="",
+        help="教師チェックポイント（teacher_12l.pt）から埋め込み・対応層をコピーして初期化",
+    )
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--log-every", type=int, default=50)
     ap.add_argument("--dump-teacher-out", default="", help="学習完了後に train へ教師スコアを付与して書き出すパス")
@@ -385,6 +454,10 @@ def main() -> None:
     if args.dev:
         dev_rows = load_jsonl(args.dev, args.limit_dev)
     else:
+        # 自動分割では「末尾 N 件を dev」にすると、データが発生順（例: wiki を先に
+        # 全部、sns を後に全部）に並んでいると dev が特定ドメインに偏り、
+        # dev 精度が実運用と無関係になる。必ずシャッフルしてから分割する。
+        random.Random(args.seed).shuffle(train_rows)
         n_dev = max(min(len(train_rows) // 20, 2000), min(200, len(train_rows) // 5))
         # 極端に小さいデータでは分割せず全件を学習に使う（0 件時の負のインデックス対策）
         if n_dev > 0:
@@ -393,6 +466,19 @@ def main() -> None:
         else:
             dev_rows = []
     print(f"train={len(train_rows)} dev={len(dev_rows)}", flush=True)
+
+    def _ctx_rate(rows: Sequence[Dict[str, Any]]) -> float:
+        if not rows:
+            return 0.0
+        n = sum(1 for r in rows if (r.get("ctx") or "").strip())
+        return n / len(rows)
+
+    # 文脈付き率（ctx_rate）は dev 偏りの検出に効くので必ずログに出す
+    print(
+        f"ctx_rate: train={_ctx_rate(train_rows)*100:.1f}% "
+        f"dev={_ctx_rate(dev_rows)*100:.1f}%",
+        flush=True,
+    )
     if not train_rows:
         raise SystemExit("学習データが 0 件です")
 
@@ -402,11 +488,26 @@ def main() -> None:
         model_name=args.model_name,
         dropout=args.dropout,
         init_gamma=args.init_gamma,
+        pooling=args.pooling,
+        # [SEP] の id は語彙ファイル由来（この語彙では 3）。モデル既定値に頼らず
+        # 実際の語彙から渡し、チェックポイントにも保存する。
+        sep_id=vocab.sep,
+        layer_select=args.layer_select,
     )
     if args.init_ckpt:
         ck = torch.load(args.init_ckpt, map_location="cpu", weights_only=False)
         model.load_state_dict(ck["model"], strict=False)
         print(f"loaded init checkpoint: {args.init_ckpt}", flush=True)
+    elif args.init_from_teacher:
+        copied = init_student_from_teacher(
+            model, args.init_from_teacher, layer_select=args.layer_select
+        )
+        print(
+            f"initialized student from teacher {args.init_from_teacher}: "
+            f"embeddings={copied['embeddings']} layers={copied['layers']} "
+            f"head={copied['head']} (layer_select={args.layer_select})",
+            flush=True,
+        )
     elif args.init_svd and args.arch.startswith("scratch-"):
         # 事前学習済み埋め込みを持つ pretrained-* は SVD 初期化を行わない
         print(f"initializing student embeddings via SVD from {args.model_name}...", flush=True)
@@ -466,6 +567,8 @@ def main() -> None:
                 fuse_cost=args.fuse_cost,
                 distill_alpha=args.distill_alpha,
                 distill_temp=args.distill_temp,
+                distill_raw_mse=args.distill_raw_mse,
+                distill_raw_kl=args.distill_raw_kl,
                 amp_dtype=amp_dtype,
             )
             scaled_loss = loss / args.grad_accum
@@ -523,7 +626,15 @@ def main() -> None:
         if dev_m["stage2_acc"] > best_acc:
             best_acc = dev_m["stage2_acc"]
             best_metrics = dict(dev_m, epoch=ep)
-            save_checkpoint(args.out, model, args.arch, vocab.size, args.model_name, best_metrics)
+            save_checkpoint(
+                args.out,
+                model,
+                args.arch,
+                vocab.size,
+                args.model_name,
+                best_metrics,
+                layer_select=args.layer_select,
+            )
             print(f"  -> saved best checkpoint to {args.out}", flush=True)
 
     # 最良モデルをロードして教師ロジットダンプ（要求された場合）
