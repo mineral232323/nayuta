@@ -33,6 +33,20 @@ object KeyboardColors {
         val candidateSelectedBackground: Int,
         val divider: Int,
         val ripple: Int,
+        // ---- QWERTY（英字・記号）専用トークン ----
+        val accentKey: Int,
+        val accentKeyPressed: Int,
+        val accentKeyText: Int,
+        val activeKey: Int,
+        val activeKeyPressed: Int,
+        val activeKeyText: Int,
+        val lockedKey: Int,
+        val lockedKeyPressed: Int,
+        val lockedKeyText: Int,
+        val keyHintText: Int,
+        val keyBottomShadow: Int,
+        val popupSelectedBackground: Int,
+        val popupSelectedText: Int,
     )
 
     /**
@@ -58,6 +72,19 @@ object KeyboardColors {
         candidateSelectedBackground = Color.parseColor("#D3E3FD"),
         divider = Color.parseColor("#E3E6EA"),
         ripple = Color.parseColor("#1F000000"),
+        accentKey = Color.parseColor("#0B57D0"),
+        accentKeyPressed = Color.parseColor("#0842A0"),
+        accentKeyText = Color.parseColor("#FFFFFF"),
+        activeKey = Color.parseColor("#D3E3FD"),
+        activeKeyPressed = Color.parseColor("#C2D7FC"),
+        activeKeyText = Color.parseColor("#041E49"),
+        lockedKey = Color.parseColor("#0B57D0"),
+        lockedKeyPressed = Color.parseColor("#0842A0"),
+        lockedKeyText = Color.parseColor("#FFFFFF"),
+        keyHintText = Color.parseColor("#747775"),
+        keyBottomShadow = Color.parseColor("#1A000000"),
+        popupSelectedBackground = Color.parseColor("#0B57D0"),
+        popupSelectedText = Color.parseColor("#FFFFFF"),
     )
 
     /**
@@ -83,6 +110,19 @@ object KeyboardColors {
         candidateSelectedBackground = Color.parseColor("#0842A0"),
         divider = Color.parseColor("#3C4043"),
         ripple = Color.parseColor("#1FFFFFFF"),
+        accentKey = Color.parseColor("#A8C7FA"),
+        accentKeyPressed = Color.parseColor("#8AB4F8"),
+        accentKeyText = Color.parseColor("#041E49"),
+        activeKey = Color.parseColor("#394B72"),
+        activeKeyPressed = Color.parseColor("#465B88"),
+        activeKeyText = Color.parseColor("#D3E3FD"),
+        lockedKey = Color.parseColor("#A8C7FA"),
+        lockedKeyPressed = Color.parseColor("#8AB4F8"),
+        lockedKeyText = Color.parseColor("#041E49"),
+        keyHintText = Color.parseColor("#8E918F"),
+        keyBottomShadow = Color.parseColor("#40000000"),
+        popupSelectedBackground = Color.parseColor("#A8C7FA"),
+        popupSelectedText = Color.parseColor("#041E49"),
     )
 
     @Volatile
@@ -135,4 +175,45 @@ object KeyboardColors {
     val candidateSelectedBackground: Int get() = palette.candidateSelectedBackground
     val divider: Int get() = palette.divider
     val ripple: Int get() = palette.ripple
+
+    // ---- QWERTY（英字・記号）専用トークン ----
+
+    /** Enter キー（[KeyVisualStyle.ACCENT]）の通常面。 */
+    val accentKey: Int get() = palette.accentKey
+
+    /** Enter キーの押下面。 */
+    val accentKeyPressed: Int get() = palette.accentKeyPressed
+
+    /** Enter キーの文字色。 */
+    val accentKeyText: Int get() = palette.accentKeyText
+
+    /** Shift ON（[KeyVisualStyle.ACTIVE]）の面。 */
+    val activeKey: Int get() = palette.activeKey
+
+    /** Shift ON の押下面。 */
+    val activeKeyPressed: Int get() = palette.activeKeyPressed
+
+    /** Shift ON の文字色。 */
+    val activeKeyText: Int get() = palette.activeKeyText
+
+    /** CapsLock（[KeyVisualStyle.LOCKED]）の面。 */
+    val lockedKey: Int get() = palette.lockedKey
+
+    /** CapsLock の押下面。 */
+    val lockedKeyPressed: Int get() = palette.lockedKeyPressed
+
+    /** CapsLock の文字色（インジケータの色にも使う）。 */
+    val lockedKeyText: Int get() = palette.lockedKeyText
+
+    /** キー右上の長押しヒント文字色。 */
+    val keyHintText: Int get() = palette.keyHintText
+
+    /** QWERTY キー下端 1dp の薄い立体エッジ。 */
+    val keyBottomShadow: Int get() = palette.keyBottomShadow
+
+    /** 長押しポップアップの選択中セル背景。 */
+    val popupSelectedBackground: Int get() = palette.popupSelectedBackground
+
+    /** 長押しポップアップの選択中セル文字色。 */
+    val popupSelectedText: Int get() = palette.popupSelectedText
 }
