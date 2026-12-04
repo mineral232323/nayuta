@@ -204,7 +204,7 @@ class SettingsActivity : AppCompatActivity() {
                 )
                 addView(divider())
                 addView(
-                    switchRow("表記文 AI 再ランク（接戦時のみ）", NayutaSettings.surfaceRerankEnabled) { on ->
+                    switchRow("表記文 AI 補正（2 段目 Refiner）", NayutaSettings.surfaceRerankEnabled) { on ->
                         NayutaSettings.surfaceRerankEnabled = on
                     },
                 )

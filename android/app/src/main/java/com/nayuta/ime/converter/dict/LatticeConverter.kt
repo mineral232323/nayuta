@@ -6,7 +6,7 @@ import com.nayuta.ime.converter.Converter
 import com.nayuta.ime.converter.Segment
 import com.nayuta.ime.converter.bert.BertScorer
 import com.nayuta.ime.converter.bert.OnlineLearner
-import com.nayuta.ime.converter.bert.SurfaceReranker
+import com.nayuta.ime.converter.bert.SurfaceRefiner
 
 /**
  * 単語ラティス + bigram 誘導ビーム + BERT 再ランクによるかな漢字変換。
@@ -62,7 +62,7 @@ class LatticeConverter(
     private var bigramTried = false
 
     @Volatile
-    private var surfaceReranker: SurfaceReranker? = null
+    private var surfaceRefiner: SurfaceRefiner? = null
 
     @Volatile
     private var surfaceTried = false
@@ -138,15 +138,15 @@ class LatticeConverter(
         }
     }
 
-    /** 2 段目: 表記文リランカー（設定オフまたはモデル未配置なら null）。 */
-    private fun surfaceRerankerOrNull(): SurfaceReranker? {
+    /** 2 段目: 表記 Refiner（設定オフまたはモデル未配置なら null）。 */
+    private fun surfaceRefinerOrNull(): SurfaceRefiner? {
         if (!com.nayuta.ime.NayutaSettings.surfaceRerankEnabled) return null
-        if (surfaceTried) return surfaceReranker
+        if (surfaceTried) return surfaceRefiner
         synchronized(this) {
-            if (surfaceTried) return surfaceReranker
-            surfaceReranker = SurfaceReranker.loadOrNull(appContext)
+            if (surfaceTried) return surfaceRefiner
+            surfaceRefiner = SurfaceRefiner.loadOrNull(appContext)
             surfaceTried = true
-            return surfaceReranker
+            return surfaceRefiner
         }
     }
 
@@ -159,6 +159,8 @@ class LatticeConverter(
         val paths: List<List<Arc>>,
         /** 1 段目 BERT の `logP`（スパンキー → 表記 → 値）。BERT 無しなら null。 */
         val logp: Map<Long, Map<String, Float>>?,
+        /** 2 段目 Refiner の結果（`p_err` / `fused`）。未実行なら null。 */
+        val refiner: RefinerApplyResult? = null,
     )
 
     /**
@@ -228,10 +230,11 @@ class LatticeConverter(
         val best = ranked.paths.firstOrNull() ?: return emptyList()
         if (best.isEmpty()) return emptyList()
         val source = dictionarySource(dictionary(), MAX_CANDIDATES)
-        return best.map { a ->
+        return best.mapIndexed { i, a ->
             val span = reading.substring(a.start, a.end)
             val logp = ranked.logp?.get(spanKey(a.start, a.end))
             val spanCands = source.candidates(reading, a.start, a.end).orEmpty()
+            val refinerErrProb = ranked.refiner?.errProbs?.getOrNull(i)
             val (ambiguous, ambiguityScore) = evaluateSegmentAmbiguity(
                 chosenSurface = a.surface,
                 chosenCost = a.cost,
@@ -239,6 +242,7 @@ class LatticeConverter(
                 spanCandidates = spanCands,
                 logp = logp,
                 beta = BETA,
+                refinerErrProb = refinerErrProb,
             )
             Segment(
                 start = a.start,
@@ -251,6 +255,7 @@ class LatticeConverter(
                     spanCandidates = spanCands,
                     logp = logp,
                     reading = span,
+                    refinerScores = ranked.refiner?.fusedScores?.getOrNull(i),
                 ),
                 ambiguous = ambiguous,
                 ambiguityScore = ambiguityScore,
@@ -315,33 +320,72 @@ class LatticeConverter(
             for (j in surfaces.indices) m[surfaces[j]] = lps[j]
             logp[key] = m
         }
+        val lm = bigramOrNull()?.let { bigramCost(it) }
         val stage1 = rerankScored(
             paths = paths,
             logp = logp,
-            lm = bigramOrNull()?.let { bigramCost(it) },
+            lm = lm,
             beta = BETA,
             userCost = USER_COST,
         )
-        val sr = surfaceRerankerOrNull() ?: return RankedPaths(stage1.map { it.second }, logp)
+        val refiner = surfaceRefinerOrNull() ?: return RankedPaths(stage1.map { it.second }, logp)
         return try {
             val t0 = System.currentTimeMillis()
-            val res = rerankBySurface(
-                scoredPaths = stage1,
-                topK = SURFACE_TOP_K,
-                marginThreshold = SURFACE_MARGIN_THRESHOLD,
-                gamma = sr.gamma,
+            val best = stage1.firstOrNull()?.second ?: return RankedPaths(emptyList(), logp)
+            if (best.isEmpty()) return RankedPaths(stage1.map { it.second }, logp)
+
+            // 1 位経路の各文節について辞書候補と局所スコア s1_local を組み立てる
+            val source = dictionarySource(d, MAX_CANDIDATES)
+            val spanCands = best.map { a ->
+                buildRefinerSpanCandidates(
+                    chosen = a,
+                    dictCandidates = source.candidates(reading, a.start, a.end).orEmpty(),
+                    maxCandidates = refiner.maxCandidates,
+                )
+            }
+            val s1 = computeSpanLocalScores(
+                path = best,
+                spanCands = spanCands,
+                lm = lm,
+                logp = logp,
+                beta = BETA,
+            )
+            val out = refiner.refine(
+                context = context,
+                surfaces = best.map { it.surface },
+                candidates = spanCands.map { c -> c.map { it.surface } },
+            )
+            val applied = applySurfaceRefiner(
+                path = best,
+                spanCands = spanCands,
+                s1Scores = s1,
+                errProbs = out.errProbs,
+                candLogits = out.candLogits,
+                gammaCand = refiner.gammaCand,
                 userCost = USER_COST,
-            ) { surfaces -> sr.score(context, surfaces) }
-            if (res.triggered) {
+            )
+
+            // 修正経路を先頭に置き、同一表記の経路は重複させない
+            val merged = ArrayList<List<Arc>>(stage1.size + 1)
+            val seen = HashSet<String>(stage1.size * 2)
+            fun add(p: List<Arc>) {
+                val key = buildString { for (a in p) append(a.surface) }
+                if (seen.add(key)) merged.add(p)
+            }
+            if (applied.repairedCount > 0) add(applied.path)
+            for ((_, p) in stage1) add(p)
+
+            if (applied.repairedCount > 0) {
                 Log.d(
                     "NayutaSurface",
-                    "rerank triggered reading=$reading top=${res.paths.firstOrNull()?.joinToString("") { it.surface }} " +
+                    "refiner repaired=${applied.repairedCount} reading=$reading " +
+                        "best=${buildString { for (a in applied.path) append(a.surface) }} " +
                         "elapsed=${System.currentTimeMillis() - t0}ms",
                 )
             }
-            RankedPaths(res.paths, logp)
+            RankedPaths(merged, logp, applied)
         } catch (e: Throwable) {
-            Log.e("NayutaSurface", "stage 2 rerank failed; using stage 1", e)
+            Log.e("NayutaSurface", "stage 2 refiner failed; using stage 1", e)
             RankedPaths(stage1.map { it.second }, logp)
         }
     }
@@ -440,14 +484,11 @@ class LatticeConverter(
          */
         private const val USER_COST = 0
 
-        /** 2 段目表記文リランカーで採点する上位候補数。 */
-        private const val SURFACE_TOP_K = 8
-
         /**
-         * 2 段目の確信度ゲート閾値（1/100 nat 単位 = 3.0 nat）。
-         * 1 段目の 1 位と 2 位のコスト差がこの値以上なら 2 段目をスキップして省電力を保つ。
-         * Step 0 分析で発火率 ~55%・修正可能誤りカバー率 ~94〜96% のスイートスポット。
+         * 2 段目 Refiner の自動修正ゲート（`p_err >= 0.15` かつ `fused` 逆転）は
+         * [REFINER_TAU_ERR_APPLY] / [REFINER_TAU_MARGIN] をそのまま使う。
+         * モデルは Phase 2 `pretrained-2l` int8（`B=1` 1 パス）に置き換えたので、
+         * Phase 1 の確信度ゲート（候補数・1 位 2 位マージン）は持たない。
          */
-        private const val SURFACE_MARGIN_THRESHOLD = 300
     }
 }

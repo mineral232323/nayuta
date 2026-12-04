@@ -420,6 +420,189 @@ internal fun rerankBySurface(
 }
 
 // ----------------------------------------------------------------------
+// 2 段目 表記 Refiner（Phase 2・B=1）の統合ロジック
+// ----------------------------------------------------------------------
+//
+// Python 側の `train/build_refiner_data.py`（局所スコア `s1_local` の組み立て）と
+// `train/eval_surface_refiner.py`（自動修正ゲート）を、端末の純 Kotlin に写したもの。
+// 片方を直すときはもう片方も直すこと。
+
+/** 自動修正を発火させる `p_err` の下限（`tau_err_apply`）。 */
+internal const val REFINER_TAU_ERR_APPLY = 0.15f
+
+/** 自動修正に必要な `fused` の逆転幅（`tau_margin`）。0 は「上回れば適用」。 */
+internal const val REFINER_TAU_MARGIN = 0.0f
+
+/** Step 2-A 曖昧語フォーカス（ベータ）で「誤り候補」とみなす `p_err` の閾値（`tau_ux`）。 */
+internal const val REFINER_AMBIGUITY_ERR_THRESHOLD = 0.25f
+
+/** `logP` が採点対象に無い候補へ与える既定値（nat）。1 段目本体と同じ。 */
+internal const val REFINER_DEFAULT_LOGP = -6.0f
+
+/**
+ * 1 文節分の Refiner 候補列を組む（`build_refiner_data._span_candidates` と同一）。
+ *
+ * 辞書候補をコスト昇順で最大 [maxCandidates] 件取り、[chosen] の表記が含まれなければ
+ * 末尾に足す（上限を超えるときは末尾と置き換える）。
+ */
+internal fun buildRefinerSpanCandidates(
+    chosen: Arc,
+    dictCandidates: List<ArcCandidate>,
+    maxCandidates: Int,
+): List<ArcCandidate> {
+    if (maxCandidates <= 0) return emptyList()
+    val out = ArrayList<ArcCandidate>(maxCandidates)
+    val seen = HashSet<String>()
+    for (c in dictCandidates.sortedBy { it.cost }) {
+        if (out.size >= maxCandidates) break
+        if (!seen.add(c.surface)) continue
+        out.add(c)
+    }
+    if (chosen.surface !in seen) {
+        if (out.size >= maxCandidates) out.removeAt(out.size - 1)
+        out.add(ArcCandidate(chosen.surface, chosen.cost))
+    }
+    return out
+}
+
+/**
+ * `conn(prev, cur)`。bigram 未登録（および BOS）は**後続語の unigram コスト**へ
+ * フォールバックする。戻り値は nat 単位（辞書は 1/100 nat なので 100 で割る）。
+ */
+private fun connCost(lm: BigramCost?, prev: String?, cur: String, curUnigram: Int): Float {
+    val v = if (prev == null) null else lm?.cost(prev, cur)
+    return (v ?: curUnigram) / 100f
+}
+
+/**
+ * 各候補の局所スコア `s1_local(w, j)` を計算する（nat 単位・大きいほど良い）。
+ *
+ * ```
+ * local_cost(w, j) = conn(prev, c_j) + conn(c_j, next) - beta * logp(w, c_j)
+ * s1_local(w, j)   = -local_cost(w, j)
+ * ```
+ *
+ * 隣接文節は [path] の採用表記で固定する（先頭は左項なし、末尾は右項なし）。
+ */
+internal fun computeSpanLocalScores(
+    path: List<Arc>,
+    spanCands: List<List<ArcCandidate>>,
+    lm: BigramCost?,
+    logp: Map<Long, Map<String, Float>>?,
+    beta: Float,
+    keyStride: Long = KEY_STRIDE,
+): List<FloatArray> {
+    val out = ArrayList<FloatArray>(path.size)
+    for (w in path.indices) {
+        val cands = spanCands.getOrElse(w) { emptyList() }
+        val prev = if (w > 0) path[w - 1].surface else null
+        val next = if (w + 1 < path.size) path[w + 1].surface else null
+        // 右接続項は「次文節の採用表記」の辞書コストを unigram フォールバックに使う
+        val nextUnigram = if (next == null) 0 else {
+            spanCands.getOrNull(w + 1)?.firstOrNull { it.surface == next }?.cost ?: 0
+        }
+        val lp = logp?.get(path[w].start.toLong() * keyStride + path[w].end)
+
+        val scores = FloatArray(cands.size)
+        for (j in cands.indices) {
+            val c = cands[j]
+            var local = connCost(lm, prev, c.surface, c.cost)
+            if (next != null) local += connCost(lm, c.surface, next, nextUnigram)
+            local -= beta * (lp?.get(c.surface) ?: REFINER_DEFAULT_LOGP)
+            scores[j] = -local
+        }
+        out.add(scores)
+    }
+    return out
+}
+
+/** 2 段目 Refiner を適用した結果。 */
+internal class RefinerApplyResult(
+    /** 自動修正を反映した経路（修正が無ければ入力と同じ）。 */
+    val path: List<Arc>,
+    /** 各文節の誤変換確率 `p_err(w)`。 */
+    val errProbs: FloatArray,
+    /** 各文節の統合スコア `fused(w, j)`（表記 → 値）。単語モードの候補順に使う。 */
+    val fusedScores: List<Map<String, Float>>,
+    /** 自動修正した文節数。 */
+    val repairedCount: Int,
+)
+
+/**
+ * Refiner の出力を経路へ反映する（`eval_surface_refiner.condition_surface` の Pass 1 側と同一）。
+ *
+ * 各文節で `fused(w, j) = s1_scores[w][j] + gamma_cand * cand_logits[w][j]` を作り、
+ *
+ * * ユーザー辞書弧（`cost == userCost`）は絶対に書き換えない
+ * * 有効候補が 2 件未満ならスキップ
+ * * `p_err(w) < tauErrApply` ならスキップ
+ * * `fused` 最大の候補が現在の表記より `tauMargin` 以上良ければ差し替える
+ *
+ * @param candLogits モデルの `cand_logits`（各文節 `K` 件、[spanCands] と同じ添字）
+ */
+internal fun applySurfaceRefiner(
+    path: List<Arc>,
+    spanCands: List<List<ArcCandidate>>,
+    s1Scores: List<FloatArray>,
+    errProbs: FloatArray,
+    candLogits: Array<FloatArray>,
+    gammaCand: Float,
+    tauErrApply: Float = REFINER_TAU_ERR_APPLY,
+    tauMargin: Float = REFINER_TAU_MARGIN,
+    userCost: Int = 0,
+): RefinerApplyResult {
+    val fusedScores = ArrayList<Map<String, Float>>(path.size)
+    // 修正しない文節は元の弧をそのまま残す（文節数・並びを変えない）
+    val out = ArrayList<Arc>(path)
+    var repaired = 0
+
+    for (w in path.indices) {
+        val arc = path[w]
+        val cands = spanCands.getOrElse(w) { emptyList() }
+        val s1 = s1Scores.getOrNull(w) ?: FloatArray(0)
+        val logits = candLogits.getOrNull(w) ?: FloatArray(0)
+
+        // 有効候補（表記が空でなく、スコアが揃っている添字だけ）
+        val valid = ArrayList<Int>(cands.size)
+        val fused = FloatArray(cands.size)
+        for (j in cands.indices) {
+            if (cands[j].surface.isBlank()) continue
+            if (j >= s1.size || j >= logits.size) continue
+            fused[j] = s1[j] + gammaCand * logits[j]
+            valid.add(j)
+        }
+        fusedScores.add(
+            LinkedHashMap<String, Float>(valid.size * 2).apply {
+                for (j in valid) put(cands[j].surface, fused[j])
+            },
+        )
+
+        val p = errProbs.getOrNull(w) ?: continue
+        if (arc.cost == userCost) continue
+        if (valid.size < 2) continue
+        if (p < tauErrApply) continue
+
+        var bestJ = valid[0]
+        for (j in valid) if (fused[j] > fused[bestJ]) bestJ = j
+        val curJ = cands.indexOfFirst { it.surface == arc.surface }
+        if (curJ < 0 || bestJ == curJ) continue
+        // 現在の表記が有効候補から外れている（空表記など）場合は比べようがないので触らない
+        if (curJ !in valid) continue
+        if (fused[bestJ] - fused[curJ] < tauMargin) continue
+
+        out[w] = Arc(arc.start, arc.end, cands[bestJ].surface, cands[bestJ].cost)
+        repaired++
+    }
+
+    return RefinerApplyResult(
+        path = if (repaired == 0) path else out,
+        errProbs = errProbs,
+        fusedScores = fusedScores,
+        repairedCount = repaired,
+    )
+}
+
+// ----------------------------------------------------------------------
 // 単語ごとの変換モード（候補列の組み立て・曖昧さの評価・巡回ナビゲーション）
 // ----------------------------------------------------------------------
 
@@ -454,6 +637,7 @@ internal fun hira2kata(s: String): String = buildString {
  *
  * @param spanCandidates 同一スパンの辞書候補（未ソートでよい。ここで並べ直す）
  * @param logp 1 段目 BERT の `log_softmax` 済み対数確率（候補が採点対象に無ければ null）
+ * @param refinerScores 2 段目 Refiner の統合スコア `fused`（あれば表記 → 値の降順で並べる）
  */
 internal fun buildSegmentCandidates(
     chosenSurface: String,
@@ -462,20 +646,35 @@ internal fun buildSegmentCandidates(
     spanCandidates: List<ArcCandidate>,
     logp: Map<String, Float>?,
     reading: String,
+    refinerScores: Map<String, Float>? = null,
 ): List<String> {
     val out = LinkedHashSet<String>()
     if (chosenSurface.isNotEmpty()) out.add(chosenSurface)
     for (u in userCandidates) if (u.isNotEmpty()) out.add(u)
     englishCandidate?.let { if (it.isNotEmpty()) out.add(it) }
 
-    // BERT の logP が高い順。採点対象外（スコア無し）は最も低い扱いにして、
-    // 同じ「スコア無し」同士は辞書コストの安い順に並べる。
-    val ordered = spanCandidates
-        .filter { it.surface.isNotEmpty() }
-        .sortedWith(
-            compareByDescending<ArcCandidate> { logp?.get(it.surface) ?: Float.NEGATIVE_INFINITY }
-                .thenBy { it.cost },
-        )
+    // 2 段目 Refiner の統合スコアがあるときはそれを最優先にし、次に BERT の logP、
+    // 最後に辞書コスト昇順で並べる。スコア無しは最も低い扱い。
+    val ordered = if (refinerScores != null) {
+        spanCandidates
+            .filter { it.surface.isNotEmpty() }
+            .sortedWith(
+                compareByDescending<ArcCandidate> {
+                    refinerScores[it.surface] ?: Float.NEGATIVE_INFINITY
+                }
+                    .thenByDescending { logp?.get(it.surface) ?: Float.NEGATIVE_INFINITY }
+                    .thenBy { it.cost },
+            )
+    } else {
+        // BERT の logP が高い順。採点対象外（スコア無し）は最も低い扱いにして、
+        // 同じ「スコア無し」同士は辞書コストの安い順に並べる。
+        spanCandidates
+            .filter { it.surface.isNotEmpty() }
+            .sortedWith(
+                compareByDescending<ArcCandidate> { logp?.get(it.surface) ?: Float.NEGATIVE_INFINITY }
+                    .thenBy { it.cost },
+            )
+    }
     for (c in ordered) out.add(c.surface)
 
     out.add(hira2kata(reading))
@@ -501,6 +700,10 @@ internal const val AMBIGUITY_MARGIN = 2.5f
  * * ユーザー辞書弧（`chosenCost == userCost`）— 利用者の登録は常に正
  * * 同一スパンの候補が 1 個以下 — 迷いようがない
  * * 1 文字のひらがな（助詞 `は/の/に/を/が` 等）— 候補を出しても邪魔なだけ
+ *
+ * @param refinerErrProb 2 段目 Refiner の `p_err(w)`。指定すると上の除外条件だけを
+ *   先に判定したうえで、1 段目マージン方式の代わりに `p_err >= [refinerErrThreshold]`
+ *   を使う（変換後の漢字文脈を踏まえた誤り検出）。`null` なら従来のマージン判定。
  */
 internal fun evaluateSegmentAmbiguity(
     chosenSurface: String,
@@ -510,6 +713,8 @@ internal fun evaluateSegmentAmbiguity(
     logp: Map<String, Float>?,
     beta: Float,
     marginThreshold: Float = AMBIGUITY_MARGIN,
+    refinerErrProb: Float? = null,
+    refinerErrThreshold: Float = REFINER_AMBIGUITY_ERR_THRESHOLD,
 ): Pair<Boolean, Float> {
     if (chosenCost == userCost) return false to Float.NEGATIVE_INFINITY
 
@@ -519,6 +724,11 @@ internal fun evaluateSegmentAmbiguity(
 
     if (chosenSurface.length == 1 && chosenSurface[0] in '\u3041'..'\u3096') {
         return false to Float.NEGATIVE_INFINITY
+    }
+
+    // 2 段目 Refiner があれば、その誤り確率をそのまま曖昧度として使う
+    if (refinerErrProb != null) {
+        return (refinerErrProb >= refinerErrThreshold) to refinerErrProb
     }
 
     fun score(surface: String): Float {
