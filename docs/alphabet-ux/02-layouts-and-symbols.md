@@ -88,16 +88,16 @@ object KeyboardLayouts {
 1 段目:        q   w   e   r   t   y   u   i   o   p        (各 1.0 = 10.0)
 2 段目:     [0.5] a   s   d   f   g   h   j   k   l  [0.5]  (0.5 + 9.0 + 0.5 = 10.0)
 3 段目:      ⇧(1.5) z   x   c   v   b   n   m    ⌫(1.5)     (1.5 + 7.0 + 1.5 = 10.0)
-4 段目(通常): 123(1.5) あa(1.2) ,(0.9) Space(4.0) .(0.9) ↵(1.5) (計 10.0)
+4 段目(通常): あa(1.5) 123(1.2) ,(0.9) Space(4.0) .(0.9) ↵(1.5) (計 10.0)
 ```
 
 ### 3.2 4 段目（下段）の入力欄別バリエーション
 
 | `EditorFieldKind` | 4 段目のキーと `widthWeight`（合計 `10.0f`） |
 |---|---|
-| `TEXT` / `PASSWORD` / `NUMBER` | `123 (1.5)` / `あa (1.2)` / `, (0.9)` / `Space (4.0)` / `. (0.9)` / `Enter (1.5)` |
-| `EMAIL` | `123 (1.4)` / `あa (1.1)` / `@ (1.0)` / `Space (3.6)` / `. (1.4)` / `Enter (1.5)` |
-| `URI` | `123 (1.4)` / `あa (1.1)` / `/ (1.0)` / `Space (3.6)` / `. (1.4)` / `Enter (1.5)` |
+| `TEXT` / `PASSWORD` / `NUMBER` | `あa (1.5)` / `123 (1.2)` / `, (0.9)` / `Space (4.0)` / `. (0.9)` / `Enter (1.5)` |
+| `EMAIL` | `あa (1.4)` / `123 (1.1)` / `@ (1.0)` / `Space (3.6)` / `. (1.4)` / `Enter (1.5)` |
+| `URI` | `あa (1.4)` / `123 (1.1)` / `/ (1.0)` / `Space (3.6)` / `. (1.4)` / `Enter (1.5)` |
 
 - `Space` キー:
   - `label = "Space"`, `action = KeyAction.SPACE`, `supportsHorizontalSwipe = true`, `visualStyle = KeyVisualStyle.NORMAL`（スペースキーは文字キーと同系の明るい面にするのが Gboard 風で視認性が高い。あるいは `FUNCTION` でも可だが、`NORMAL` にして機能キーとメリハリを付ける）
@@ -187,7 +187,7 @@ object KeyboardLayouts {
 1 段目:  1   2   3   4   5   6   7   8   9   0                  (各 1.0 = 10.0)
 2 段目:  @   #   $   _   &   -   +   (   )   /                  (各 1.0 = 10.0)
 3 段目:  =\<(1.5)  *   "   '   :   ;   !   ?   ⌫(1.5)           (1.5 + 7.0 + 1.5 = 10.0)
-4 段目:  ABC(1.5) あa(1.2) ,(0.9) Space(4.0) .(0.9) Enter(1.5)  (計 10.0)
+4 段目:  あa(1.5) ABC(1.2) ,(0.9) Space(4.0) .(0.9) Enter(1.5)  (計 10.0)
 ```
 
 - `=\<` キー: `FunctionKey(label = "=\\<", action = KeyAction.SYMBOL_PAGE_2_TOGGLE, widthWeight = 1.5f)`
@@ -205,7 +205,7 @@ object KeyboardLayouts {
 1 段目:  ~   `   |   •   √   π   ÷   ×   §   Δ                  (各 1.0 = 10.0)
 2 段目:  £   ¢   €   ¥   ^   °   =   {   }   \                  (各 1.0 = 10.0)
 3 段目:  123(1.5)  %   ©   ®   ™   ✓   [   ]   ⌫(1.5)           (1.5 + 7.0 + 1.5 = 10.0)
-4 段目:  ABC(1.5) あa(1.2) <(0.9) Space(4.0) >(0.9) Enter(1.5)  (計 10.0)
+4 段目:  あa(1.5) ABC(1.2) <(0.9) Space(4.0) >(0.9) Enter(1.5)  (計 10.0)
 ```
 
 - `123` キー: `FunctionKey(label = "123", action = KeyAction.SYMBOL_TOGGLE, widthWeight = 1.5f)`（記号 1 ページ目へ戻る）

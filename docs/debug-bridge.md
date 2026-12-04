@@ -144,10 +144,12 @@ nayuta convert きょうはいいてんき
 POST /v1/flick  {"key": "か", "direction": "down"}
 POST /v1/flick  {"key": "か", "direction": "down", "distance_dp": 40, "hold_ms": 0}
 
-// タップ・長押し・ダブルタップ
+// タップ・長押し・ダブルタップ・スワイプ・ロールオーバー（2本指）
 POST /v1/tap         {"key": "変換"}
 POST /v1/long_press  {"key": "⌫", "hold_ms": 800}
 POST /v1/double_tap  {"key": "、。"}
+POST /v1/swipe       {"key": "Space", "dx_dp": -60, "dy_dp": 0, "steps": 6}
+POST /v1/rollover    {"first_key": "t", "second_key": "h"}
 
 // UI を介さない入力（速いセットアップ）
 POST /v1/type        {"text": "きょうはいいてんき"}
@@ -163,7 +165,7 @@ POST /v1/convert     {"reading": "きょうはいいてんき", "context": ""}
 POST /v1/segments    {"reading": "きょうはいいてんき"}
 
 // 設定・待機・画面
-POST /v1/settings    {"live_delay_ms": 0, "english": true}
+POST /v1/settings    {"live_delay_ms": 0, "english": true, "auto_capitalize": false, "double_space_period": true, "space_swipe_cursor": true, "delete_swipe_word": true, "english_prediction": true, "alphabet_toolbar": true, "auto_switch_input_type": true, "alphabet_layout": 0}
 POST /v1/wait        {"until": {"reading": "こ"}, "timeout_ms": 3000}
 POST /v1/wait        {"ms": 500}
 POST /v1/open_editor {}
@@ -185,8 +187,10 @@ POST /v1/call        {"tool": "flick", "args": {"key": "か", "direction": "down
     "livePreview": null,
     "candidates": [],
     "selected": 0,
-    "mode": "KANA",              // KANA / ALPHABET / NUMBER / SYMBOL
+    "mode": "KANA",              // KANA / ALPHABET / NUMBER / SYMBOL / SYMBOL_2
     "shift": false,
+    "shiftState": "OFF",         // OFF / ON / CAPS_LOCK
+    "englishCandidates": [],
     "segment": { "active": false, "bounds": [], "candidates": [], "selected": [], "index": 0 },
     "editor": {
       "connected": true,
