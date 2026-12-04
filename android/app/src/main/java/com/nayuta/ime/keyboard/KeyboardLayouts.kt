@@ -22,6 +22,10 @@ package com.nayuta.ime.keyboard
  *        お
  * ```
  * 配列を変えたいときはこの表だけを触ればよい。描画側は配列知識を持たない。
+ *
+ * 英字・記号は QWERTY（[InputBehavior.QWERTY]）で、**どの行も `widthWeight` の合計が
+ * 10.0** になるように組む。行をまたいでキーの縦位置が揃うので、指ズレによる誤爆が減る。
+ * 英字 12 キーフリック（片手打ち向け）は [alphabet] の `use12Key = true` で切り替える。
  */
 object KeyboardLayouts {
 
@@ -257,100 +261,579 @@ object KeyboardLayouts {
         ),
     )
 
-    // ---------------- 英数（QWERTY） ----------------
+    // ---------------- 英字・記号の共通部品 ----------------
+
+    private fun symbolKey(label: String): FlickKey = FlickKey(label = label, center = label)
+
+    /** 英字の「123」キー（記号 1 ページ目へ）。 */
+    private fun symbolToggleKey(weight: Float): FunctionKey =
+        FunctionKey(label = "123", action = KeyAction.SYMBOL_TOGGLE, widthWeight = weight)
+
+    /** かなへ戻る「あa」キー。 */
+    private fun kanaToggleKey(weight: Float, action: KeyAction = KeyAction.KANA_TOGGLE): FunctionKey =
+        FunctionKey(label = "あa", action = action, widthWeight = weight)
+
+    /** 英字へ戻る「ABC」キー。 */
+    private fun alphabetToggleKey(weight: Float): FunctionKey =
+        FunctionKey(label = "ABC", action = KeyAction.ALPHABET_TOGGLE, widthWeight = weight)
+
+    /** スペースキー。文字キーと同じ明るい面（[KeyVisualStyle.NORMAL]）にして機能キーとメリハリを付ける。 */
+    private fun spaceKey(weight: Float, label: String = "Space"): FunctionKey =
+        FunctionKey(
+            label = label,
+            action = KeyAction.SPACE,
+            widthWeight = weight,
+            visualStyle = KeyVisualStyle.NORMAL,
+            supportsHorizontalSwipe = true,
+        )
+
+    /** 削除キー。左スワイプで単語削除できる。 */
+    private fun deleteKey(weight: Float): FunctionKey =
+        FunctionKey(
+            label = "⌫",
+            action = KeyAction.DELETE,
+            widthWeight = weight,
+            supportsSwipeDelete = true,
+        )
+
+    /** Shift キー。状態に応じてラベルと見た目を変える（ダブルタップで CapsLock）。 */
+    private fun shiftKey(shiftState: ShiftState, weight: Float): FunctionKey =
+        FunctionKey(
+            label = when (shiftState) {
+                ShiftState.OFF -> "⇧"
+                ShiftState.ON -> "⬆"
+                ShiftState.CAPS_LOCK -> "⇪"
+            },
+            action = KeyAction.SHIFT,
+            widthWeight = weight,
+            doubleTapAction = KeyAction.CAPS_LOCK,
+            visualStyle = when (shiftState) {
+                ShiftState.OFF -> KeyVisualStyle.FUNCTION
+                ShiftState.ON -> KeyVisualStyle.ACTIVE
+                ShiftState.CAPS_LOCK -> KeyVisualStyle.LOCKED
+            },
+        )
+
+    /** Enter キーのラベル（入力欄の `imeOptions` に追従する）。 */
+    private fun enterLabel(type: EnterActionType): String = when (type) {
+        EnterActionType.DONE -> "✓"
+        EnterActionType.NEWLINE -> "↵"
+        EnterActionType.SEARCH -> "検索"
+        EnterActionType.SEND -> "送信"
+        EnterActionType.GO -> "移動"
+        EnterActionType.NEXT -> "次へ"
+    }
+
+    /** Enter キー。アクセント色（[KeyVisualStyle.ACCENT]）で目立たせる。 */
+    private fun enterKey(editorContext: EditorContext, weight: Float): FunctionKey =
+        FunctionKey(
+            label = enterLabel(editorContext.enterAction),
+            action = KeyAction.ENTER,
+            widthWeight = weight,
+            visualStyle = KeyVisualStyle.ACCENT,
+        )
+
+    // ---------------- 英字（QWERTY） ----------------
+
+    /** 数字行 OFF のときに 1 段目 `q`〜`p` へ割り当てる数字。 */
+    private val numberRowHints: Map<Char, String> = "qwertyuiop".mapIndexed { i, c ->
+        c to (i + 1).toString().let { if (it == "10") "0" else it }
+    }.toMap()
+
+    /** 長押しで選べる英字アクセント（Shift ON / CapsLock 時は大文字化する）。 */
+    private val letterAccents: Map<Char, List<String>> = mapOf(
+        'a' to listOf("á", "à", "â", "ä", "æ", "ã", "å"),
+        's' to listOf("ß", "ś", "š"),
+        'c' to listOf("ç", "ć", "č"),
+        'n' to listOf("ñ", "ń"),
+        'e' to listOf("é", "è", "ê", "ë"),
+        'u' to listOf("ú", "ù", "û", "ü"),
+        'i' to listOf("í", "ì", "î", "ï"),
+        'o' to listOf("ó", "ò", "ô", "ö", "œ"),
+    )
+
+    /** 数字キー長押しの記号候補（数字行 ON のとき）。 */
+    private val digitLongPress: Map<Char, List<String>> = mapOf(
+        '1' to listOf("!", "¹"),
+        '2' to listOf("@", "²"),
+        '3' to listOf("#", "³"),
+        '4' to listOf("$", "¥", "€", "£"),
+        '5' to listOf("%"),
+        '6' to listOf("^"),
+        '7' to listOf("&"),
+        '8' to listOf("*"),
+        '9' to listOf("(", "[", "{", "<"),
+        '0' to listOf(")", "]", "}", ">"),
+    )
+
+    /** 1 文字だけの文字列を大文字化する（`ß` のように 1 対 1 変換できない字はそのまま）。 */
+    private fun String.uppercaseSingle(): String =
+        map { it.uppercaseChar() }.joinToString("")
 
     /**
-     * QWERTY 配列。各行の合計幅を 10 に揃えて、キー幅が行をまたいで揃うようにしている。
-     * 2 段目の左右は [SpacerKey] でずらす。
+     * 英字 1 文字キー。
+     *
+     * @param digitHint 数字行 OFF のときだけ `1`〜`0` を長押しヒントに出す（ON のときは null）。
      */
-    fun alphabet(shift: Boolean, numberRow: Boolean = true): KeyboardLayout {
-        fun letter(c: Char): FlickKey {
-            val s = if (shift) c.uppercaseChar() else c
-            return FlickKey(label = s.toString(), center = s.toString())
-        }
-
-        val row0 = "qwertyuiop".map { letter(it) }
-        val row1 = listOf(SpacerKey(0.5f)) +
-            "asdfghjkl".map { letter(it) } +
-            listOf(SpacerKey(0.5f))
-        val row2 = listOf(
-            FunctionKey(
-                label = if (shift) "⇧" else "⇧",
-                action = KeyAction.SHIFT,
-                widthWeight = 1.5f,
-            ),
-        ) + "zxcvbnm".map { letter(it) } + listOf(
-            FunctionKey(label = "⌫", action = KeyAction.DELETE, widthWeight = 1.5f),
-        )
-        // 下段: あa / , / 空白 / . / 123 / ✓ （合計 10）
-        val row3 = listOf(
-            FunctionKey(label = "あa", action = KeyAction.MODE_TOGGLE, widthWeight = 1.5f),
-            FlickKey(label = ",", center = ",", widthWeight = 1.0f),
-            FunctionKey(label = "空白", action = KeyAction.SPACE, widthWeight = 3.0f),
-            FlickKey(label = ".", center = ".", widthWeight = 1.0f),
-            FunctionKey(label = "123", action = KeyAction.SYMBOL_TOGGLE, widthWeight = 1.5f),
-            FunctionKey(label = "✓", action = KeyAction.ENTER, widthWeight = 2.0f),
-        )
-
-        val rows = mutableListOf<KeyboardRow>()
-        if (numberRow) {
-            // 数字行（キー幅は他の英字キーと同じ）
-            rows.add(KeyboardRow("1234567890".map { symbolKey(it.toString()) }))
-        }
-        rows.add(KeyboardRow(row0))
-        rows.add(KeyboardRow(row1))
-        rows.add(KeyboardRow(row2))
-        rows.add(KeyboardRow(row3))
-
-        return KeyboardLayout(
-            rows,
-            // 英字はかなより 1 行あたりの高さを低くして、画面を広く使えるようにする
-            heightScale = ALPHA_HEIGHT_SCALE,
+    private fun letterKey(char: Char, upper: Boolean, digitHint: String?): FlickKey {
+        val output = if (upper) char.uppercaseChar().toString() else char.toString()
+        val accents = letterAccents[char].orEmpty()
+            .map { if (upper) it.uppercaseSingle() else it }
+        // 数字を先頭に置き、アクセントはその後ろに並べる（長押しポップアップの既定候補が数字になる）
+        val popup = listOfNotNull(digitHint) + accents
+        return FlickKey(
+            label = output,
+            center = output,
+            longPressHint = digitHint,
+            longPressPopup = popup,
         )
     }
 
-    // ---------------- 数字＋記号（英字の 123） ----------------
-    //
-    //  1 2 3 4 5 6 7 8 9 0
-    //  @ # ¥ % & - + ( ) /
-    //  ABC * " ' : ; ! ?  ⌫
-    //  あa  ,   空白   .   ⏎
-    private fun symbolKey(label: String): FlickKey = FlickKey(label = label, center = label)
+    /** 数字行のキー（長押しで記号を出す）。 */
+    private fun longPressDigitKey(char: Char): FlickKey =
+        FlickKey(
+            label = char.toString(),
+            center = char.toString(),
+            longPressPopup = digitLongPress[char].orEmpty(),
+        )
 
-    private val symbolRows: List<KeyboardRow> = listOf(
-        KeyboardRow("1234567890".map { symbolKey(it.toString()) }),
-        KeyboardRow("@#¥%&-+()/".map { symbolKey(it.toString()) }),
-        KeyboardRow(
-            listOf(
-                FunctionKey(label = "ABC", action = KeyAction.ALPHABET_TOGGLE, widthWeight = 1.5f),
-                symbolKey("*"),
-                symbolKey("\""),
-                symbolKey("'"),
-                symbolKey(":"),
-                symbolKey(";"),
-                symbolKey("!"),
-                symbolKey("?"),
-                FunctionKey(label = "⌫", action = KeyAction.DELETE, widthWeight = 1.5f),
+    /**
+     * 英字 QWERTY の 4 段目（下段）。入力欄の用途に応じて `,` `.` の位置に専用キーを置く。
+     *
+     * - `TEXT` / `PASSWORD` / `NUMBER`: `123 あa , Space . Enter`
+     * - `EMAIL`: `123 あa @ Space . Enter`
+     * - `URI`: `123 あa / Space . Enter`
+     */
+    private fun alphabetBottomRow(editorContext: EditorContext): KeyboardRow {
+        val enter = enterKey(editorContext, 1.5f)
+        return when (editorContext.fieldKind) {
+            EditorFieldKind.EMAIL -> KeyboardRow(
+                listOf(
+                    symbolToggleKey(1.4f),
+                    kanaToggleKey(1.1f, KeyAction.MODE_TOGGLE),
+                    FlickKey(
+                        label = "@",
+                        center = "@",
+                        widthWeight = 1.0f,
+                        longPressPopup = listOf("_", "-", "+", "."),
+                    ),
+                    spaceKey(3.6f),
+                    periodKey(editorContext, 1.4f),
+                    enter,
+                ),
+            )
+
+            EditorFieldKind.URI -> KeyboardRow(
+                listOf(
+                    symbolToggleKey(1.4f),
+                    kanaToggleKey(1.1f, KeyAction.MODE_TOGGLE),
+                    FlickKey(
+                        label = "/",
+                        center = "/",
+                        widthWeight = 1.0f,
+                        longPressPopup = listOf(":", "?", "&", "=", "#", "_"),
+                    ),
+                    spaceKey(3.6f),
+                    periodKey(editorContext, 1.4f),
+                    enter,
+                ),
+            )
+
+            // TEXT / PASSWORD / NUMBER は同じ並び
+            else -> KeyboardRow(
+                listOf(
+                    symbolToggleKey(1.5f),
+                    kanaToggleKey(1.2f, KeyAction.MODE_TOGGLE),
+                    FlickKey(
+                        label = ",",
+                        center = ",",
+                        widthWeight = 0.9f,
+                        longPressPopup = listOf(";", ":", "'", "\""),
+                    ),
+                    spaceKey(4.0f),
+                    periodKey(editorContext, 0.9f),
+                    enter,
+                ),
+            )
+        }
+    }
+
+    /** ピリオドキー。長押しで `?` や `.com` などのドメイン補完を出す。 */
+    private fun periodKey(editorContext: EditorContext, weight: Float): FlickKey = when (editorContext.fieldKind) {
+        EditorFieldKind.EMAIL -> FlickKey(
+            label = ".",
+            center = ".",
+            widthWeight = weight,
+            longPressHint = ".com",
+            longPressPopup = listOf(".com", ".jp", ".co.jp", ".ne.jp", ".org", "_"),
+        )
+
+        EditorFieldKind.URI -> FlickKey(
+            label = ".",
+            center = ".",
+            widthWeight = weight,
+            longPressHint = ".com",
+            longPressPopup = listOf(".com", ".jp", ".org", ".net", "https://", "www."),
+        )
+
+        else -> FlickKey(
+            label = ".",
+            center = ".",
+            widthWeight = weight,
+            longPressHint = "?",
+            longPressPopup = listOf("?", "!", "/", "@", "_", "-", ":", ".com"),
+        )
+    }
+
+    private fun alphabetQwerty(
+        shiftState: ShiftState,
+        numberRow: Boolean,
+        editorContext: EditorContext,
+    ): KeyboardLayout {
+        val upper = shiftState != ShiftState.OFF
+        val rows = mutableListOf<KeyboardRow>()
+
+        if (numberRow) {
+            rows.add(KeyboardRow("1234567890".map { longPressDigitKey(it) }))
+        }
+        // 数字行があるときは 1 段目のヒントを出さない（すっきりさせる）。母音のアクセントは残す。
+        rows.add(
+            KeyboardRow(
+                "qwertyuiop".map { c -> letterKey(c, upper, if (numberRow) null else numberRowHints[c]) },
             ),
-        ),
-        KeyboardRow(
-            listOf(
-                FunctionKey(label = "あa", action = KeyAction.KANA_TOGGLE, widthWeight = 1.7f),
-                symbolKey(","),
-                FunctionKey(label = "空白", action = KeyAction.SPACE, widthWeight = 5.0f),
-                symbolKey("."),
-                FunctionKey(label = "⏎", action = KeyAction.ENTER, widthWeight = 1.7f),
+        )
+        rows.add(
+            KeyboardRow(
+                listOf(SpacerKey(0.5f)) +
+                    "asdfghjkl".map { letterKey(it, upper, null) } +
+                    listOf(SpacerKey(0.5f)),
             ),
+        )
+        rows.add(
+            KeyboardRow(
+                listOf(shiftKey(shiftState, 1.5f)) +
+                    "zxcvbnm".map { letterKey(it, upper, null) } +
+                    listOf(deleteKey(1.5f)),
+            ),
+        )
+        rows.add(alphabetBottomRow(editorContext))
+
+        return KeyboardLayout(
+            rows = rows,
+            heightScale = ALPHA_HEIGHT_SCALE,
+            inputBehavior = InputBehavior.QWERTY,
+            shiftState = shiftState,
+            enterAction = editorContext.enterAction,
+        )
+    }
+
+    // ---------------- 英字 12 キーフリック ----------------
+
+    /**
+     * 片手打ち向けの英字 12 キーフリック配列。かな 12 キーと同じ 5 列 × 4 行。
+     *
+     * ```
+     *  1@       .,@    abc    def    ⌫
+     *  ◀        ghi    jkl    mno    ▶
+     *  数字     pqrs   tuv    wxyz   空白
+     *  あa      ⇧      ' "    .,?!   Enter
+     * ```
+     */
+    private fun alphabet12Key(
+        shiftState: ShiftState,
+        editorContext: EditorContext,
+    ): KeyboardLayout {
+        val upper = shiftState != ShiftState.OFF
+
+        /** 英字グループのフリックキー。Shift ON / CapsLock 時は出力を大文字化する。 */
+        fun group(
+            label: String,
+            center: Char,
+            left: Char? = null,
+            up: Char? = null,
+            right: Char? = null,
+            down: Char? = null,
+        ): FlickKey {
+            fun text(c: Char): String = if (upper) c.uppercaseChar().toString() else c.toString()
+            // 入力前に大文字モードだと分かるよう、Shift ON / CapsLock 時はグループラベルも大文字にする
+            return FlickKey(
+                label = if (upper) label.uppercase() else label,
+                center = text(center),
+                left = left?.let(::text),
+                up = up?.let(::text),
+                right = right?.let(::text),
+                down = down?.let(::text),
+            )
+        }
+
+        val rows = listOf(
+            KeyboardRow(
+                listOf(
+                    FunctionKey(label = "1@", action = KeyAction.SYMBOL_TOGGLE, widthWeight = AUX),
+                    FlickKey(
+                        label = ".,@",
+                        center = "@",
+                        left = ".",
+                        up = "/",
+                        right = "-",
+                        down = "_",
+                    ),
+                    group("abc", 'a', left = 'b', up = 'c'),
+                    group("def", 'd', left = 'e', up = 'f'),
+                    deleteKey(AUX),
+                ),
+            ),
+            KeyboardRow(
+                listOf(
+                    cursorKey("◀", KeyAction.CURSOR_LEFT),
+                    group("ghi", 'g', left = 'h', up = 'i'),
+                    group("jkl", 'j', left = 'k', up = 'l'),
+                    group("mno", 'm', left = 'n', up = 'o'),
+                    cursorKey("▶", KeyAction.CURSOR_RIGHT),
+                ),
+            ),
+            KeyboardRow(
+                listOf(
+                    aux("数字", KeyAction.NUMBER_TOGGLE),
+                    group("pqrs", 'p', left = 'q', up = 'r', right = 's'),
+                    group("tuv", 't', left = 'u', up = 'v'),
+                    group("wxyz", 'w', left = 'x', up = 'y', right = 'z'),
+                    spaceKey(AUX, label = "空白"),
+                ),
+            ),
+            KeyboardRow(
+                listOf(
+                    kanaToggleKey(AUX, KeyAction.MODE_TOGGLE),
+                    shiftKey(shiftState, 1f),
+                    FlickKey(
+                        label = "' \"",
+                        center = "'",
+                        left = "\"",
+                        up = "(",
+                        right = ")",
+                        down = ":",
+                    ),
+                    FlickKey(
+                        label = ".,?!",
+                        center = ".",
+                        left = ",",
+                        up = "?",
+                        right = "!",
+                    ),
+                    enterKey(editorContext, AUX),
+                ),
+            ),
+        )
+
+        return KeyboardLayout(
+            rows = rows,
+            heightScale = 1f,
+            inputBehavior = InputBehavior.FLICK,
+            shiftState = shiftState,
+            enterAction = editorContext.enterAction,
+        )
+    }
+
+    // ---------------- 英字（公開 API） ----------------
+
+    /**
+     * 英字キーボードのレイアウトを組み立てる（完全版）。
+     *
+     * @param shiftState Shift / CapsLock 状態
+     * @param numberRow 数字行を表示するか（QWERTY のみ有効）
+     * @param editorContext 入力欄の用途・Enter アクション
+     * @param use12Key true なら 12 キーフリック英字配列を返す
+     */
+    fun alphabet(
+        shiftState: ShiftState = ShiftState.OFF,
+        numberRow: Boolean = true,
+        editorContext: EditorContext = EditorContext(),
+        use12Key: Boolean = false,
+    ): KeyboardLayout =
+        if (use12Key) {
+            alphabet12Key(shiftState, editorContext)
+        } else {
+            alphabetQwerty(shiftState, numberRow, editorContext)
+        }
+
+    /** 既存互換オーバーロード。 */
+    fun alphabet(shift: Boolean, numberRow: Boolean = true): KeyboardLayout =
+        alphabet(
+            shiftState = if (shift) ShiftState.ON else ShiftState.OFF,
+            numberRow = numberRow,
+        )
+
+    // ---------------- 記号 1 / 2 ページ目 ----------------
+
+    /** 記号ページの下段（`ABC` の位置は英字の `123` と同じ）。 */
+    private fun symbolBottomRow(editorContext: EditorContext): KeyboardRow = KeyboardRow(
+        listOf(
+            alphabetToggleKey(1.5f),
+            kanaToggleKey(1.2f),
+            FlickKey(label = ",", center = ",", widthWeight = 0.9f),
+            spaceKey(4.0f),
+            FlickKey(label = ".", center = ".", widthWeight = 0.9f),
+            enterKey(editorContext, 1.5f),
         ),
     )
 
-    fun forMode(mode: KeyboardMode): KeyboardLayout = when (mode) {
-        KeyboardMode.KANA -> KeyboardLayout(kanaRows)
-        KeyboardMode.ALPHABET -> alphabet(shift = false)
-        KeyboardMode.NUMBER -> KeyboardLayout(numberRows)
-        KeyboardMode.SYMBOL -> KeyboardLayout(symbolRows, heightScale = ALPHA_HEIGHT_SCALE)
-        // 記号 2 ページ目は Task B（02-layouts-and-symbols）が本実装する。
-        // Wave 0 では網羅性のために 1 ページ目を仮表示するだけ。
-        KeyboardMode.SYMBOL_2 -> KeyboardLayout(symbolRows, heightScale = ALPHA_HEIGHT_SCALE)
+    /**
+     * 記号 1 ページ目。数字・基本記号・引用符をまとめる。
+     *
+     * ```
+     *  1 2 3 4 5 6 7 8 9 0
+     *  @ # $ _ & - + ( ) /
+     *  =\< * " ' : ; ! ? ⌫
+     *  ABC あa , 空白 . ⏎
+     * ```
+     */
+    fun symbolPage1(editorContext: EditorContext = EditorContext()): KeyboardLayout {
+        val rows = listOf(
+            KeyboardRow("1234567890".map { symbolKey(it.toString()) }),
+            // 2 段目は 1 ページ目でしか出せない記号を長押しで補完する
+            KeyboardRow(
+                listOf(
+                    symbolKey("@"),
+                    symbolKey("#"),
+                    FlickKey(
+                        label = "$",
+                        center = "$",
+                        longPressPopup = listOf("¥", "€", "£", "¢"),
+                    ),
+                    symbolKey("_"),
+                    symbolKey("&"),
+                    FlickKey(
+                        label = "-",
+                        center = "-",
+                        longPressPopup = listOf("_", "~", "—"),
+                    ),
+                    symbolKey("+"),
+                    FlickKey(
+                        label = "(",
+                        center = "(",
+                        longPressPopup = listOf("[", "{", "<"),
+                    ),
+                    FlickKey(
+                        label = ")",
+                        center = ")",
+                        longPressPopup = listOf("]", "}", ">"),
+                    ),
+                    symbolKey("/"),
+                ),
+            ),
+            KeyboardRow(
+                listOf(
+                    FunctionKey(
+                        label = "=\\<",
+                        action = KeyAction.SYMBOL_PAGE_2_TOGGLE,
+                        widthWeight = 1.5f,
+                    ),
+                    symbolKey("*"),
+                    FlickKey(
+                        label = "\"",
+                        center = "\"",
+                        longPressPopup = listOf("「", "」", "“", "”"),
+                    ),
+                    FlickKey(
+                        label = "'",
+                        center = "'",
+                        longPressPopup = listOf("`", "‘", "’"),
+                    ),
+                    symbolKey(":"),
+                    symbolKey(";"),
+                    symbolKey("!"),
+                    symbolKey("?"),
+                    deleteKey(1.5f),
+                ),
+            ),
+            symbolBottomRow(editorContext),
+        )
+
+        return KeyboardLayout(
+            rows = rows,
+            heightScale = ALPHA_HEIGHT_SCALE,
+            inputBehavior = InputBehavior.QWERTY,
+            enterAction = editorContext.enterAction,
+        )
     }
+
+    /**
+     * 記号 2 ページ目。1 ページ目で出せない記号・通貨・数学記号をまとめ、
+     * 2 ページで印刷可能 ASCII 記号 32 種をすべて網羅する。
+     *
+     * ```
+     *  ~ ` | • √ π ÷ × § Δ
+     *  £ ¢ € ¥ ^ ° = { } \
+     *  123 % © ® ™ ✓ [ ] ⌫
+     *  ABC あa < 空白 > ⏎
+     * ```
+     */
+    fun symbolPage2(editorContext: EditorContext = EditorContext()): KeyboardLayout {
+        val rows = listOf(
+            KeyboardRow("~`|•√π÷×§Δ".map { symbolKey(it.toString()) }),
+            KeyboardRow("£¢€¥^°={}\\".map { symbolKey(it.toString()) }),
+            KeyboardRow(
+                listOf(
+                    symbolToggleKey(1.5f),
+                    symbolKey("%"),
+                    symbolKey("©"),
+                    symbolKey("®"),
+                    symbolKey("™"),
+                    symbolKey("✓"),
+                    symbolKey("["),
+                    symbolKey("]"),
+                    deleteKey(1.5f),
+                ),
+            ),
+            KeyboardRow(
+                listOf(
+                    alphabetToggleKey(1.5f),
+                    kanaToggleKey(1.2f),
+                    FlickKey(label = "<", center = "<", widthWeight = 0.9f),
+                    spaceKey(4.0f),
+                    FlickKey(label = ">", center = ">", widthWeight = 0.9f),
+                    enterKey(editorContext, 1.5f),
+                ),
+            ),
+        )
+
+        return KeyboardLayout(
+            rows = rows,
+            heightScale = ALPHA_HEIGHT_SCALE,
+            inputBehavior = InputBehavior.QWERTY,
+            enterAction = editorContext.enterAction,
+        )
+    }
+
+    // ---------------- モード別の組み立て ----------------
+
+    /**
+     * モード指定の組み立て（Enter アクション等を反映）。
+     *
+     * かな・数字テンキーは従来どおり（[InputBehavior.FLICK]）で、英字と記号ページだけが
+     * QWERTY / 入力欄連動になる。
+     */
+    fun forMode(
+        mode: KeyboardMode,
+        shiftState: ShiftState = ShiftState.OFF,
+        numberRow: Boolean = true,
+        editorContext: EditorContext = EditorContext(),
+        use12KeyAlphabet: Boolean = false,
+    ): KeyboardLayout = when (mode) {
+        KeyboardMode.KANA -> KeyboardLayout(kanaRows)
+        KeyboardMode.ALPHABET -> alphabet(
+            shiftState = shiftState,
+            numberRow = numberRow,
+            editorContext = editorContext,
+            use12Key = use12KeyAlphabet,
+        )
+
+        KeyboardMode.NUMBER -> KeyboardLayout(numberRows)
+        KeyboardMode.SYMBOL -> symbolPage1(editorContext)
+        KeyboardMode.SYMBOL_2 -> symbolPage2(editorContext)
+    }
+
+    /** 既存互換オーバーロード。 */
+    fun forMode(mode: KeyboardMode): KeyboardLayout =
+        forMode(mode = mode, shiftState = ShiftState.OFF)
 }
