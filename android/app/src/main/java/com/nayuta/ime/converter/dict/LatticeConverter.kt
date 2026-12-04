@@ -151,7 +151,23 @@ class LatticeConverter(
     }
 
     /** 探索 + BERT 再ランク。変換と単語分割の両方で使う共通処理。 */
-    private fun rankedPaths(reading: String, context: String): List<List<Arc>> {
+    private fun rankedPaths(reading: String, context: String): List<List<Arc>> =
+        rankedPathsWithLogp(reading, context).paths
+
+    /** 探索の結果（並べ替え済み経路 + 各スパンの `logP`）。 */
+    private class RankedPaths(
+        val paths: List<List<Arc>>,
+        /** 1 段目 BERT の `logP`（スパンキー → 表記 → 値）。BERT 無しなら null。 */
+        val logp: Map<Long, Map<String, Float>>?,
+    )
+
+    /**
+     * 探索 + 1 段目 BERT 再ランク + 2 段目表記文リランク。
+     *
+     * [convert] と [segments] で同じ並びを得るために 1 本化してある。
+     * `logP` も返すので、単語モードの候補列はライブ変換と完全に同じスコアで並ぶ。
+     */
+    private fun rankedPathsWithLogp(reading: String, context: String): RankedPaths {
         val d = dictionary()
         val lattice = buildLattice(
             read = reading,
@@ -172,13 +188,13 @@ class LatticeConverter(
             delta = GEN_DELTA,
             userCost = USER_COST,
         )
-        if (paths.isEmpty()) return emptyList()
-        val s = scorerOrNull() ?: return paths
+        if (paths.isEmpty()) return RankedPaths(emptyList(), null)
+        val s = scorerOrNull() ?: return RankedPaths(paths, null)
         return try {
             rerankPaths(s, context, reading, paths)
         } catch (e: Throwable) {
             Log.e("NayutaBert", "rerank failed", e)
-            paths
+            RankedPaths(paths, null)
         }
     }
 
@@ -208,15 +224,42 @@ class LatticeConverter(
 
     override fun segments(reading: String, context: String): List<Segment> {
         if (reading.isEmpty()) return emptyList()
-        val best = rankedPaths(reading, context).firstOrNull() ?: return emptyList()
+        val ranked = rankedPathsWithLogp(reading, context)
+        val best = ranked.paths.firstOrNull() ?: return emptyList()
         if (best.isEmpty()) return emptyList()
+        val source = dictionarySource(dictionary(), MAX_CANDIDATES)
         return best.map { a ->
-            Segment(a.start, a.end, candidatesFor(reading.substring(a.start, a.end)))
+            val span = reading.substring(a.start, a.end)
+            val logp = ranked.logp?.get(spanKey(a.start, a.end))
+            val spanCands = source.candidates(reading, a.start, a.end).orEmpty()
+            val (ambiguous, ambiguityScore) = evaluateSegmentAmbiguity(
+                chosenSurface = a.surface,
+                chosenCost = a.cost,
+                userCost = USER_COST,
+                spanCandidates = spanCands,
+                logp = logp,
+                beta = BETA,
+            )
+            Segment(
+                start = a.start,
+                end = a.end,
+                // 0 番目は必ずライブ変換の採用表記（a.surface）になる。
+                candidates = buildSegmentCandidates(
+                    chosenSurface = a.surface,
+                    userCandidates = userDictionary().entries(span),
+                    englishCandidate = englishLexicon()?.lookup(span),
+                    spanCandidates = spanCands,
+                    logp = logp,
+                    reading = span,
+                ),
+                ambiguous = ambiguous,
+                ambiguityScore = ambiguityScore,
+            )
         }
     }
 
     /**
-     * 読み 1 語分の候補。ユーザー辞書 → 英語 → 辞書 → カタカナ → ひらがな の順。
+     * 読み 1 語分の候補。ユーザー辞書 → 英語 → 辞書（**コスト昇順**）→ カタカナ → ひらがな。
      * 単語モードで「区切りを変えた」ときに引き直すのにも使う。
      */
     override fun candidatesFor(reading: String): List<String> {
@@ -228,18 +271,14 @@ class LatticeConverter(
         val idx = d.indexOfReading(reading, 0, reading.length)
         if (idx >= 0) {
             val cnt = minOf(d.surfaceCountOf(idx), MAX_CANDIDATES)
-            for (k in 0 until cnt) out.add(d.surfaceOf(idx, k))
+            val entries = ArrayList<ArcCandidate>(cnt)
+            for (k in 0 until cnt) entries.add(ArcCandidate(d.surfaceOf(idx, k), d.costOf(idx, k)))
+            // `.ndict` は同一読み内を Unicode 順で持つ（コスト順ではない）ので必ず並べ直す。
+            for (c in sortCandidatesByCost(entries)) out.add(c.surface)
         }
         out.add(hira2kata(reading))
         out.add(reading)
         return out.toList()
-    }
-
-    private fun hira2kata(s: String): String = buildString {
-        for (ch in s) {
-            val o = ch.code
-            append(if (o in 0x3041..0x3096) (o + 0x60).toChar() else ch)
-        }
     }
 
     // ------------------------------------------------------------------
@@ -255,7 +294,7 @@ class LatticeConverter(
         context: String,
         reading: String,
         paths: List<List<Arc>>,
-    ): List<List<Arc>> {
+    ): RankedPaths {
         val d = dictionary()
         val spans = buildSpanSurfaces(paths, reading, dictionarySource(d, MAX_CANDIDATES), MAX_CANDIDATES)
         val keys = spans.keys.toList()
@@ -283,7 +322,7 @@ class LatticeConverter(
             beta = BETA,
             userCost = USER_COST,
         )
-        val sr = surfaceRerankerOrNull() ?: return stage1.map { it.second }
+        val sr = surfaceRerankerOrNull() ?: return RankedPaths(stage1.map { it.second }, logp)
         return try {
             val t0 = System.currentTimeMillis()
             val res = rerankBySurface(
@@ -300,10 +339,10 @@ class LatticeConverter(
                         "elapsed=${System.currentTimeMillis() - t0}ms",
                 )
             }
-            res.paths
+            RankedPaths(res.paths, logp)
         } catch (e: Throwable) {
             Log.e("NayutaSurface", "stage 2 rerank failed; using stage 1", e)
-            stage1.map { it.second }
+            RankedPaths(stage1.map { it.second }, logp)
         }
     }
 

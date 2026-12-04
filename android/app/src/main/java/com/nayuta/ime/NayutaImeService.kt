@@ -19,6 +19,8 @@ import android.widget.LinearLayout
 import com.nayuta.ime.converter.Converter
 import com.nayuta.ime.converter.Converters
 import com.nayuta.ime.converter.dict.UserDictionary
+import com.nayuta.ime.converter.dict.initialSegmentIndex
+import com.nayuta.ime.converter.dict.nextSegmentIndex
 import com.nayuta.ime.keyboard.CandidateView
 import com.nayuta.ime.keyboard.FlickDirection
 import com.nayuta.ime.keyboard.FlickKeyboardView
@@ -95,6 +97,12 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
     private val segCands = ArrayList<List<String>>()
     private val segSel = ArrayList<Int>()
     private val segTouched = ArrayList<Boolean>()
+
+    /** 各語が「曖昧（接戦）」と判定されたか（ベータ機能用）。 */
+    private val segAmbiguous = ArrayList<Boolean>()
+
+    /** 各語の曖昧さスコア（大きいほど迷っている。`-Infinity` は自信あり）。 */
+    private val segAmbiguityScores = ArrayList<Float>()
     private var segActive = 0
     private var segGeneration = 0
 
@@ -127,6 +135,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
                     NayutaSettings.KEY_LIVE_DELAY,
                     NayutaSettings.KEY_ENGLISH,
                     NayutaSettings.KEY_SURFACE_RERANK,
+                    NayutaSettings.KEY_AMBIGUOUS_FOCUS_BETA,
                     NayutaSettings.KEY_FLICK_SENSITIVITY -> Unit
                     else -> {
                         KeyboardColors.resolve(this)
@@ -460,7 +469,19 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
             when (direction) {
                 FlickDirection.LEFT -> adjustSegmentBoundary(left = true)
                 FlickDirection.RIGHT -> adjustSegmentBoundary(left = false)
-                else -> Unit
+                // 上下は語の移動。ベータ機能で自信のある語を飛ばしていても、
+                // 手で前後の語へ戻れる逃げ道を必ず残す。
+                FlickDirection.UP -> if (segActive > 0) {
+                    segActive--
+                    renderSegmentMode()
+                }
+
+                FlickDirection.DOWN -> if (segActive < segCands.size - 1) {
+                    segActive++
+                    renderSegmentMode()
+                }
+
+                FlickDirection.CENTER -> Unit
             }
             return
         }
@@ -626,12 +647,24 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
 
                 segReading = target
                 segCands.clear(); segSel.clear(); segTouched.clear()
+                segAmbiguous.clear(); segAmbiguityScores.clear()
                 for (i in 0 until segBounds.size - 1) {
-                    segCands.add(candidatesOf(target, i))
+                    // 変換器が返した候補をそのまま使う（0 番目 = ライブ変換の採用表記）。
+                    // ここで candidatesOf() に上書きすると、押した瞬間に文が崩れる。
+                    val sg = segs.getOrNull(i)
+                        ?.takeIf { it.start == segBounds[i] && it.end == segBounds[i + 1] }
+                    val fromSeg = sg?.candidates.orEmpty()
+                    segCands.add(if (fromSeg.isNotEmpty()) fromSeg else candidatesOf(target, i))
                     segSel.add(0)
                     segTouched.add(false)
+                    segAmbiguous.add(sg?.ambiguous == true)
+                    segAmbiguityScores.add(sg?.ambiguityScore ?: Float.NEGATIVE_INFINITY)
                 }
-                segActive = 0
+                segActive = initialSegmentIndex(
+                    segAmbiguous,
+                    segAmbiguityScores,
+                    NayutaSettings.ambiguousFocusBetaEnabled,
+                )
                 segMode = true
                 livePreview = null
                 renderSegmentMode()
@@ -682,6 +715,8 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
                     segCands.add(emptyList())
                     segSel.add(0)
                     segTouched.add(false)
+                    segAmbiguous.add(false)
+                    segAmbiguityScores.add(Float.NEGATIVE_INFINITY)
                 }
                 refreshSegment(i)
                 if (i + 1 < segCands.size) refreshSegment(i + 1)
@@ -703,6 +738,8 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
                     segCands.removeAt(i + 1)
                     segSel.removeAt(i + 1)
                     segTouched.removeAt(i + 1)
+                    segAmbiguous.removeAt(i + 1)
+                    segAmbiguityScores.removeAt(i + 1)
                 }
                 renderSegmentMode()
             } else if (i < segCands.size - 1) {
@@ -726,13 +763,34 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         if (i < 0 || i >= segCands.size) return
         segCands[i] = candidatesOf(segReading, i)
         segSel[i] = 0
+        // 区切りを手で変えた語は変換器の判定が当てはまらないので「自信あり」に戻す。
+        setSegmentAmbiguity(i, false, Float.NEGATIVE_INFINITY)
     }
 
-    /** 確定して次の語へ。最後の語なら全体を確定する。 */
+    /** [segAmbiguous] / [segAmbiguityScores] を要素数に合わせて安全に更新する。 */
+    private fun setSegmentAmbiguity(i: Int, ambiguous: Boolean, score: Float) {
+        if (i < 0 || i >= segCands.size) return
+        while (segAmbiguous.size <= i) segAmbiguous.add(false)
+        while (segAmbiguityScores.size <= i) segAmbiguityScores.add(Float.NEGATIVE_INFINITY)
+        segAmbiguous[i] = ambiguous
+        segAmbiguityScores[i] = score
+    }
+
+    /**
+     * 確定して次の語へ。最後の語なら全体を確定する。
+     *
+     * ベータ機能（曖昧な語だけ巡回）がオンのときは、自信のある語を飛ばして
+     * 次の曖昧な語へ進み、もう後ろに曖昧な語が無ければそのまま全文確定する。
+     */
     private fun confirmSegment() {
         if (!segMode || segCands.isEmpty()) return
-        if (segActive < segCands.size - 1) {
-            segActive++
+        val next = nextSegmentIndex(
+            segActive,
+            segAmbiguous,
+            NayutaSettings.ambiguousFocusBetaEnabled,
+        )
+        if (next != null) {
+            segActive = next.coerceIn(0, segCands.size - 1)
             renderSegmentMode()
         } else {
             commitSegments()
@@ -787,6 +845,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
     private fun exitSegmentMode() {
         segMode = false
         segCands.clear(); segBounds.clear(); segSel.clear(); segTouched.clear()
+        segAmbiguous.clear(); segAmbiguityScores.clear()
         segActive = 0
     }
 
@@ -1135,6 +1194,9 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
             "candidates" to segCands.map { it.toList() },
             "selected" to segSel.toList(),
             "touched" to segTouched.toList(),
+            "ambiguous" to segAmbiguous.toList(),
+            "ambiguityScores" to segAmbiguityScores.toList(),
+            "beta" to NayutaSettings.ambiguousFocusBetaEnabled,
             "index" to segActive,
         ),
         "editor" to debugEditorState(),

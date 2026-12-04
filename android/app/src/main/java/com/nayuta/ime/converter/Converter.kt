@@ -41,10 +41,17 @@ interface Converter {
 
 /**
  * 単語 1 つ分。[start] / [end] は読み文字列の添字。
- * [candidates] はその語の表記候補（優先順）。
+ * [candidates] はその語の表記候補（優先順、0 番目はライブ変換が採用した表記）。
+ *
+ * [ambiguous] と [ambiguityScore] はベータ機能「曖昧な語だけ候補を出す」用の情報で、
+ * 既存実装が返さない場合は既定値のまま（＝自信あり）でよい。
  */
 data class Segment(
     val start: Int,
     val end: Int,
     val candidates: List<String>,
+    /** 候補が接戦など「曖昧（誤変換の可能性がある）」と判定されたか。 */
+    val ambiguous: Boolean = false,
+    /** 曖昧さスコア（大きいほど迷っている。フォールバック先選択に使う）。 */
+    val ambiguityScore: Float = 0f,
 )

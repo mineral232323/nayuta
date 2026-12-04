@@ -208,6 +208,15 @@ class SettingsActivity : AppCompatActivity() {
                         NayutaSettings.surfaceRerankEnabled = on
                     },
                 )
+                addView(divider())
+                addView(
+                    switchRow(
+                        "曖昧な語だけ候補を出す（ベータ）",
+                        NayutaSettings.ambiguousFocusBetaEnabled,
+                    ) { on ->
+                        NayutaSettings.ambiguousFocusBetaEnabled = on
+                    },
+                )
             },
         )
 
