@@ -1,0 +1,390 @@
+package com.nayuta.ime.keyboard
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * 英字 QWERTY・記号 2 ページ・英字 12 キーの配列仕様（[02-layouts-and-symbols]）の回帰テスト。
+ *
+ * [KeyboardLayouts] は Android に依存しない純粋な表なので、Robolectric を使わずに検証する。
+ */
+class AlphabetLayoutsTest {
+
+    private val delta = 1e-4f
+
+    /** 各行の幅合計（QWERTY は全行 10.0 に揃える）。 */
+    private fun rowTotal(row: KeyboardRow): Double =
+        row.keys.sumOf { it.widthWeight.toDouble() }
+
+    private fun assertAllRowsAreTen(layout: KeyboardLayout, name: String) {
+        assertTrue("$name にキー行が無い", layout.rows.isNotEmpty())
+        layout.rows.forEachIndexed { index, row ->
+            assertEquals(
+                "$name の $index 行目の幅合計が 10.0 でない",
+                10.0,
+                rowTotal(row),
+                delta.toDouble(),
+            )
+        }
+    }
+
+    private fun KeyboardLayout.allKeys(): List<KeySpec> = rows.flatMap { it.keys }
+
+    private fun KeyboardLayout.flick(label: String): FlickKey =
+        allKeys().filterIsInstance<FlickKey>().first { it.label == label }
+
+    private fun KeyboardLayout.function(label: String): FunctionKey =
+        allKeys().filterIsInstance<FunctionKey>().first { it.label == label }
+
+    // ---- 1. QWERTY の行幅 ----
+
+    @Test
+    fun `qwerty は数字行の有無と入力欄によらず全行 10 幅`() {
+        val contexts = listOf(
+            EditorContext(),
+            EditorContext(fieldKind = EditorFieldKind.EMAIL),
+            EditorContext(fieldKind = EditorFieldKind.URI),
+            EditorContext(fieldKind = EditorFieldKind.PASSWORD),
+            EditorContext(fieldKind = EditorFieldKind.NUMBER),
+        )
+        for (context in contexts) {
+            assertAllRowsAreTen(
+                KeyboardLayouts.alphabet(numberRow = true, editorContext = context),
+                "数字行 ON / ${context.fieldKind}",
+            )
+            assertAllRowsAreTen(
+                KeyboardLayouts.alphabet(numberRow = false, editorContext = context),
+                "数字行 OFF / ${context.fieldKind}",
+            )
+        }
+    }
+
+    @Test
+    fun `qwerty の下段は指定どおりのキー並び`() {
+        val text = KeyboardLayouts.alphabet()
+        val labels = text.rows.last().keys.map { it.label }
+        assertEquals(listOf("123", "あa", ",", "Space", ".", "✓"), labels)
+
+        val email = KeyboardLayouts.alphabet(editorContext = EditorContext(fieldKind = EditorFieldKind.EMAIL))
+        assertEquals(
+            listOf("123", "あa", "@", "Space", ".", "✓"),
+            email.rows.last().keys.map { it.label },
+        )
+
+        val uri = KeyboardLayouts.alphabet(editorContext = EditorContext(fieldKind = EditorFieldKind.URI))
+        assertEquals(
+            listOf("123", "あa", "/", "Space", ".", "✓"),
+            uri.rows.last().keys.map { it.label },
+        )
+
+        // スペースは広く・スワイプ対応・Enter はアクセント
+        val space = text.rows.last().keys.filterIsInstance<FunctionKey>().first { it.action == KeyAction.SPACE }
+        assertEquals("Space", space.label)
+        assertEquals(4.0f, space.widthWeight, delta)
+        assertTrue(space.supportsHorizontalSwipe)
+        assertEquals(KeyVisualStyle.NORMAL, space.visualStyle)
+
+        val delete = text.rows[3].keys.filterIsInstance<FunctionKey>().first { it.action == KeyAction.DELETE }
+        assertTrue(delete.supportsSwipeDelete)
+        assertEquals(KeyVisualStyle.FUNCTION, delete.visualStyle)
+    }
+
+    @Test
+    fun `英字と記号ページは qwerty 入力方式`() {
+        assertEquals(InputBehavior.QWERTY, KeyboardLayouts.alphabet().inputBehavior)
+        assertEquals(InputBehavior.QWERTY, KeyboardLayouts.symbolPage1().inputBehavior)
+        assertEquals(InputBehavior.QWERTY, KeyboardLayouts.symbolPage2().inputBehavior)
+    }
+
+    // ---- 2. 記号ページの行幅 ----
+
+    @Test
+    fun `記号 1 ページ目と 2 ページ目の全行が 10 幅`() {
+        assertAllRowsAreTen(KeyboardLayouts.symbolPage1(), "記号 1")
+        assertAllRowsAreTen(KeyboardLayouts.symbolPage2(), "記号 2")
+    }
+
+    @Test
+    fun `記号ページの下段は英字と同位相`() {
+        val alphabet = KeyboardLayouts.alphabet().rows.last().keys.map { it.widthWeight }
+        val page1 = KeyboardLayouts.symbolPage1().rows.last().keys.map { it.widthWeight }
+        val page2 = KeyboardLayouts.symbolPage2().rows.last().keys.map { it.widthWeight }
+        assertEquals(alphabet, page1)
+        assertEquals(alphabet, page2)
+        assertEquals("ABC", KeyboardLayouts.symbolPage1().rows.last().keys.first().label)
+    }
+
+    // ---- 3. 印刷可能 ASCII 記号の網羅性 ----
+
+    @Test
+    fun `記号 1 と 2 ページで印刷可能 ascii 記号 32 種をすべて出せる`() {
+        val printableSymbols = "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~"
+        assertEquals(32, printableSymbols.length)
+
+        val produced = mutableSetOf<String>()
+        for (layout in listOf(KeyboardLayouts.symbolPage1(), KeyboardLayouts.symbolPage2())) {
+            for (key in layout.allKeys()) {
+                when (key) {
+                    is FlickKey -> {
+                        produced.add(key.center)
+                        listOfNotNull(key.up, key.right, key.left, key.down).forEach { produced.add(it) }
+                        produced.addAll(key.longPressPopup)
+                    }
+
+                    is FunctionKey, is SpacerKey -> Unit
+                }
+            }
+        }
+
+        printableSymbols.forEach { symbol ->
+            assertTrue("記号 '$symbol' を入力できない", produced.contains(symbol.toString()))
+        }
+    }
+
+    // ---- 4. Shift の 3 状態 ----
+
+    @Test
+    fun `shift の 3 状態でラベルと出力が変わる`() {
+        val off = KeyboardLayouts.alphabet(shiftState = ShiftState.OFF)
+        assertEquals("a", off.flick("a").center)
+        assertNull(off.flick("a").up)
+        val offShift = off.allKeys().filterIsInstance<FunctionKey>().first { it.action == KeyAction.SHIFT }
+        assertEquals("⇧", offShift.label)
+        assertEquals(KeyVisualStyle.FUNCTION, offShift.visualStyle)
+        assertEquals(KeyAction.CAPS_LOCK, offShift.doubleTapAction)
+        assertEquals(ShiftState.OFF, off.shiftState)
+
+        val on = KeyboardLayouts.alphabet(shiftState = ShiftState.ON)
+        assertEquals("A", on.flick("A").center)
+        val onShift = on.allKeys().filterIsInstance<FunctionKey>().first { it.action == KeyAction.SHIFT }
+        assertEquals("⬆", onShift.label)
+        assertEquals(KeyVisualStyle.ACTIVE, onShift.visualStyle)
+        assertEquals(ShiftState.ON, on.shiftState)
+        // 2〜3 段目も大文字になる
+        assertTrue(on.allKeys().filterIsInstance<FlickKey>().any { it.label == "Z" })
+        assertTrue(on.allKeys().filterIsInstance<FlickKey>().none { it.label == "z" })
+
+        val caps = KeyboardLayouts.alphabet(shiftState = ShiftState.CAPS_LOCK)
+        assertEquals("A", caps.flick("A").center)
+        val capsShift = caps.allKeys().filterIsInstance<FunctionKey>().first { it.action == KeyAction.SHIFT }
+        assertEquals("⇪", capsShift.label)
+        assertEquals(KeyVisualStyle.LOCKED, capsShift.visualStyle)
+        assertEquals(ShiftState.CAPS_LOCK, caps.shiftState)
+
+        // 母音の長押しアクセントも大文字化される
+        assertTrue(on.flick("E").longPressPopup.contains("É"))
+        assertTrue(off.flick("e").longPressPopup.contains("é"))
+    }
+
+    @Test
+    fun `既存の boolean オーバーロードは shift on と同じ結果`() {
+        val legacy = KeyboardLayouts.alphabet(shift = true, numberRow = false)
+        val full = KeyboardLayouts.alphabet(shiftState = ShiftState.ON, numberRow = false)
+        assertEquals(full, legacy)
+        assertEquals(
+            KeyboardLayouts.alphabet(shiftState = ShiftState.OFF, numberRow = true),
+            KeyboardLayouts.alphabet(shift = false, numberRow = true),
+        )
+    }
+
+    // ---- 5. 数字行 OFF の長押しヒント ----
+
+    @Test
+    fun `数字行 off のときだけ q から p に数字ヒントが付く`() {
+        val off = KeyboardLayouts.alphabet(numberRow = false)
+        val expected = mapOf(
+            'q' to "1", 'w' to "2", 'e' to "3", 'r' to "4", 't' to "5",
+            'y' to "6", 'u' to "7", 'i' to "8", 'o' to "9", 'p' to "0",
+        )
+        expected.forEach { (letter, digit) ->
+            val key = off.flick(letter.toString())
+            assertEquals("$letter の長押しヒント", digit, key.longPressHint)
+            assertEquals("$letter の長押し候補の先頭", digit, key.longPressPopup.first())
+        }
+        // 母音は数字の後ろにアクセントが並ぶ
+        assertEquals(listOf("3", "é", "è", "ê", "ë"), off.flick("e").longPressPopup)
+
+        val on = KeyboardLayouts.alphabet(numberRow = true)
+        expected.forEach { (letter, digit) ->
+            val key = on.flick(letter.toString())
+            assertNull("$letter のヒントは数字行 ON では出さない", key.longPressHint)
+            assertTrue("$letter の長押し候補に数字は入れない", !key.longPressPopup.contains(digit))
+        }
+        // 数字行 ON でも母音のアクセントは残る
+        assertEquals(listOf("á", "à", "â", "ä", "æ", "ã", "å"), on.flick("a").longPressPopup)
+
+        // 数字キー長押しで記号が出る
+        assertEquals(listOf("$", "¥", "€", "£"), on.flick("4").longPressPopup)
+        assertEquals(listOf("(", "[", "{", "<"), on.flick("9").longPressPopup)
+    }
+
+    @Test
+    fun `2 から 3 段目の長押しアクセント`() {
+        val layout = KeyboardLayouts.alphabet()
+        assertEquals(listOf("á", "à", "â", "ä", "æ", "ã", "å"), layout.flick("a").longPressPopup)
+        assertEquals(listOf("ß", "ś", "š"), layout.flick("s").longPressPopup)
+        assertEquals(listOf("ç", "ć", "č"), layout.flick("c").longPressPopup)
+        assertEquals(listOf("ñ", "ń"), layout.flick("n").longPressPopup)
+    }
+
+    // ---- 6. 入力欄別の下段キー ----
+
+    @Test
+    fun `メール欄と url 欄の専用キー`() {
+        val email = KeyboardLayouts.alphabet(editorContext = EditorContext(fieldKind = EditorFieldKind.EMAIL))
+        val at = email.flick("@")
+        assertEquals(listOf("_", "-", "+", "."), at.longPressPopup)
+        val emailPeriod = email.allKeys().filterIsInstance<FlickKey>().first { it.label == "." }
+        assertEquals(".com", emailPeriod.longPressHint)
+        assertTrue(emailPeriod.longPressPopup.contains(".com"))
+
+        val uri = KeyboardLayouts.alphabet(editorContext = EditorContext(fieldKind = EditorFieldKind.URI))
+        val slash = uri.flick("/")
+        assertEquals(listOf(":", "?", "&", "=", "#", "_"), slash.longPressPopup)
+        val uriPeriod = uri.allKeys().filterIsInstance<FlickKey>().first { it.label == "." }
+        assertEquals(".com", uriPeriod.longPressHint)
+        assertTrue(uriPeriod.longPressPopup.contains(".com"))
+
+        // 通常のテキスト欄は ? と .com を出せる
+        val text = KeyboardLayouts.alphabet()
+        val period = text.allKeys().filterIsInstance<FlickKey>().first { it.label == "." }
+        assertEquals("?", period.longPressHint)
+        assertTrue(period.longPressPopup.contains(".com"))
+    }
+
+    // ---- 7. Enter の 6 種 ----
+
+    @Test
+    fun `enter は 6 種すべてでラベルとアクセント色が正しい`() {
+        val expected = mapOf(
+            EnterActionType.DONE to "✓",
+            EnterActionType.NEWLINE to "↵",
+            EnterActionType.SEARCH to "検索",
+            EnterActionType.SEND to "送信",
+            EnterActionType.GO to "移動",
+            EnterActionType.NEXT to "次へ",
+        )
+        expected.forEach { (action, label) ->
+            for (layout in listOf(
+                KeyboardLayouts.alphabet(editorContext = EditorContext(enterAction = action)),
+                KeyboardLayouts.symbolPage1(EditorContext(enterAction = action)),
+                KeyboardLayouts.symbolPage2(EditorContext(enterAction = action)),
+                KeyboardLayouts.alphabet(
+                    editorContext = EditorContext(enterAction = action),
+                    use12Key = true,
+                ),
+            )) {
+                val enter = layout.allKeys().filterIsInstance<FunctionKey>().last { it.action == KeyAction.ENTER }
+                assertEquals(label, enter.label)
+                assertEquals(KeyVisualStyle.ACCENT, enter.visualStyle)
+                assertEquals(action, layout.enterAction)
+            }
+        }
+    }
+
+    // ---- 8. 英字 12 キー ----
+
+    @Test
+    fun `英字 12 キーで a から z すべてを入力できる`() {
+        val layout = KeyboardLayouts.alphabet(use12Key = true)
+        assertEquals(InputBehavior.FLICK, layout.inputBehavior)
+        assertEquals(4, layout.rows.size)
+
+        val lower = mutableSetOf<String>()
+        layout.allKeys().filterIsInstance<FlickKey>().forEach { key ->
+            lower.add(key.center.lowercase())
+            listOfNotNull(key.up, key.right, key.left, key.down).forEach { lower.add(it.lowercase()) }
+        }
+        ('a'..'z').forEach { c ->
+            assertTrue("英字 $c を入力できない", lower.contains(c.toString()))
+        }
+
+        // Shift ON では英字が大文字になる
+        val upperKeys = KeyboardLayouts.alphabet(shiftState = ShiftState.ON, use12Key = true)
+            .allKeys().filterIsInstance<FlickKey>()
+            .flatMap { key -> listOfNotNull(key.center, key.up, key.right, key.left, key.down) }
+        ('A'..'Z').forEach { c ->
+            assertTrue("大文字 $c を入力できない", upperKeys.contains(c.toString()))
+        }
+
+        // 数字・記号キーのフリック割り当て（ラベルは ".,@"、中央が @）
+        val punct = layout.allKeys().filterIsInstance<FlickKey>().first { it.center == "@" }
+        assertEquals("@", punct.center)
+        assertEquals(".", punct.left)
+        assertEquals("/", punct.up)
+        assertEquals("-", punct.right)
+        assertEquals("_", punct.down)
+    }
+
+    @Test
+    fun `英字 12 キーの補助列と Shift`() {
+        val layout = KeyboardLayouts.alphabet(use12Key = true)
+        val shift = layout.allKeys().filterIsInstance<FunctionKey>().first { it.action == KeyAction.SHIFT }
+        assertEquals("⇧", shift.label)
+        assertEquals(KeyAction.CAPS_LOCK, shift.doubleTapAction)
+        assertEquals(1f, shift.widthWeight, delta)
+
+        val capsLayout = KeyboardLayouts.alphabet(shiftState = ShiftState.CAPS_LOCK, use12Key = true)
+        val capsShift = capsLayout.allKeys().filterIsInstance<FunctionKey>().first { it.action == KeyAction.SHIFT }
+        assertEquals("⇪", capsShift.label)
+        assertEquals(KeyVisualStyle.LOCKED, capsShift.visualStyle)
+
+        // かなと同じ 5 列構成で、左右の補助列は 0.72
+        layout.rows.forEach { row -> assertEquals(5, row.keys.size) }
+        assertEquals(0.72f, layout.rows[0].keys[0].widthWeight, delta)
+        assertEquals(0.72f, layout.rows[0].keys[4].widthWeight, delta)
+    }
+
+    // ---- 9. 既存かな配列の不変性 ----
+
+    @Test
+    fun `かな 12 キー配列は変更されていない`() {
+        val kana = KeyboardLayouts.forMode(KeyboardMode.KANA)
+        assertEquals(InputBehavior.FLICK, kana.inputBehavior)
+        assertEquals(1f, kana.heightScale, delta)
+        assertEquals(
+            listOf(
+                listOf("1@", "あ", "か", "さ", "⌫"),
+                listOf("◀", "た", "な", "は", "▶"),
+                listOf("数字", "ま", "や", "ら", "変換"),
+                listOf("あa", "小゛", "わ", "、。", "✓"),
+            ),
+            kana.rows.map { row -> row.keys.map { it.label } },
+        )
+        assertEquals(
+            listOf(0.72f, 1f, 1f, 1f, 0.72f),
+            kana.rows[0].keys.map { it.widthWeight },
+        )
+
+        val wa = kana.rows.flatMap { it.keys }.filterIsInstance<FlickKey>().first { it.label == "わ" }
+        assertEquals("を", wa.output(FlickDirection.LEFT))
+        assertNotNull(wa.output(FlickDirection.UP))
+        assertEquals("ん", wa.output(FlickDirection.UP))
+        assertEquals("ー", wa.output(FlickDirection.RIGHT))
+        assertNull(wa.output(FlickDirection.DOWN))
+    }
+
+    @Test
+    fun `forMode は入力欄とシフトを反映し 12 キーへ切り替えられる`() {
+        val alphabet = KeyboardLayouts.forMode(KeyboardMode.ALPHABET)
+        assertEquals(InputBehavior.QWERTY, alphabet.inputBehavior)
+
+        val twelve = KeyboardLayouts.forMode(KeyboardMode.ALPHABET, use12KeyAlphabet = true)
+        assertEquals(InputBehavior.FLICK, twelve.inputBehavior)
+
+        val email = KeyboardLayouts.forMode(
+            mode = KeyboardMode.ALPHABET,
+            editorContext = EditorContext(fieldKind = EditorFieldKind.EMAIL),
+        )
+        assertTrue(email.allKeys().filterIsInstance<FlickKey>().any { it.label == "@" })
+
+        // 記号 2 ページ目は 1 ページ目と別物
+        val page1 = KeyboardLayouts.forMode(KeyboardMode.SYMBOL)
+        val page2 = KeyboardLayouts.forMode(KeyboardMode.SYMBOL_2)
+        assertTrue(page1.rows.first().keys.map { it.label }.contains("1"))
+        assertTrue(page2.rows.first().keys.map { it.label }.contains("~"))
+    }
+}
