@@ -1,0 +1,797 @@
+#!/usr/bin/env python3
+"""Nayuta デバッグ CLI。
+
+端末内のデバッグサーバ（debug ビルドのみ）を adb 経由で叩く。
+LLM / エージェントが「ビルド → インストール → 操作 → 状態確認 → 回帰テスト」
+までを 1 コマンドずつ実行できることを狙っている。
+
+  nayuta start
+  nayuta state
+  nayuta flick か down
+  nayuta test tests/ui
+
+依存は Python 3 標準ライブラリだけ。
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+SDK = REPO / ".android-sdk"
+ADB = SDK / "platform-tools" / "adb"
+
+PACKAGE = "com.nayuta.ime"
+IME_ID = f"{PACKAGE}/.NayutaImeService"
+ACTIVITY = f"{PACKAGE}/.TestInputActivity"
+APK = REPO / "android/app/build/outputs/apk/debug/app-debug.apk"
+SOCKET = "nayuta_debug"
+DEFAULT_PORT = 8765
+SHOT_DIR = REPO / ".cache/nayuta-shots"
+
+
+class CliError(Exception):
+    def __init__(self, message: str, hint: str | None = None, fix: list[str] | None = None):
+        super().__init__(message)
+        self.message = message
+        self.hint = hint
+        self.fix = fix or []
+
+
+# ---------------------------------------------------------------------------
+# adb / 端末
+# ---------------------------------------------------------------------------
+
+
+def adb_exe() -> str:
+    if ADB.exists():
+        return str(ADB)
+    found = shutil.which("adb")
+    if not found:
+        raise CliError(
+            "adb が見つかりません",
+            hint="bash scripts/android/setup_sdk.sh を実行してください",
+        )
+    return found
+
+
+def adb(*args: str, check: bool = True, binary: bool = False) -> subprocess.CompletedProcess:
+    cmd = [adb_exe(), *args]
+    proc = subprocess.run(cmd, capture_output=True, text=not binary)
+    if check and proc.returncode != 0:
+        stderr = proc.stderr if isinstance(proc.stderr, str) else proc.stderr.decode(errors="replace")
+        raise CliError(f"adb {' '.join(args)} が失敗しました", hint=stderr.strip())
+    return proc
+
+
+def ensure_device() -> None:
+    proc = adb("devices", check=False)
+    lines = [l for l in proc.stdout.splitlines()[1:] if l.strip()]
+    ready = [l for l in lines if l.split()[-1] == "device"]
+    if not ready:
+        raise CliError(
+            "adb に接続された端末がありません",
+            hint="USB デバッグを有効にしてください（`adb devices` で確認）",
+        )
+
+
+def port_of(args) -> int:
+    port = getattr(args, "port", None) or DEFAULT_PORT
+    return int(os.environ.get("NAYUTA_DEBUG_PORT", port))
+
+
+def as_json(args) -> bool:
+    return bool(getattr(args, "json", False))
+
+
+# ---------------------------------------------------------------------------
+# デバッグサーバ
+# ---------------------------------------------------------------------------
+
+
+def ensure_forward(port: int) -> None:
+    ensure_device()
+    listed = adb("forward", "--list", check=False).stdout
+    needle = f"tcp:{port} localabstract:{SOCKET}"
+    if needle in listed:
+        return
+    adb("forward", f"tcp:{port}", f"localabstract:{SOCKET}")
+
+
+def _raise_http(err: urllib.error.HTTPError) -> None:
+    body = err.read().decode(errors="replace")
+    try:
+        error = json.loads(body).get("error", {})
+    except ValueError:
+        raise CliError(f"HTTP {err.code}: {err.reason}", hint=body[:400]) from None
+    raise CliError(
+        error.get("message") or f"HTTP {err.code}",
+        hint=error.get("hint"),
+        fix=error.get("fix"),
+    )
+
+
+def request(
+    method: str,
+    path: str,
+    payload: dict | None = None,
+    *,
+    port: int,
+    timeout: float = 60.0,
+    raw: bool = False,
+):
+    data = None
+    headers = {}
+    if payload is not None:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}{path}", data=data, method=method, headers=headers
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read()
+            if raw:
+                return body
+            return json.loads(body.decode("utf-8"))
+    except urllib.error.HTTPError as err:
+        _raise_http(err)
+    except (urllib.error.URLError, ConnectionError, TimeoutError) as err:
+        raise CliError(
+            f"デバッグサーバに接続できません (127.0.0.1:{port})",
+            hint=f"{err}",
+            fix=["nayuta start"],
+        ) from None
+
+
+def ensure_server(port: int) -> None:
+    ensure_forward(port)
+    try:
+        request("GET", "/v1/ping", port=port, timeout=3)
+    except CliError as err:
+        raise CliError(
+            "デバッグサーバが応答しません",
+            hint=(err.hint or "") + " / debug ビルドが入っていて IME が有効か確認してください",
+            fix=["nayuta install", "nayuta start"],
+        ) from None
+
+
+def call(tool: str, args: dict | None = None, *, port: int, timeout: float = 60.0):
+    payload = request(
+        "POST",
+        "/v1/call",
+        {"tool": tool, "args": args or {}},
+        port=port,
+        timeout=timeout,
+    )
+    return unwrap(payload)
+
+
+def unwrap(payload):
+    return payload.get("data", payload) if isinstance(payload, dict) else payload
+
+
+# ---------------------------------------------------------------------------
+# doctor / start
+# ---------------------------------------------------------------------------
+
+
+def doctor(port: int, *, fix: bool = False, open_editor: bool = True) -> dict:
+    checks: list[dict] = []
+    actions: list[str] = []
+
+    def add(name: str, ok: bool, detail: str = "") -> None:
+        checks.append({"name": name, "ok": ok, "detail": detail})
+
+    device_ok = True
+    try:
+        ensure_device()
+    except CliError as err:
+        device_ok = False
+        add("adb device", False, err.message)
+    if not device_ok:
+        return {"ok": False, "checks": checks, "actions": actions}
+
+    add("adb device", True)
+
+    pkg = adb("shell", "pm", "path", PACKAGE, check=False).stdout.strip()
+    if not pkg and fix and APK.exists():
+        adb("install", "-r", str(APK), check=False)
+        actions.append(f"installed {APK.name}")
+        pkg = adb("shell", "pm", "path", PACKAGE, check=False).stdout.strip()
+    add("package", bool(pkg), "installed" if pkg else "not installed (nayuta install)")
+    if not pkg:
+        return {"ok": False, "checks": checks, "actions": actions}
+
+    enabled = adb("shell", "ime", "list", "-s", check=False).stdout
+    is_enabled = IME_ID in enabled
+    current = adb(
+        "shell", "settings", "get", "secure", "default_input_method", check=False
+    ).stdout.strip()
+    add("ime enabled", is_enabled)
+    add("ime selected", current == IME_ID, current or "unknown")
+
+    if fix and (not is_enabled or current != IME_ID):
+        adb("shell", "ime", "enable", IME_ID, check=False)
+        adb("shell", "ime", "set", IME_ID, check=False)
+        actions.append("enabled + selected Nayuta IME")
+
+    if fix and open_editor:
+        adb("shell", "am", "start", "-n", ACTIVITY, check=False)
+        actions.append("opened TestInputActivity")
+
+    ensure_forward(port)
+    server_doc = None
+    # アプリ起動 + IME のバインド待ち。遅い端末でも 15 秒は待つ。
+    for _ in range(60):
+        try:
+            server_doc = unwrap(request("GET", "/v1/doctor", port=port, timeout=2))
+            break
+        except CliError:
+            time.sleep(0.25)
+    add("debug server", server_doc is not None)
+    if server_doc:
+        for problem in server_doc.get("problems", []):
+            add("server check", False, problem)
+
+    ok = all(check["ok"] for check in checks)
+    return {
+        "ok": ok,
+        "checks": checks,
+        "actions": actions,
+        "server": server_doc,
+    }
+
+
+def print_doctor(report: dict) -> None:
+    for check in report.get("checks", []):
+        mark = "ok  " if check["ok"] else "FAIL"
+        detail = f"  ({check['detail']})" if check.get("detail") else ""
+        print(f"[{mark}] {check['name']}{detail}")
+    for action in report.get("actions", []):
+        print(f"[done] {action}")
+    server = report.get("server")
+    if server:
+        state = server.get("state", {})
+        editor = state.get("ime", {}).get("editor", {}) or {}
+        print(
+            "状態: "
+            f"ime={state.get('ime', {}).get('state')} "
+            f"reading={state.get('ime', {}).get('reading')!r} "
+            f"editor={editor.get('package')} "
+            f"keyboard={state.get('keyboard', {}).get('laidOut')}"
+        )
+        if server.get("fix"):
+            print("次の手順: " + " / ".join(server["fix"]))
+    print("OK" if report.get("ok") else "NG")
+
+
+# ---------------------------------------------------------------------------
+# コマンド
+# ---------------------------------------------------------------------------
+
+
+def cmd_start(args) -> int:
+    port = port_of(args)
+    report = doctor(port, fix=True, open_editor=not args.no_open)
+    if as_json(args):
+        print_json(report)
+    else:
+        print_doctor(report)
+    return 0 if report["ok"] else 1
+
+
+def cmd_status(args) -> int:
+    port = port_of(args)
+    report = doctor(port, fix=False, open_editor=False)
+    if as_json(args):
+        print_json(report)
+    else:
+        print_doctor(report)
+    return 0 if report["ok"] else 1
+
+
+def cmd_state(args) -> int:
+    port = port_of(args)
+    ensure_server(port)
+    payload = unwrap(request("GET", "/v1/state", port=port))
+    print_json(payload["state"])
+    return 0
+
+
+def cmd_keyboard(args) -> int:
+    port = port_of(args)
+    ensure_server(port)
+    payload = unwrap(request("GET", "/v1/keyboard", port=port))
+    print_json(payload["keyboard"])
+    return 0
+
+
+def cmd_keys(args) -> int:
+    port = port_of(args)
+    ensure_server(port)
+    keyboard = unwrap(request("GET", "/v1/keyboard", port=port))["keyboard"]
+    print(f"{'title':<10} {'row,col':<8} {'kind':<9} outputs")
+    for key in keyboard["keys"]:
+        outputs = key.get("outputs") or {}
+        flick = key.get("flickActions") or {}
+        shape = " ".join(f"{k}={v}" for k, v in outputs.items()) or " ".join(
+            f"{k}={v}" for k, v in flick.items()
+        )
+        if key.get("action"):
+            shape = f"action={key['action']} {shape}".strip()
+        label = key["label"] or "(spacer)"
+        print(f"{label:<10} {key['row']},{key['col']:<6} {key['kind']:<9} {shape}")
+    return 0
+
+
+def _action(args, tool: str, payload: dict) -> int:
+    port = port_of(args)
+    ensure_server(port)
+    result = call(tool, payload, port=port)
+    print_json(result)
+    return 0
+
+
+def cmd_flick(args) -> int:
+    payload = {"key": args.key, "direction": args.direction}
+    if args.distance_dp is not None:
+        payload["distance_dp"] = args.distance_dp
+    if args.hold_ms is not None:
+        payload["hold_ms"] = args.hold_ms
+    return _action(args, "flick", payload)
+
+
+def cmd_tap(args) -> int:
+    return _action(args, "tap", {"key": args.key})
+
+
+def cmd_long_press(args) -> int:
+    payload = {"key": args.key}
+    if args.hold_ms is not None:
+        payload["hold_ms"] = args.hold_ms
+    return _action(args, "long_press", payload)
+
+
+def cmd_double_tap(args) -> int:
+    return _action(args, "double_tap", {"key": args.key})
+
+
+def cmd_type(args) -> int:
+    return _action(args, "type", {"text": args.text})
+
+
+def cmd_press(args) -> int:
+    return _action(args, "press", {"action": args.action})
+
+
+def cmd_set_reading(args) -> int:
+    return _action(args, "set_reading", {"text": args.text})
+
+
+def cmd_commit(args) -> int:
+    return _action(args, "commit", {})
+
+
+def cmd_clear(args) -> int:
+    return _action(args, "clear", {})
+
+
+def cmd_select(args) -> int:
+    return _action(args, "select", {"index": args.index})
+
+
+def cmd_segment(args) -> int:
+    return _action(args, "segment", {"direction": args.direction})
+
+
+def cmd_open(args) -> int:
+    return _action(args, "open_editor", {})
+
+
+def cmd_convert(args) -> int:
+    port = port_of(args)
+    ensure_server(port)
+    payload = {"reading": args.reading}
+    if args.context:
+        payload["context"] = args.context
+    result = call("convert", payload, port=port, timeout=120)
+    print_json(result)
+    return 0
+
+
+def cmd_settings(args) -> int:
+    port = port_of(args)
+    ensure_server(port)
+    if not args.set:
+        print_json(unwrap(request("GET", "/v1/settings", port=port))["settings"])
+        return 0
+    overrides = {}
+    for item in args.set:
+        if "=" not in item:
+            raise CliError(f"--set は key=value 形式です: {item}")
+        key, value = item.split("=", 1)
+        overrides[key.strip()] = parse_scalar(value.strip())
+    result = call("settings", overrides, port=port)
+    print_json(result)
+    return 0
+
+
+def cmd_wait(args) -> int:
+    port = port_of(args)
+    ensure_server(port)
+    payload: dict = {}
+    if args.ms is not None:
+        payload["ms"] = args.ms
+    if args.until:
+        until = {}
+        for item in args.until:
+            if "=" not in item:
+                raise CliError(f"--until は key=value 形式です: {item}")
+            key, value = item.split("=", 1)
+            until[key.strip()] = parse_scalar(value.strip())
+        payload["until"] = until
+    if "ms" not in payload and "until" not in payload:
+        raise CliError("--until か --ms のどちらかが必要です")
+    if args.timeout_ms is not None:
+        payload["timeout_ms"] = args.timeout_ms
+    result = call("wait", payload, port=port, timeout=(args.timeout_ms or 5000) / 1000 + 10)
+    print_json(result)
+    return 0
+
+
+def cmd_shot(args) -> int:
+    if args.full:
+        ensure_device()
+        proc = adb("exec-out", "screencap", "-p", binary=True)
+        if proc.returncode != 0:
+            raise CliError("スクリーンショットの取得に失敗しました")
+        png = proc.stdout
+    else:
+        port = port_of(args)
+        ensure_server(port)
+        png = request("GET", "/v1/screenshot.png", port=port, raw=True)
+
+    path = Path(args.path) if args.path else default_shot_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(png)
+    print(path)
+    return 0
+
+
+def default_shot_path() -> Path:
+    SHOT_DIR.mkdir(parents=True, exist_ok=True)
+    return SHOT_DIR / time.strftime("shot-%Y%m%d-%H%M%S.png")
+
+
+def cmd_log(args) -> int:
+    if args.app:
+        proc = adb(
+            "logcat",
+            "-d",
+            "-s",
+            "NayutaDebug:D",
+            "NayutaConv:D",
+            "NayutaSeg:D",
+            "NayutaIme:E",
+            "*:S",
+            check=False,
+        )
+        lines = proc.stdout.splitlines()[-args.lines :]
+        print("\n".join(lines))
+        return 0
+    port = port_of(args)
+    ensure_server(port)
+    payload = unwrap(request("GET", "/v1/log", port=port))
+    for entry in payload["entries"][-args.lines :]:
+        print(entry)
+    if payload.get("last_error"):
+        print(f"last_error: {payload['last_error']}")
+    return 0
+
+
+def cmd_case(args) -> int:
+    port = port_of(args)
+    path = Path(args.file)
+    if not path.exists():
+        raise CliError(f"ケースが見つかりません: {path}")
+    case = json.loads(path.read_text(encoding="utf-8"))
+    result = run_case(case, port)
+    if as_json(args):
+        print_json(result)
+    else:
+        print_case_result(path, result)
+    return 0 if result["passed"] else 1
+
+
+def cmd_test(args) -> int:
+    port = port_of(args)
+    root = Path(args.dir)
+    if not root.exists():
+        raise CliError(f"ディレクトリがありません: {root}")
+    files = sorted(Path(p) for p in glob.glob(str(root / "**/*.json"), recursive=True))
+    if args.filter:
+        files = [f for f in files if args.filter in str(f)]
+    if not files:
+        print("ケースがありません", file=sys.stderr)
+        return 1
+
+    ensure_server(port)
+    results = []
+    for path in files:
+        try:
+            case = json.loads(path.read_text(encoding="utf-8"))
+            results.append((path, run_case(case, port)))
+        except CliError as err:
+            results.append((path, {"passed": False, "error": err.message}))
+
+    passed = sum(1 for _, r in results if r.get("passed"))
+    if as_json(args):
+        print_json(
+            [
+                {"file": str(path), **result}
+                for path, result in results
+            ]
+        )
+    else:
+        for path, result in results:
+            print_case_result(path, result)
+        print(f"\n{passed}/{len(results)} passed")
+    return 0 if passed == len(results) else 1
+
+
+def run_case(case: dict, port: int) -> dict:
+    ensure_server(port)
+    payload = request("POST", "/v1/run_case", case, port=port, timeout=180)
+    return unwrap(payload)
+
+
+def print_case_result(path: Path, result: dict) -> None:
+    if result.get("passed"):
+        print(f"PASS  {path}  ({result.get('steps', 0)} steps, {result.get('elapsed_ms', 0)}ms)")
+        return
+    if "error" in result:
+        print(f"FAIL  {path}  {result['error']}")
+        return
+    print(f"FAIL  {path}  ({result.get('steps', 0)} steps)")
+    for failure in result.get("failures", []):
+        print(
+            f"  step {failure.get('step')}: {failure.get('field')} "
+            f"expected={json.dumps(failure.get('expected'), ensure_ascii=False)} "
+            f"actual={json.dumps(failure.get('actual'), ensure_ascii=False)}"
+            f"  [{failure.get('action')}]"
+        )
+
+
+def cmd_call(args) -> int:
+    port = port_of(args)
+    ensure_server(port)
+    try:
+        payload = json.loads(args.payload) if args.payload else {}
+    except ValueError:
+        raise CliError("JSON が壊れています") from None
+    result = call(args.tool, payload, port=port, timeout=180)
+    print_json(result)
+    return 0
+
+
+def cmd_build(args) -> int:
+    tasks = args.tasks or ["assembleDebug"]
+    proc = subprocess.run(
+        ["bash", str(REPO / "scripts/android/build.sh"), *tasks],
+        cwd=REPO,
+    )
+    return proc.returncode
+
+
+def cmd_install(args) -> int:
+    code = cmd_build(argparse.Namespace(tasks=["assembleDebug"]))
+    if code != 0:
+        return code
+    if not APK.exists():
+        raise CliError(f"APK がありません: {APK}")
+    ensure_device()
+    adb("install", "-r", str(APK))
+    print(f"installed {APK.name}")
+    return 0
+
+
+def cmd_guide(args) -> int:
+    print(GUIDE)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# 出力ユーティリティ
+# ---------------------------------------------------------------------------
+
+
+def print_json(value) -> None:
+    print(json.dumps(value, ensure_ascii=False, indent=2))
+
+
+def parse_scalar(text: str):
+    lowered = text.lower()
+    if lowered == "true":
+        return True
+    if lowered == "false":
+        return False
+    if lowered == "null":
+        return None
+    try:
+        return int(text)
+    except ValueError:
+        pass
+    try:
+        return float(text)
+    except ValueError:
+        return text
+
+
+GUIDE = """\
+Nayuta デバッグ CLI — よく使う流れ
+
+  1. nayuta install              # assembleDebug + adb install
+  2. nayuta start                # IME 有効化 + テスト入力画面 + 接続確認
+  3. nayuta state                # 現在の IME 状態（reading / candidates / editor）
+  4. nayuta keyboard             # 現在のキー配列（ラベル・出力・矩形）
+  5. nayuta flick か down        # フリックを本物のタッチとして送る
+     nayuta tap 変換             # 機能キーのタップ
+     nayuta long-press ⌫        # 長押し（連続削除）
+     nayuta double-tap 、        # ダブルタップ
+  6. nayuta type きょうはいいてんき   # 読みを直接入れる（UI を介さない）
+     nayuta press CONVERT
+     nayuta select 0
+  7. nayuta test tests/ui        # 回帰テスト（ケースは JSON）
+
+ヒント:
+  - キーはラベル（"か" / "変換"）か "row,col" で指定する
+  - direction は center / up / down / left / right
+  - 距離を変えると閾値のテストになる: --distance-dp 0 はタップ相当
+  - 状態が変わらないときは `nayuta doctor` で原因を見る
+  - 生の API: nayuta call flick '{"key":"か","direction":"down"}'
+  - 画面: nayuta shot（キーボードのみ） / nayuta shot --full（全画面）
+"""
+
+
+# ---------------------------------------------------------------------------
+# argparse
+# ---------------------------------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    common = argparse.ArgumentParser(add_help=False)
+    # SUPPRESS にしておくと、サブコマンド側で省略したときに
+    # `nayuta --json state` のグローバル指定を上書きしない。
+    common.add_argument("--port", type=int, default=argparse.SUPPRESS, help="forward する TCP ポート")
+    common.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="生の JSON を出す")
+
+    parser = argparse.ArgumentParser(
+        prog="nayuta",
+        description="Nayuta IME のデバッグ CLI",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=GUIDE,
+    )
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("--version", action="version", version="nayuta-debug 1")
+
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    def add(name, func, help_text, **kwargs):
+        p = sub.add_parser(name, parents=[common], help=help_text, **kwargs)
+        p.set_defaults(func=func)
+        return p
+
+    p = add("start", cmd_start, "IME を有効化して接続する（--fix 相当）")
+    p.add_argument("--no-open", action="store_true", help="テスト入力画面を開かない")
+
+    add("status", cmd_status, "接続と IME の状態を検査する")
+    add("state", cmd_state, "IME の状態を JSON で出す")
+    add("keyboard", cmd_keyboard, "キー配列と矩形を JSON で出す")
+    add("keys", cmd_keys, "キー配列を表で出す")
+
+    p = add("flick", cmd_flick, "フリックを送る")
+    p.add_argument("key")
+    p.add_argument("direction", nargs="?", default="center")
+    p.add_argument("--distance-dp", type=float, default=None)
+    p.add_argument("--hold-ms", type=int, default=None)
+
+    p = add("tap", cmd_tap, "キーをタップする")
+    p.add_argument("key")
+
+    p = add("long-press", cmd_long_press, "キーを長押しする")
+    p.add_argument("key")
+    p.add_argument("--hold-ms", type=int, default=None)
+
+    p = add("double-tap", cmd_double_tap, "キーをダブルタップする")
+    p.add_argument("key")
+
+    p = add("type", cmd_type, "読みを直接入力する")
+    p.add_argument("text")
+
+    p = add("press", cmd_press, "論理アクションを実行する")
+    p.add_argument("action")
+
+    p = add("set-reading", cmd_set_reading, "読みを置き換える")
+    p.add_argument("text")
+
+    add("commit", cmd_commit, "未確定を確定する")
+    add("clear", cmd_clear, "未確定を破棄する")
+
+    p = add("select", cmd_select, "候補を選ぶ")
+    p.add_argument("index", type=int)
+
+    p = add("segment", cmd_segment, "単語モードの区切りを動かす")
+    p.add_argument("direction", choices=["left", "right"])
+
+    add("open", cmd_open, "テスト入力画面を開く")
+
+    p = add("convert", cmd_convert, "変換エンジン単体を実行する")
+    p.add_argument("reading")
+    p.add_argument("--context", default="")
+
+    p = add("settings", cmd_settings, "設定を表示・変更する")
+    p.add_argument("--set", action="append", metavar="KEY=VALUE")
+
+    p = add("wait", cmd_wait, "状態が変わるまで待つ")
+    p.add_argument("--until", action="append", metavar="KEY=VALUE")
+    p.add_argument("--ms", type=int, default=None)
+    p.add_argument("--timeout-ms", type=int, default=None)
+
+    p = add("shot", cmd_shot, "スクリーンショットを保存する")
+    p.add_argument("path", nargs="?", default=None)
+    p.add_argument("--full", action="store_true", help="全画面（adb screencap）")
+
+    p = add("log", cmd_log, "直近のデバッグログを出す")
+    p.add_argument("-n", "--lines", type=int, default=50)
+    p.add_argument("--app", action="store_true", help="adb logcat を使う")
+
+    p = add("case", cmd_case, "テストケースを 1 つ実行する")
+    p.add_argument("file")
+
+    p = add("test", cmd_test, "ディレクトリ内のケースをまとめて実行する")
+    p.add_argument("dir", nargs="?", default="tests/ui")
+    p.add_argument("--filter", default=None)
+
+    p = add("call", cmd_call, "任意のツールを呼ぶ")
+    p.add_argument("tool")
+    p.add_argument("payload", nargs="?", default="", metavar="JSON")
+
+    p = add("build", cmd_build, "Gradle を実行する")
+    p.add_argument("tasks", nargs="*")
+
+    add("install", cmd_install, "debug APK をビルドして install する")
+    add("guide", cmd_guide, "使い方とツール一覧を出す")
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except CliError as err:
+        print(f"error: {err.message}", file=sys.stderr)
+        if err.hint:
+            print(f"hint: {err.hint}", file=sys.stderr)
+        for fix in err.fix:
+            print(f"fix: {fix}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

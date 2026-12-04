@@ -14,8 +14,6 @@ import android.os.Looper
 import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.View
-import kotlin.math.abs
-import kotlin.math.hypot
 
 /**
  * 12 キーフリック配列を自前で描画・入力処理する View。
@@ -136,6 +134,29 @@ class FlickKeyboardView @JvmOverloads constructor(
         requestLayout()
         invalidate()
     }
+
+    /**
+     * 現在のキー配置（View 内座標）を返す。読み取り専用。
+     *
+     * デバッグ API とテストが「どのキーがどこにあるか」を知るために使う。
+     * 描画・入力の挙動には影響しない。
+     */
+    fun keyGeometry(): List<KeyGeometry> {
+        val result = ArrayList<KeyGeometry>(keyRects.sumOf { it.size })
+        layout.rows.forEachIndexed { rowIndex, row ->
+            row.keys.forEachIndexed { columnIndex, key ->
+                val rect = keyRects.getOrNull(rowIndex)?.getOrNull(columnIndex) ?: return@forEachIndexed
+                result += KeyGeometry.from(rowIndex, columnIndex, key, rect)
+            }
+        }
+        return result
+    }
+
+    /** レイアウト済みで、タッチを受け取れる状態か。 */
+    fun isReadyForInput(): Boolean = keyRects.isNotEmpty() && width > 0 && height > 0
+
+    /** フリック判定の閾値（px）。テストが同じ基準を使えるように公開する。 */
+    fun flickThresholdPxForTest(): Float = flickThresholdPx
 
     // ------------------------------------------------------------------
     // 計測・レイアウト
@@ -433,14 +454,8 @@ class FlickKeyboardView @JvmOverloads constructor(
     }
 
     /** 指の移動量からフリック方向を決める。閾値未満はタップ扱い。 */
-    private fun directionFor(dx: Float, dy: Float): FlickDirection {
-        if (hypot(dx, dy) < flickThresholdPx) return FlickDirection.CENTER
-        return if (abs(dx) > abs(dy)) {
-            if (dx > 0) FlickDirection.RIGHT else FlickDirection.LEFT
-        } else {
-            if (dy > 0) FlickDirection.DOWN else FlickDirection.UP
-        }
-    }
+    private fun directionFor(dx: Float, dy: Float): FlickDirection =
+        flickDirectionFor(dx, dy, flickThresholdPx)
 
     private fun hitTest(x: Float, y: Float): Pair<Int, Int>? {
         // キー間の隙間も押せるように、矩形を少し広げて判定する（タップの取りこぼし防止）。

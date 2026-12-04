@@ -81,7 +81,8 @@ BERT 再ランク（文字レベル BERT で各スパン×候補を文脈採点�
 docs/       設計書と実験レポート
 train/      BERT スパン採点器の学習・評価・書き出し（Python）
 android/    IME 本体（Kotlin）
-scripts/    SDK セットアップとビルド
+scripts/    SDK セットアップ、ビルド、デバッグ CLI
+tests/      UI の回帰テストケース（JSON）
 .github/    CI（PR/master でビルド検証）とリリース（v* タグで pre-release 作成）
 ```
 
@@ -221,6 +222,26 @@ python -m train.cli eval --data data/eval/suru_amb.jsonl --limit 300
 端末内学習データ（重み w、JSON）とユーザー辞書（TSV）は「エクスポート」ボタンから
 任意の場所へ書き出せ、「インポート」ボタンから読み戻せる（機種変更・初期化後の復元などに使える）。
 
+## デバッグ（LLM / エージェント向け）
+
+debug ビルドには、端末内で動く小さな HTTP API が入る（release には入らない・権限追加なし）。
+エージェントは adb 越しに「状態を見る → フリックを送る → 結果を見る → テストとして残す」
+を同じインターフェースで回せる。
+
+```bash
+bash scripts/android/build.sh
+adb install -r android/app/build/outputs/apk/debug/app-debug.apk
+./scripts/nayuta/nayuta start      # IME 有効化 + テスト入力画面 + 接続
+./scripts/nayuta/nayuta state
+./scripts/nayuta/nayuta flick か down
+./scripts/nayuta/nayuta test tests/ui
+```
+
+- キーボードは Canvas 描画なので、`flick` は**キーのラベルと方向**で指定する（座標計算は不要）
+- フリックはアプリ内で `MotionEvent` を合成するので、**閾値・長押し・ダブルタップ**まで実際の入力経路を通る
+- 同じ操作を JSON に並べたものが UI の回帰テスト（`tests/ui`）
+- 詳しい API とトラブルシューティングは [docs/debug-bridge.md](docs/debug-bridge.md)
+
 ## パーソナライズ（端末内オンライン学習）
 
 BERT 本体は凍結し、**最後の薄い線形層だけ**を確定のたびに端末内で更新する。
@@ -245,6 +266,7 @@ BERT 本体は凍結し、**最後の薄い線形層だけ**を確定のたび�
 - [docs/device-memory.md](docs/device-memory.md) — 実機メモリの内訳（Sumire / Samsung 標準との比較）
 - [docs/eval-head.md](docs/eval-head.md) — 文頭 prior-wrong 評価セットと文頭語正解率
 - [docs/rerank-listwise.md](docs/rerank-listwise.md) — 文頭 hard negative の経路単位再ランク学習
+- [docs/debug-bridge.md](docs/debug-bridge.md) — デバッグ API と UI テスト
 
 ## 既知の制約
 

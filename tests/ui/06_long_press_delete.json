@@ -1,0 +1,12 @@
+{
+  "name": "長押し削除（連続削除）",
+  "description": "⌫ を 800ms 押し続けると、400ms 以降 60ms 間隔で削除が繰り返される。",
+  "steps": [
+    {"set": {"live_delay_ms": 0}},
+    {"clear": true},
+    {"press": "KANA_TOGGLE"},
+    {"set_reading": "ああああああああああ"},
+    {"long_press": "⌫", "hold_ms": 800},
+    {"expect": {"reading_length": {"gt": 0, "lt": 10}}}
+  ]
+}

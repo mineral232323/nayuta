@@ -1,0 +1,12 @@
+{
+  "name": "確定してエディタに入る",
+  "description": "✓（ENTER）で未確定を確定し、アプリ側の EditText に反映されること。",
+  "steps": [
+    {"set": {"live_delay_ms": 0}},
+    {"clear": true},
+    {"press": "KANA_TOGGLE"},
+    {"set_reading": "んんん"},
+    {"press": "ENTER"},
+    {"expect": {"state": "IDLE", "editor_contains": "んんん"}}
+  ]
+}

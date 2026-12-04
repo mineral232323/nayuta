@@ -114,6 +114,16 @@ android {
         // 既存コードに NewApi などの lint エラーがあるため、レポートは出すがビルドは失敗させない
         abortOnError = false
     }
+
+    testOptions {
+        unitTests {
+            // Robolectric で FlickKeyboardView を実際にレイアウトし、
+            // MotionEvent を流してフリック入力を検証する。
+            isIncludeAndroidResources = true
+            // Android クラスを触った時点で落ちてほしいので isReturnDefaultValues は有効にしない。
+            isReturnDefaultValues = false
+        }
+    }
 }
 
 dependencies {
@@ -124,7 +134,10 @@ dependencies {
     // IME 本体（キーボード描画）は framework + 自前 View のままで、こちらには依存しない。
     implementation("com.google.android.material:material:1.12.0")
 
-    // 変換の中核ロジック（Lattice.kt / Dictionary の u16 読み）は Android 非依存の
-    // 純 Kotlin なので、JVM 単体テストでそのまま検証できる。
+    // 変換の中核ロジック（Lattice.kt / Dictionary の u16 読み）および
+    // デバッグブリッジの純 Kotlin 部分の単体テスト用。
     testImplementation("junit:junit:4.13.2")
+
+    // キーボードのフリック入力を実機なしで検証する（View のレイアウト + MotionEvent）。
+    testImplementation("org.robolectric:robolectric:4.14.1")
 }

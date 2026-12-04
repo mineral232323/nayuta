@@ -1,0 +1,13 @@
+{
+  "name": "変換（候補ストリップ）",
+  "description": "読みを入れて変換し、候補が出るところまで。候補の中身は辞書・モデル依存なので個数だけ見る。",
+  "steps": [
+    {"set": {"live_delay_ms": 0}},
+    {"clear": true},
+    {"press": "KANA_TOGGLE"},
+    {"set_reading": "きょうはいいてんき"},
+    {"press": "LIVE_CONVERT"},
+    {"wait": {"until": {"state": "CONVERTING"}, "timeout_ms": 30000}},
+    {"expect": {"candidate_count": {"gte": 1}, "candidate0": {"not": null}}}
+  ]
+}

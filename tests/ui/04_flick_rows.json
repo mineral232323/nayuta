@@ -1,0 +1,18 @@
+{
+  "name": "や・わ・句読点のフリック",
+  "description": "や の左右は括弧、わ は ん/ー/を、、。 は全方向に割り当てがある。",
+  "steps": [
+    {"set": {"live_delay_ms": 0}},
+    {"clear": true},
+    {"press": "KANA_TOGGLE"},
+    {"flick": "や", "direction": "left"},
+    {"flick": "や", "direction": "right"},
+    {"flick": "わ", "direction": "right"},
+    {"flick": "わ", "direction": "left"},
+    {"flick": "、。", "direction": "left"},
+    {"flick": "、。", "direction": "up"},
+    {"flick": "、。", "direction": "right"},
+    {"flick": "、。", "direction": "down"},
+    {"expect": {"reading": "（）ーを。？！…"}}
+  ]
+}

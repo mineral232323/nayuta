@@ -44,6 +44,7 @@ app/src/main/java/com/nayuta/ime/
 ├── NayutaSettings.kt            設定（SharedPreferences）
 ├── SettingsActivity.kt          設定画面（Material 3）
 ├── TestInputActivity.kt         動作確認用の入力画面
+├── debug/DebugHooks.kt          デバッグサーバから IME へ届く最小の口
 ├── converter/
 │   ├── Converter.kt             変換エンジンのインターフェース
 │   ├── Converters.kt            生成点（ここで実装を選ぶ）
@@ -62,9 +63,25 @@ app/src/main/java/com/nayuta/ime/
     ├── KeyboardLayout.kt        KeySpec / FlickKey / FunctionKey / SpacerKey
     ├── KeyboardLayouts.kt       かな / 英字(QWERTY) / 数字テンキー / 記号 の配列
     ├── FlickKeyboardView.kt     描画・フリック判定・長押し・ポップアップ
+    ├── FlickGesture.kt          フリック方向の判定（純粋関数・単体テスト対象）
+    ├── KeyboardGeometry.kt      キー矩形の読み出し（デバッグ用）
     ├── CandidateView.kt         横スクロールの候補バー
     └── KeyboardColors.kt        配色（ライト / ダーク）
 ```
+
+## デバッグ API（debug ビルドのみ）
+
+`app/src/debug/` に、端末内で待ち受ける小さな HTTP API がある。
+`localabstract:nayuta_debug` を `adb forward` して使う（`INTERNET` 権限は不要）。
+
+```bash
+bash scripts/android/build.sh
+adb install -r android/app/build/outputs/apk/debug/app-debug.apk
+./scripts/nayuta/nayuta start
+./scripts/nayuta/nayuta flick か down
+```
+
+リリースには入らない。詳細は [docs/debug-bridge.md](../docs/debug-bridge.md)。
 
 ## キーボード配列
 

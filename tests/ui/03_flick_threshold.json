@@ -1,0 +1,14 @@
+{
+  "name": "フリックの閾値（18dp 未満はタップ）",
+  "description": "距離を明示して、閾値未満は CENTER 扱いになることを確認する。",
+  "steps": [
+    {"set": {"live_delay_ms": 0}},
+    {"clear": true},
+    {"press": "KANA_TOGGLE"},
+    {"flick": "か", "direction": "down", "distance_dp": 5},
+    {"expect": {"reading": "か"}},
+    {"clear": true},
+    {"flick": "か", "direction": "down", "distance_dp": 40},
+    {"expect": {"reading": "こ"}}
+  ]
+}
