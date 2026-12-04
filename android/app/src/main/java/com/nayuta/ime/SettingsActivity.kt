@@ -266,6 +266,70 @@ class SettingsActivity : AppCompatActivity() {
             },
         )
 
+        // ---------------- 英字入力 ----------------
+        // QWERTY / 記号 / 英字 12 キーの直接入力 UX の設定。
+        content.addView(sectionHeader("英字入力"))
+        content.addView(
+            card {
+                addView(
+                    dropdown(
+                        "英字キーボードの配列",
+                        listOf("QWERTY", "12キーフリック"),
+                        NayutaSettings.alphabetLayoutMode,
+                    ) { i -> NayutaSettings.alphabetLayoutMode = i },
+                )
+                addView(divider())
+                addView(
+                    switchRow(
+                        "文頭を自動で大文字にする",
+                        NayutaSettings.autoCapitalizeEnabled,
+                    ) { on -> NayutaSettings.autoCapitalizeEnabled = on },
+                )
+                addView(divider())
+                addView(
+                    switchRow(
+                        "スペース 2 回でピリオドを入力",
+                        NayutaSettings.doubleSpacePeriodEnabled,
+                    ) { on -> NayutaSettings.doubleSpacePeriodEnabled = on },
+                )
+                addView(divider())
+                addView(
+                    switchRow(
+                        "スペースバーのスワイプでカーソル移動",
+                        NayutaSettings.spaceSwipeCursorEnabled,
+                    ) { on -> NayutaSettings.spaceSwipeCursorEnabled = on },
+                )
+                addView(divider())
+                addView(
+                    switchRow(
+                        "削除キーの左スワイプで単語削除",
+                        NayutaSettings.deleteSwipeWordEnabled,
+                    ) { on -> NayutaSettings.deleteSwipeWordEnabled = on },
+                )
+                addView(divider())
+                addView(
+                    switchRow(
+                        "英単語の予測候補を表示",
+                        NayutaSettings.englishPredictionEnabled,
+                    ) { on -> NayutaSettings.englishPredictionEnabled = on },
+                )
+                addView(divider())
+                addView(
+                    switchRow(
+                        "英字の上部クイックバーを表示",
+                        NayutaSettings.alphabetToolbarEnabled,
+                    ) { on -> NayutaSettings.alphabetToolbarEnabled = on },
+                )
+                addView(divider())
+                addView(
+                    switchRow(
+                        "入力欄に応じて英字・数字へ自動切替",
+                        NayutaSettings.autoSwitchInputTypeEnabled,
+                    ) { on -> NayutaSettings.autoSwitchInputTypeEnabled = on },
+                )
+            },
+        )
+
         // ---------------- パーソナライズ ----------------
         content.addView(sectionHeader("パーソナライズ"))
         content.addView(

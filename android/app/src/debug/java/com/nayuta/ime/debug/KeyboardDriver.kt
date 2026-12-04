@@ -1,6 +1,7 @@
 package com.nayuta.ime.debug
 
 import android.os.SystemClock
+import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.View
 import com.nayuta.ime.keyboard.FlickDirection
@@ -149,6 +150,104 @@ object KeyboardDriver {
         }
     }
 
+    /**
+     * 指定キーの中心から相対距離 (dxPx, dyPx) へ複数ステップでドラッグする。
+     *
+     * スペースバーのカーソル移動スワイプや、⌫ の左スワイプ単語削除のように
+     * 「押したまま一定方向へ動かす」ジェスチャーのテストに使う。
+     * [steps] は ACTION_MOVE の回数で、1 以上に丸める。
+     */
+    fun swipe(
+        view: FlickKeyboardView,
+        key: KeyGeometry,
+        dxPx: Float,
+        dyPx: Float,
+        steps: Int = 6,
+    ) {
+        val stepCount = steps.coerceAtLeast(1)
+        val downTime = SystemClock.uptimeMillis()
+        MainThread.run {
+            dispatch(view, downTime, downTime, MotionEvent.ACTION_DOWN, key.centerX, key.centerY)
+            for (i in 1..stepCount) {
+                val ratio = i.toFloat() / stepCount
+                dispatch(
+                    view,
+                    downTime,
+                    downTime + i,
+                    MotionEvent.ACTION_MOVE,
+                    key.centerX + dxPx * ratio,
+                    key.centerY + dyPx * ratio,
+                )
+            }
+            dispatch(
+                view,
+                downTime,
+                downTime + stepCount + 1,
+                MotionEvent.ACTION_UP,
+                key.centerX + dxPx,
+                key.centerY + dyPx,
+            )
+        }
+    }
+
+    /**
+     * 2 本指のロールオーバー入力
+     * （key1 DOWN → key2 POINTER_DOWN → key1 POINTER_UP → key2 UP）を合成する。
+     *
+     * ロールオーバーとは「1 本目の指を離す前に 2 本目の指を置く」入力で、
+     * QWERTY のマルチタッチ対応（2 文字目を先に離しても取りこぼさない）の
+     * 検証に使う。
+     */
+    fun rollover(
+        view: FlickKeyboardView,
+        firstKey: KeyGeometry,
+        secondKey: KeyGeometry,
+    ) {
+        val downTime = SystemClock.uptimeMillis()
+        MainThread.run {
+            // 1 本目を置く（id=0）
+            dispatchPointers(
+                view = view,
+                downTime = downTime,
+                eventTime = downTime,
+                action = MotionEvent.ACTION_DOWN,
+                ids = intArrayOf(0),
+                xs = floatArrayOf(firstKey.centerX),
+                ys = floatArrayOf(firstKey.centerY),
+            )
+            // 2 本目を置く（id=1 は index 1）
+            dispatchPointers(
+                view = view,
+                downTime = downTime,
+                eventTime = downTime + 1,
+                action = MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                ids = intArrayOf(0, 1),
+                xs = floatArrayOf(firstKey.centerX, secondKey.centerX),
+                ys = floatArrayOf(firstKey.centerY, secondKey.centerY),
+            )
+            // 1 本目を離す（id=0 は index 0。2 本目はまだ乗っている）
+            dispatchPointers(
+                view = view,
+                downTime = downTime,
+                eventTime = downTime + 2,
+                action = MotionEvent.ACTION_POINTER_UP or (0 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                ids = intArrayOf(0, 1),
+                xs = floatArrayOf(firstKey.centerX, secondKey.centerX),
+                ys = floatArrayOf(firstKey.centerY, secondKey.centerY),
+            )
+            // 最後の 1 本（id=1）を離す
+            dispatchPointers(
+                view = view,
+                downTime = downTime,
+                eventTime = downTime + 3,
+                action = MotionEvent.ACTION_UP,
+                ids = intArrayOf(1),
+                xs = floatArrayOf(secondKey.centerX),
+                ys = floatArrayOf(secondKey.centerY),
+            )
+        }
+    }
+
     private fun offsetFor(direction: FlickDirection, distance: Float): Pair<Float, Float> =
         when (direction) {
             FlickDirection.CENTER -> 0f to 0f
@@ -167,6 +266,62 @@ object KeyboardDriver {
         y: Float,
     ) {
         val event = MotionEvent.obtain(downTime, eventTime, action, x, y, 0)
+        try {
+            view.dispatchTouchEvent(event)
+        } finally {
+            event.recycle()
+        }
+    }
+
+    /**
+     * 複数ポインタの [MotionEvent] を合成して流す。
+     *
+     * [ids] / [xs] / [ys] は同じ長さで、配列の並びがそのままポインタの index になる。
+     * [action] は `ACTION_POINTER_DOWN or (index shl ACTION_POINTER_INDEX_SHIFT)` のように
+     * index を含めた形で渡す。
+     */
+    private fun dispatchPointers(
+        view: View,
+        downTime: Long,
+        eventTime: Long,
+        action: Int,
+        ids: IntArray,
+        xs: FloatArray,
+        ys: FloatArray,
+    ) {
+        require(ids.size == xs.size && ids.size == ys.size) {
+            "ids / xs / ys の長さが違います"
+        }
+        val properties = Array(ids.size) { i ->
+            MotionEvent.PointerProperties().apply {
+                id = ids[i]
+                toolType = MotionEvent.TOOL_TYPE_FINGER
+            }
+        }
+        val coords = Array(ids.size) { i ->
+            MotionEvent.PointerCoords().apply {
+                x = xs[i]
+                y = ys[i]
+                pressure = 1f
+                size = 1f
+            }
+        }
+        val event = MotionEvent.obtain(
+            downTime,
+            eventTime,
+            action,
+            ids.size,
+            properties,
+            coords,
+            0, // metaState
+            0, // buttonState
+            1f, // xPrecision
+            1f, // yPrecision
+            0, // deviceId
+            0, // edgeFlags
+            InputDevice.SOURCE_TOUCHSCREEN,
+            0, // flags
+        )
         try {
             view.dispatchTouchEvent(event)
         } finally {

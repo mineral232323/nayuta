@@ -96,6 +96,8 @@ class DebugApi(private val context: Context) {
         "tap" -> gesture(args, defaultHoldMs = 0, forcedDirection = "center", distanceDp = 0.0)
         "long_press" -> gesture(args, defaultHoldMs = 600, forcedDirection = "center", distanceDp = 0.0)
         "double_tap" -> doubleTap(args)
+        "swipe" -> swipe(args)
+        "rollover" -> rollover(args)
         "type" -> typeText(args)
         "press" -> press(args)
         "set_reading" -> setReading(args)
@@ -269,6 +271,53 @@ class DebugApi(private val context: Context) {
         )
     }
 
+    /**
+     * キー中心からの相対ドラッグ。
+     *
+     * スペースバーの左右スワイプ（カーソル移動）や ⌫ の左スワイプ（単語削除）を
+     * 実機で再現する。`dx_dp` / `dy_dp` は dp 指定（既定はどちらも 0）。
+     */
+    private fun swipe(args: Json.Obj): Json.Obj {
+        val view = KeyboardDriver.waitForView()
+        val resolution = KeyboardDriver.resolve(view, KeyboardDriver.parseSpec(args["key"]))
+        val density = view.resources.displayMetrics.density
+        val dxDp = args.number("dx_dp") ?: 0.0
+        val dyDp = args.number("dy_dp") ?: 0.0
+        val steps = (args.int("steps") ?: DEFAULT_SWIPE_STEPS).coerceAtLeast(1)
+
+        KeyboardDriver.swipe(
+            view,
+            resolution.key,
+            (dxDp * density).toFloat(),
+            (dyDp * density).toFloat(),
+            steps,
+        )
+        return json(
+            "action" to json(
+                "key" to resolution.key.toMap(),
+                "dx_dp" to dxDp,
+                "dy_dp" to dyDp,
+                "steps" to steps,
+            ),
+            "state" to stateJson(),
+        )
+    }
+
+    /** 2 本指のロールオーバー（1 本目を離す前に 2 本目を置く）を再現する。 */
+    private fun rollover(args: Json.Obj): Json.Obj {
+        val view = KeyboardDriver.waitForView()
+        val first = KeyboardDriver.resolve(view, KeyboardDriver.parseSpec(args["first_key"]))
+        val second = KeyboardDriver.resolve(view, KeyboardDriver.parseSpec(args["second_key"]))
+        KeyboardDriver.rollover(view, first.key, second.key)
+        return json(
+            "action" to json(
+                "first_key" to first.key.toMap(),
+                "second_key" to second.key.toMap(),
+            ),
+            "state" to stateJson(),
+        )
+    }
+
     private fun typeText(args: Json.Obj): Json.Obj {
         val text = args.string("text")
             ?: throw DebugToolException("text がありません", code = "bad_argument")
@@ -435,11 +484,38 @@ class DebugApi(private val context: Context) {
                     UpdateScheduler.sync(context)
                 }
 
+                // ---- 英字（アルファベット）入力 UX ----
+                // UI テストケースが「その場の設定」を明示できるようにする。
+                "auto_capitalize" -> NayutaSettings.autoCapitalizeEnabled = boolSetting(key, value)
+
+                "double_space_period" ->
+                    NayutaSettings.doubleSpacePeriodEnabled = boolSetting(key, value)
+
+                "space_swipe_cursor" ->
+                    NayutaSettings.spaceSwipeCursorEnabled = boolSetting(key, value)
+
+                "delete_swipe_word" ->
+                    NayutaSettings.deleteSwipeWordEnabled = boolSetting(key, value)
+
+                "english_prediction" ->
+                    NayutaSettings.englishPredictionEnabled = boolSetting(key, value)
+
+                "alphabet_toolbar" -> NayutaSettings.alphabetToolbarEnabled = boolSetting(key, value)
+
+                "auto_switch_input_type" ->
+                    NayutaSettings.autoSwitchInputTypeEnabled = boolSetting(key, value)
+
+                "alphabet_layout" -> NayutaSettings.alphabetLayoutMode = value.asInt()
+                    ?: throw DebugToolException("alphabet_layout は数値", code = "bad_argument")
+
                 else -> throw DebugToolException("unknown setting: $key", code = "bad_argument")
             }
         }
         return json("settings" to settingsJson(), "state" to stateJson())
     }
+
+    private fun boolSetting(name: String, value: Json): Boolean = value.asBool()
+        ?: throw DebugToolException("$name は真偽値", code = "bad_argument")
 
     private fun settingsJson(): Json.Obj = json(
         "live_delay_ms" to NayutaSettings.liveDelayMs,
@@ -451,6 +527,14 @@ class DebugApi(private val context: Context) {
         "flick_sensitivity" to NayutaSettings.flickSensitivityIndex,
         "number_row" to NayutaSettings.numberRowEnabled,
         "auto_update_check" to NayutaSettings.autoUpdateCheckEnabled,
+        "auto_capitalize" to NayutaSettings.autoCapitalizeEnabled,
+        "double_space_period" to NayutaSettings.doubleSpacePeriodEnabled,
+        "space_swipe_cursor" to NayutaSettings.spaceSwipeCursorEnabled,
+        "delete_swipe_word" to NayutaSettings.deleteSwipeWordEnabled,
+        "english_prediction" to NayutaSettings.englishPredictionEnabled,
+        "alphabet_toolbar" to NayutaSettings.alphabetToolbarEnabled,
+        "auto_switch_input_type" to NayutaSettings.autoSwitchInputTypeEnabled,
+        "alphabet_layout" to NayutaSettings.alphabetLayoutMode,
     )
 
     private fun wait(args: Json.Obj): Json.Obj {
@@ -565,5 +649,8 @@ class DebugApi(private val context: Context) {
     private companion object {
         const val SERVER_NAME = "nayuta-debug"
         const val JSON_CONTENT_TYPE = "application/json; charset=utf-8"
+
+        /** `swipe` の ACTION_MOVE の既定回数。 */
+        const val DEFAULT_SWIPE_STEPS = 6
     }
 }
