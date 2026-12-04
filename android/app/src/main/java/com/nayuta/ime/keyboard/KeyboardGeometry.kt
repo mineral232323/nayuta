@@ -22,6 +22,10 @@ data class KeyGeometry(
     val flickActions: Map<String, String>,
     /** ダブルタップ時の出力または動作名。 */
     val doubleTap: String?,
+    /** キー右上の長押しヒント（描画・デバッグ用）。 */
+    val longPressHint: String? = null,
+    /** 長押しポップアップの候補一覧（描画・デバッグ用）。 */
+    val longPressPopup: List<String> = emptyList(),
     val left: Float,
     val top: Float,
     val right: Float,
@@ -41,6 +45,8 @@ data class KeyGeometry(
         "outputs" to outputs,
         "flickActions" to flickActions,
         "doubleTap" to doubleTap,
+        "longPressHint" to longPressHint,
+        "longPressPopup" to longPressPopup,
         "center" to mapOf("x" to centerX, "y" to centerY),
         "rect" to mapOf("left" to left, "top" to top, "right" to right, "bottom" to bottom),
     )
@@ -51,6 +57,8 @@ data class KeyGeometry(
             val flickActions = LinkedHashMap<String, String>()
             var action: String? = null
             var doubleTap: String? = null
+            var longPressHint: String? = null
+            var longPressPopup: List<String> = emptyList()
             val kind: String
             when (key) {
                 is FlickKey -> {
@@ -59,6 +67,8 @@ data class KeyGeometry(
                         key.output(direction)?.let { outputs[direction.name.lowercase()] = it }
                     }
                     doubleTap = key.doubleTapText
+                    longPressHint = key.longPressHint
+                    longPressPopup = key.longPressPopup
                 }
 
                 is FunctionKey -> {
@@ -83,6 +93,8 @@ data class KeyGeometry(
                 outputs = outputs,
                 flickActions = flickActions,
                 doubleTap = doubleTap,
+                longPressHint = longPressHint,
+                longPressPopup = longPressPopup,
                 left = rect.left,
                 top = rect.top,
                 right = rect.right,

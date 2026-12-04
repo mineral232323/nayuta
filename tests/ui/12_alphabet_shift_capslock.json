@@ -1,0 +1,23 @@
+{
+  "name": "英字の Shift と CapsLock",
+  "description": "Shift タップで次の 1 文字だけ大文字、Shift ダブルタップで CapsLock（大文字固定）、もう一度タップで解除されること。Shift キーはラベルが状態で変わるため行・列で指す。",
+  "steps": [
+    {"set": {"live_delay_ms": 0, "auto_capitalize": false, "number_row": false}},
+    {"clear": true},
+    {"press": "ALPHABET_TOGGLE"},
+    {"expect": {"mode": "ALPHABET", "shift": false}},
+    {"tap": {"row": 2, "col": 0}},
+    {"expect": {"shift": true}},
+    {"tap": "A"},
+    {"expect": {"shift": false}},
+    {"tap": "b"},
+    {"expect": {"editor_contains": "Ab"}},
+    {"double_tap": {"row": 2, "col": 0}},
+    {"tap": "C"},
+    {"tap": "D"},
+    {"expect": {"editor_contains": "AbCD"}},
+    {"tap": {"row": 2, "col": 0}},
+    {"tap": "e"},
+    {"expect": {"editor_contains": "AbCDe"}}
+  ]
+}

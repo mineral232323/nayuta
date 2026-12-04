@@ -18,6 +18,54 @@ enum class FlickDirection {
     DOWN,
 }
 
+/** キーボードの入力方式。 */
+enum class InputBehavior {
+    /** 12 キーフリック入力（かな・数字テンキー・英字 12 キー）。 */
+    FLICK,
+
+    /** タップ・スライド修正・マルチタッチ主体の QWERTY 入力（英字・記号）。 */
+    QWERTY,
+}
+
+/** Shift キーの状態。 */
+enum class ShiftState {
+    OFF,
+
+    /** 次の 1 文字だけ大文字。 */
+    ON,
+
+    /** 解除するまで連続大文字（ダブルタップ固定）。 */
+    CAPS_LOCK,
+}
+
+/** Enter キーの種別（`EditorInfo.imeOptions` から判定）。 */
+enum class EnterActionType {
+    DONE,
+    NEWLINE,
+    SEARCH,
+    SEND,
+    GO,
+    NEXT,
+}
+
+/** キーの視覚スタイル。描画側（Task C）が配色を決めるのに使う。 */
+enum class KeyVisualStyle {
+    /** 通常の文字キー。 */
+    NORMAL,
+
+    /** 補助・機能キー（グレー系）。 */
+    FUNCTION,
+
+    /** Enter 等のアクセントキー（primary 色）。 */
+    ACCENT,
+
+    /** Shift ON 等のアクティブ状態。 */
+    ACTIVE,
+
+    /** CapsLock 等のロック状態（アクティブ＋下線インジケータ）。 */
+    LOCKED,
+}
+
 /**
  * フリック入力できるキー。`label` はキー上に大きく出す表示、
  * CENTER 以外の出力は母音の並び（左=い / 上=う / 右=え / 下=お）に対応する。
@@ -34,6 +82,10 @@ data class FlickKey(
     override val widthWeight: Float = 1f,
     /** 中央をダブルタップしたときの出力（例: 、 のキーで 。）。 */
     val doubleTapText: String? = null,
+    /** キー右上に小さく表示する長押しヒント（例: 記号キーの "?" や数字行オフ時の "1"）。 */
+    val longPressHint: String? = null,
+    /** 長押し時に横並びポップアップで選択できる代替文字一覧。先頭が既定候補。 */
+    val longPressPopup: List<String> = emptyList(),
 ) : KeySpec() {
 
     /** 指定方向の出力。未定義方向は null（= 何も入力しない）。 */
@@ -68,6 +120,12 @@ data class FunctionKey(
     val flickActions: Map<FlickDirection, KeyAction> = emptyMap(),
     /** フリック方向のサブラベル（描画用）。 */
     val flickLabels: Map<FlickDirection, String> = emptyMap(),
+    /** 描画時の見た目スタイル（Enter に ACCENT、Shift に ACTIVE / LOCKED 等）。 */
+    val visualStyle: KeyVisualStyle = KeyVisualStyle.FUNCTION,
+    /** スペースバーの左右スワイプ（カーソル移動）を有効にするか。 */
+    val supportsHorizontalSwipe: Boolean = false,
+    /** 左スワイプでの単語削除（Backspace 用）を有効にするか。 */
+    val supportsSwipeDelete: Boolean = false,
 ) : KeySpec()
 
 enum class KeyAction {
@@ -109,6 +167,15 @@ enum class KeyAction {
 
     /** 数字・記号 → 英字。 */
     ALPHABET_TOGGLE,
+
+    /** Shift ダブルタップによる CapsLock トグル。 */
+    CAPS_LOCK,
+
+    /** 記号 1 ページ目 ⇄ 記号 2 ページ目。 */
+    SYMBOL_PAGE_2_TOGGLE,
+
+    /** 英字モード内での QWERTY ⇄ 12 キー英字切替。 */
+    ALPHABET_LAYOUT_TOGGLE,
 }
 
 /** キー 1 個の抽象。 */
@@ -159,6 +226,12 @@ data class KeyboardRow(
 data class KeyboardLayout(
     val rows: List<KeyboardRow>,
     val heightScale: Float = 1f,
+    /** 入力方式。既定は FLICK（既存のかな・数字の挙動を変えない）。 */
+    val inputBehavior: InputBehavior = InputBehavior.FLICK,
+    /** 現在の Shift 状態（描画・テスト参照用）。 */
+    val shiftState: ShiftState = ShiftState.OFF,
+    /** 現在の Enter アクション種別（描画・テスト参照用）。 */
+    val enterAction: EnterActionType = EnterActionType.DONE,
 )
 
 /** かな入力と英数入力のモード。 */
@@ -168,12 +241,25 @@ enum class KeyboardMode {
     /** かなの「数字」キーから入る 12 キーのテンキー。 */
     NUMBER,
     /** 英字の「123」キーから入る 数字＋記号のページ。 */
-    SYMBOL;
+    SYMBOL,
+
+    /** 記号 2 ページ目（`=\<` など）。 */
+    SYMBOL_2;
+
+    /**
+     * 直接入力（日本語の未確定読み・変換を通さない）モードか。
+     *
+     * [NUMBER] はかなモードから呼ぶテンキーで、既存の UI テストと互換のため
+     * 直接入力には含めない。
+     */
+    val isDirectInput: Boolean
+        get() = this == ALPHABET || this == SYMBOL || this == SYMBOL_2
 
     fun toggled(): KeyboardMode = when (this) {
         KANA -> ALPHABET
         ALPHABET -> KANA
         NUMBER -> KANA
         SYMBOL -> ALPHABET
+        SYMBOL_2 -> ALPHABET
     }
 }
