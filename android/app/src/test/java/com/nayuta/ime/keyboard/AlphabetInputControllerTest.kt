@@ -132,18 +132,77 @@ class AlphabetInputControllerTest {
     }
 
     @Test
-    fun `Shift を明示的に OFF にした直後は自動大文字化で再 ON しない`() {
+    fun `Shift を明示的に OFF にした直後は同じ文の途中では再 ON しない`() {
         port = FakeEditorPort("Hello. ")
         controller = AlphabetInputController(port) { nowMs }
 
-        // 文末記号の直後なので本来は自動で ON になる。
         controller.onDirectText("x", settings)
         controller.onShiftTap() // ON
         controller.onShiftTap() // ユーザーが明示的に OFF
         assertEquals(ShiftState.OFF, controller.shiftState)
 
-        controller.onSpaceSwipeCursor(-1, settings)
+        // 同じ文の途中（単語の内側）へカーソルを戻しても文頭ではないので OFF のまま。
+        controller.onSpaceSwipeCursor(-3, settings)
         assertEquals(ShiftState.OFF, controller.shiftState)
+    }
+
+    @Test
+    fun `手動 Shift OFF の後でも改行後の新しい文頭では自動大文字化が ON になる`() {
+        enterAlphabet()
+        assertEquals(ShiftState.ON, controller.shiftState)
+
+        // 文頭でユーザーが明示的に Shift を解除する。
+        controller.onShiftTap()
+        assertEquals(ShiftState.OFF, controller.shiftState)
+
+        assertTrue(controller.onDirectText("\n", settings))
+        assertEquals(ShiftState.ON, controller.shiftState)
+    }
+
+    @Test
+    fun `手動 Shift OFF の後でも onAfterEnter の改行後は自動大文字化が ON になる`() {
+        enterAlphabet()
+        controller.onShiftTap()
+        assertEquals(ShiftState.OFF, controller.shiftState)
+
+        // 改行そのものは呼び出し側（Service）が確定する。
+        controller.onDirectText("A", settings)
+        controller.onShiftTap() // ON
+        controller.onShiftTap() // 明示的に OFF
+        assertEquals(ShiftState.OFF, controller.shiftState)
+
+        port.commitText("\n")
+        assertTrue(controller.onAfterEnter(settings))
+        assertEquals(ShiftState.ON, controller.shiftState)
+    }
+
+    @Test
+    fun `手動 Shift OFF の後でも文末記号の後のスペースで自動大文字化が ON になる`() {
+        val c = controllerFor("Hello.")
+        enterAlphabet(c)
+        assertEquals(ShiftState.OFF, c.shiftState)
+
+        c.onShiftTap() // ON
+        c.onShiftTap() // 明示的に OFF
+        assertEquals(ShiftState.OFF, c.shiftState)
+
+        assertTrue(c.onDirectSpace(settings))
+        assertEquals("Hello. ", port.text)
+        assertEquals(ShiftState.ON, c.shiftState)
+    }
+
+    @Test
+    fun `手動 Shift OFF の後でもカーソル移動で文頭へ戻れば自動大文字化が ON になる`() {
+        val c = controllerFor("Hello. world")
+        enterAlphabet(c)
+        c.onShiftTap() // ON
+        c.onShiftTap() // 明示的に OFF
+        assertEquals(ShiftState.OFF, c.shiftState)
+
+        // "Hello. " の直後（= 2 文目の文頭）へ戻す。
+        assertTrue(c.onSpaceSwipeCursor(-5, settings))
+        assertEquals(7, port.cursor)
+        assertEquals(ShiftState.ON, c.shiftState)
     }
 
     // ---- ケース 2: 文頭・改行後・文末記号の後の自動大文字化 ----
@@ -169,8 +228,9 @@ class AlphabetInputControllerTest {
         enterAlphabet()
         controller.onDirectText("Hello", settings)
 
+        // スペース無しの "." 直後はまだ文頭ではない（"example.Com" の誤爆防止）。
         controller.onDirectText(".", settings)
-        assertEquals(ShiftState.ON, controller.shiftState)
+        assertEquals(ShiftState.OFF, controller.shiftState)
 
         controller.onDirectText("H", settings)
         assertEquals(ShiftState.OFF, controller.shiftState)
@@ -188,6 +248,42 @@ class AlphabetInputControllerTest {
             assertEquals("$sentence の直後は OFF", ShiftState.OFF, c.shiftState)
             c.onDirectSpace(settings)
             assertEquals("$sentence の後ろのスペースで ON", ShiftState.ON, c.shiftState)
+        }
+    }
+
+    @Test
+    fun `文末記号の直後にスペースが無ければ自動大文字化しない`() {
+        // スペース無しの "example." で大文字化すると "example.Com" になってしまう。
+        for (ended in listOf("example.", "hello!", "what?")) {
+            val withoutSpace = controllerFor("")
+            enterAlphabet(withoutSpace)
+            withoutSpace.onDirectText(ended, settings)
+            assertEquals("$ended の直後（スペース無し）は OFF", ShiftState.OFF, withoutSpace.shiftState)
+
+            // 続けて "com" を打っても大文字化されない（"example.Com" にならない）。
+            withoutSpace.onDirectText("com", settings)
+            assertEquals("${ended}com", port.text)
+            assertEquals(ShiftState.OFF, withoutSpace.shiftState)
+
+            // スペースを打って初めて次の文の先頭になる。
+            val spaced = controllerFor("")
+            enterAlphabet(spaced)
+            spaced.onDirectText(ended, settings)
+            spaced.onDirectSpace(settings)
+            assertEquals("$ended とスペースの後は ON", ShiftState.ON, spaced.shiftState)
+        }
+    }
+
+    @Test
+    fun `スペース無しの文末記号の後に入力欄を開いても自動大文字化しない`() {
+        for (ended in listOf("example.", "hello!", "what?")) {
+            val c = controllerFor(ended)
+            enterAlphabet(c)
+            assertEquals("$ended は文頭ではない", ShiftState.OFF, c.shiftState)
+
+            val spaced = controllerFor("$ended ")
+            enterAlphabet(spaced)
+            assertEquals("$ended  は文頭", ShiftState.ON, spaced.shiftState)
         }
     }
 

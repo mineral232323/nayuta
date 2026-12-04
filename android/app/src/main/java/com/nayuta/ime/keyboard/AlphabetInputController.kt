@@ -157,6 +157,8 @@ class AlphabetInputController(
         lastSpaceTimeMs = 0L
 
         if (!text.any { it.isLetter() }) {
+            // 改行は新しい行の文頭なので、ユーザーの明示解除は引き継がない。
+            if (text.contains('\n')) autoCapSuppressed = false
             // 記号・数字・空白・改行は文末判定に影響するので自動大文字化を再評価する。
             return evaluateAutoCapitalize(settings)
         }
@@ -199,6 +201,8 @@ class AlphabetInputController(
             port.commitText(" ")
             lastSpaceTimeMs = now
         }
+        // 新しい文頭へ移った可能性があるので、ユーザーの明示解除は引き継がない。
+        autoCapSuppressed = false
         return evaluateAutoCapitalize(settings)
     }
 
@@ -243,6 +247,8 @@ class AlphabetInputController(
     ): Boolean {
         if (steps != 0) port.moveCursorHorizontal(steps)
         lastSpaceTimeMs = 0L
+        // カーソル移動先は別の文のことがあるので、ユーザーの明示解除は引き継がない。
+        autoCapSuppressed = false
         return evaluateAutoCapitalize(settings)
     }
 
@@ -291,6 +297,8 @@ class AlphabetInputController(
      */
     fun onAfterEnter(settings: AlphabetSettingsSnapshot): Boolean {
         lastSpaceTimeMs = 0L
+        // 改行後は必ず新しい行の文頭なので、ユーザーの明示解除は引き継がない。
+        autoCapSuppressed = false
         return evaluateAutoCapitalize(settings)
     }
 
@@ -432,7 +440,7 @@ class AlphabetInputController(
         /**
          * [before] の末尾が「文の開始位置」か。
          *
-         * 入力欄の先頭・改行直後・`. ` / `! ` / `? ` の直後を文頭とみなす。
+         * 入力欄の先頭・改行直後・`. ` / `! ` / `? `（スペースを打った後）の直後を文頭とみなす。
          * ただし `..` の途中や URL・小数点の誤爆を避けるため、`.` の直前が
          * 英数字か閉じ括弧のときだけ文末として扱う。
          */
@@ -442,10 +450,14 @@ class AlphabetInputController(
             // 末尾の半角スペースだけを無視して文末記号を探す。
             val trimmed = before.trimEnd(' ')
             if (trimmed.isEmpty()) return true
+            // 文末記号の直後は、スペースを打ってから初めて次の文の先頭とみなす。
+            // スペース無しで大文字化すると "example." の続きが "example.Com" になる。
+            val hasTrailingSpace = trimmed.length < before.length
             return when (trimmed.last()) {
                 '\n' -> true
-                '!', '?' -> true
+                '!', '?' -> hasTrailingSpace
                 '.' -> {
+                    if (!hasTrailingSpace) return false
                     val prev = trimmed.getOrNull(trimmed.length - 2) ?: return true
                     prev.isLetterOrDigit() || prev == ')' || prev == ']' ||
                         prev == '"' || prev == '\''
