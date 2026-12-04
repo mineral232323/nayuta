@@ -2,6 +2,7 @@ package com.nayuta.ime.keyboard
 
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Typeface
 
@@ -30,6 +31,12 @@ class QwertyKeyRenderer(
     private val outlinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
     }
+    private val iconStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val iconPath = Path()
 
     private val sans = Typeface.create("sans-serif", Typeface.NORMAL)
     private val sansMedium = Typeface.create("sans-serif-medium", Typeface.NORMAL)
@@ -224,9 +231,18 @@ class QwertyKeyRenderer(
         metrics: KeyboardMetrics,
         touchState: QwertyTouchState,
     ) {
-        functionLabelPaint.color = textColorOf(key)
-        functionLabelPaint.textSize = sp(metrics.functionLabelSp)
-        drawFittedText(canvas, key.label, rect, functionLabelPaint, rect.centerY())
+        val textColor = textColorOf(key)
+        // Enter の改行アイコン「↵」は端末フォント依存で極端に小さく見えるため、
+        // ベクターパスで視認性の高い折れ矢印を描く。
+        if (key.action == KeyAction.ENTER && key.label == "↵") {
+            drawReturnIcon(canvas, rect, textColor)
+        } else {
+            functionLabelPaint.color = textColor
+            val isSingleSymbol = key.label.length == 1
+            val textSp = if (isSingleSymbol) ICON_FUNCTION_LABEL_SP else metrics.functionLabelSp
+            functionLabelPaint.textSize = sp(textSp)
+            drawFittedText(canvas, key.label, rect, functionLabelPaint, rect.centerY())
+        }
 
         if (key.visualStyle == KeyVisualStyle.LOCKED) {
             drawCapsLockIndicator(canvas, rect)
@@ -234,6 +250,31 @@ class QwertyKeyRenderer(
         if (touchState.isSpaceSwiping && key.supportsHorizontalSwipe) {
             drawSpaceSwipeHints(canvas, rect, metrics)
         }
+    }
+
+    /** Enter（改行）キーの折れ矢印アイコンをベクターパスで描く。 */
+    private fun drawReturnIcon(canvas: Canvas, rect: RectF, color: Int) {
+        val cx = rect.centerX()
+        val cy = rect.centerY()
+        val rightX = cx + dp(8f)
+        val leftX = cx - dp(8f)
+        val topY = cy - dp(5f)
+        val midY = cy + dp(1.5f)
+        val head = dp(4.5f)
+
+        iconPath.reset()
+        // 右上から下に降りて左へ伸びる軸
+        iconPath.moveTo(rightX, topY)
+        iconPath.lineTo(rightX, midY)
+        iconPath.lineTo(leftX, midY)
+        // 左向きの矢じり
+        iconPath.moveTo(leftX + head, midY - head)
+        iconPath.lineTo(leftX, midY)
+        iconPath.lineTo(leftX + head, midY + head)
+
+        iconStrokePaint.color = color
+        iconStrokePaint.strokeWidth = dp(2.1f)
+        canvas.drawPath(iconPath, iconStrokePaint)
     }
 
     /** スペースバーの左右スワイプ中に、カーソル移動中であることを示す薄い矢印。 */
@@ -249,7 +290,7 @@ class QwertyKeyRenderer(
     private fun drawCapsLockIndicator(canvas: Canvas, rect: RectF) {
         val width = dp(12f)
         val height = dp(2f)
-        val centerY = rect.centerY() + dp(10f)
+        val centerY = rect.centerY() + dp(12f)
         surfacePaint.color = KeyboardColors.lockedKeyText
         canvas.drawRoundRect(
             rect.centerX() - width / 2f,
@@ -487,5 +528,8 @@ class QwertyKeyRenderer(
 
         /** 長押しポップアップの文字サイズ（sp）。 */
         const val POPUP_TEXT_SP = 20f
+
+        /** 1 文字のアイコン機能キー（✓ / ⇧ / ⌫ 等）の文字サイズ（sp）。 */
+        const val ICON_FUNCTION_LABEL_SP = 19f
     }
 }
