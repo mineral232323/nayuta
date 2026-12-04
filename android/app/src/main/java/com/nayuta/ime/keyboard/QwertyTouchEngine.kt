@@ -207,6 +207,19 @@ class QwertyTouchEngine(
             return true
         }
 
+        // スワイプ対象キー（スペース / ⌫）の押下中はスライド修正しない。
+        // 端から隣キーへ跨いだ時点で押下キーが変わるとジェスチャーが成立せず、
+        // 誤って隣の文字が入力されてしまうため。
+        if (key is FunctionKey && isSwipeKey(key)) {
+            if (hitTest(x, y, layout, keyRects) == null) {
+                // 画面外へ大きく外れたときだけキャンセル扱いにする。
+                cancelTimers()
+                state = QwertyTouchState()
+                host.onInvalidate()
+            }
+            return true
+        }
+
         // スライド修正: 離した位置のキーで確定できるように押下キーを更新する。
         val hit = hitTest(x, y, layout, keyRects)
         if (hit == null) {
@@ -280,15 +293,25 @@ class QwertyTouchEngine(
     fun onCancel() {
         cancelTimers()
         resetTransient()
-        lastTapRow = -1
-        lastTapCol = -1
-        lastTapTimeMs = 0L
+        clearDoubleTapHistory()
         host.onInvalidate()
     }
 
-    /** レイアウト変更時・View デタッチ時の状態リセット。 */
-    fun reset() {
-        onCancel()
+    /**
+     * レイアウト変更時・View デタッチ時の状態リセット。
+     *
+     * [clearDoubleTap] は Shift ダブルタップの履歴（`lastTapRow` / `lastTapCol` /
+     * `lastTapTimeMs`）を消すかどうか。既定の `false` にしているのは、Wave 2 の
+     * `FlickKeyboardView.setLayout` が Shift タップのたびにレイアウトを更新して
+     * 引数なしの [reset] を呼ぶため。ここで履歴を消すと「Shift 1 回目 → レイアウト
+     * 更新 → 2 回目のタップ」で CapsLock が発火できなくなる。
+     * 入力欄の切替などで履歴を破棄したい呼び出し側は `true` を渡す。
+     */
+    fun reset(clearDoubleTap: Boolean = false) {
+        cancelTimers()
+        resetTransient()
+        if (clearDoubleTap) clearDoubleTapHistory()
+        host.onInvalidate()
     }
 
     // ------------------------------------------------------------------
@@ -487,6 +510,18 @@ class QwertyTouchEngine(
         repeatDeleteStarted = false
         state = QwertyTouchState()
     }
+
+    /** Shift ダブルタップ（CapsLock）の履歴を破棄する。 */
+    private fun clearDoubleTapHistory() {
+        lastTapRow = -1
+        lastTapCol = -1
+        lastTapTimeMs = 0L
+    }
+
+    /** スワイプジェスチャーの対象になっている押下キーか（設定が有効なもののみ）。 */
+    private fun isSwipeKey(key: FunctionKey): Boolean =
+        (key.supportsHorizontalSwipe && host.spaceSwipeCursorEnabled) ||
+            (key.supportsSwipeDelete && host.deleteSwipeWordEnabled)
 
     companion object {
         /** 長押しポップアップおよび連続削除の開始時間。 */

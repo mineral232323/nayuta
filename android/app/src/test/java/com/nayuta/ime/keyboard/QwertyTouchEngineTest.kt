@@ -288,6 +288,59 @@ class QwertyTouchEngineTest {
     }
 
     @Test
+    fun `Shift タップ後の reset ではダブルタップ履歴が残る`() {
+        val host = FakeHost()
+        val engine = QwertyTouchEngine(host, density = 1f)
+        val layout = qwertyLayout()
+        val rects = rectsFor(layout)
+        val (sx, sy) = centerOf("⇧", layout, rects)
+
+        engine.onDown(0, sx, sy, 0L, layout, rects)
+        engine.onUp(0, sx, sy, 50L, layout, rects)
+        // Wave 2 の FlickKeyboardView.setLayout 相当（引数なし reset）。
+        engine.reset()
+        engine.onDown(0, sx, sy, 200L, layout, rects)
+        engine.onUp(0, sx, sy, 250L, layout, rects)
+
+        assertEquals(listOf(KeyAction.SHIFT, KeyAction.CAPS_LOCK), host.actions)
+    }
+
+    @Test
+    fun `reset に clearDoubleTap を渡すとダブルタップ履歴が消える`() {
+        val host = FakeHost()
+        val engine = QwertyTouchEngine(host, density = 1f)
+        val layout = qwertyLayout()
+        val rects = rectsFor(layout)
+        val (sx, sy) = centerOf("⇧", layout, rects)
+
+        engine.onDown(0, sx, sy, 0L, layout, rects)
+        engine.onUp(0, sx, sy, 50L, layout, rects)
+        // 入力欄の切替などで履歴を破棄したい場合。
+        engine.reset(clearDoubleTap = true)
+        engine.onDown(0, sx, sy, 200L, layout, rects)
+        engine.onUp(0, sx, sy, 250L, layout, rects)
+
+        assertEquals(listOf(KeyAction.SHIFT, KeyAction.SHIFT), host.actions)
+    }
+
+    @Test
+    fun `onCancel はダブルタップ履歴も消す`() {
+        val host = FakeHost()
+        val engine = QwertyTouchEngine(host, density = 1f)
+        val layout = qwertyLayout()
+        val rects = rectsFor(layout)
+        val (sx, sy) = centerOf("⇧", layout, rects)
+
+        engine.onDown(0, sx, sy, 0L, layout, rects)
+        engine.onUp(0, sx, sy, 50L, layout, rects)
+        engine.onCancel()
+        engine.onDown(0, sx, sy, 200L, layout, rects)
+        engine.onUp(0, sx, sy, 250L, layout, rects)
+
+        assertEquals(listOf(KeyAction.SHIFT, KeyAction.SHIFT), host.actions)
+    }
+
+    @Test
     fun `長押しポップアップで右へスライドした文字が入力される`() {
         // 中央（既定位置）から少し右 → 2 番目の候補。
         val host = FakeHost()
@@ -368,6 +421,65 @@ class QwertyTouchEngineTest {
         assertEquals(1, host.deleteWordCount)
         assertFalse(host.actions.contains(KeyAction.DELETE))
         assertFalse(engine.state.isDeleteSwiping)
+    }
+
+    @Test
+    fun `Backspace を左端付近から m の領域へ跨いでも単語削除になる`() {
+        val host = FakeHost()
+        val engine = QwertyTouchEngine(host, density = 1f)
+        val layout = qwertyLayout()
+        val rects = rectsFor(layout)
+        val deleteRect = rects[2][8]
+        val x = deleteRect.left + 2f
+        val y = deleteRect.centerY()
+
+        assertTrue(engine.onDown(0, x, y, 0L, layout, rects))
+        // 閾値（28dp）未満の移動でも隣の m の矩形へ入る位置まで左へ動かす。
+        val overM = x - 10f
+        assertTrue("m の矩形へ跨いでいる", rects[2][7].contains(overM, y))
+        engine.onMove(0, overM, y, 40L, layout, rects)
+        assertEquals("押下キーは ⌫ を維持する", 8, engine.state.pressedCol)
+        assertEquals(2, engine.state.pressedRow)
+
+        // そのまま閾値を超えて左へ動かすと単語削除が発火する。
+        engine.onMove(0, x - 30f, y, 80L, layout, rects)
+        assertTrue(engine.state.isDeleteSwiping)
+        assertEquals(1, host.deleteWordCount)
+
+        engine.onUp(0, x - 30f, y, 120L, layout, rects)
+        assertEquals(1, host.deleteWordCount)
+        assertTrue("誤って m が入力されない", host.texts.isEmpty())
+        assertFalse(host.actions.contains(KeyAction.DELETE))
+    }
+
+    @Test
+    fun `スペースの端から隣のキーへ跨いでもカーソル移動になる`() {
+        val host = FakeHost()
+        val engine = QwertyTouchEngine(host, density = 1f)
+        val layout = qwertyLayout()
+        val rects = rectsFor(layout)
+        val spaceRect = rects[3][2]
+        val x = spaceRect.right - 2f
+        val y = spaceRect.centerY()
+
+        assertTrue(engine.onDown(0, x, y, 0L, layout, rects))
+        // 閾値（14dp）未満でも隣の . の矩形へ入る位置まで右へ動かす。
+        val overPeriod = x + 10f
+        assertTrue("隣のキーの矩形へ跨いでいる", rects[3][3].contains(overPeriod, y))
+        engine.onMove(0, overPeriod, y, 40L, layout, rects)
+        assertEquals("押下キーは 空白 を維持する", 2, engine.state.pressedCol)
+        assertFalse(engine.state.isSpaceSwiping)
+
+        // 右へ動かし続けるとカーソル移動になり、文字は入力されない。
+        engine.onMove(0, x + 20f, y, 80L, layout, rects)
+        assertTrue(engine.state.isSpaceSwiping)
+        engine.onMove(0, x + 40f, y, 120L, layout, rects)
+        assertTrue(host.cursorSteps.isNotEmpty())
+        assertTrue(host.cursorSteps.all { it > 0 })
+
+        engine.onUp(0, x + 40f, y, 160L, layout, rects)
+        assertTrue("誤って . が入力されない", host.texts.isEmpty())
+        assertFalse(host.actions.contains(KeyAction.SPACE))
     }
 
     @Test
