@@ -208,7 +208,14 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
             currentInputConnection?.getTextAfterCursor(count, 0)?.toString().orEmpty()
 
         override fun deleteBeforeCursor(count: Int) {
-            currentInputConnection?.deleteSurroundingText(count, 0)
+            if (count <= 0) return
+            val ic = currentInputConnection ?: return
+            if (ic.deleteSurroundingText(count, 0)) return
+            // WebView や一部カスタムエディタで deleteSurroundingText が効かない場合のフォールバック
+            repeat(count) {
+                ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL))
+                ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DEL))
+            }
         }
 
         override fun moveCursorHorizontal(steps: Int) {
@@ -405,6 +412,37 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
     override fun onFinishInput() {
         super.onFinishInput()
         resetComposing(finishComposing = true)
+    }
+
+    /**
+     * ユーザーがテキスト欄を直接タップしてカーソルを動かしたとき、
+     * 英字直接入力モードの予測候補と自動大文字化を追従させる。
+     */
+    override fun onUpdateSelection(
+        oldSelStart: Int,
+        oldSelEnd: Int,
+        newSelStart: Int,
+        newSelEnd: Int,
+        candidatesStart: Int,
+        candidatesEnd: Int,
+    ) {
+        super.onUpdateSelection(
+            oldSelStart,
+            oldSelEnd,
+            newSelStart,
+            newSelEnd,
+            candidatesStart,
+            candidatesEnd,
+        )
+        if (!mode.isDirectInput || state != ComposingState.IDLE) return
+        if (oldSelStart == newSelStart && oldSelEnd == newSelEnd) return
+        if (::alphabetController.isInitialized) {
+            // ダブルスペース時刻などを壊さず、自動大文字化と予測候補だけを追従させる
+            if (alphabetController.syncAutoCapitalize(currentAlphabetSettings())) {
+                refreshKeyboardLayout()
+            }
+            updateEnglishPredictions()
+        }
     }
 
     /** 横画面でも全画面抽出モードにはしない（キーボードのみ表示）。 */
@@ -771,16 +809,25 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
             action != EditorInfo.IME_ACTION_UNSPECIFIED
         ) {
             ic.performEditorAction(action)
+            if (mode.isDirectInput) updateEnglishPredictions()
         } else {
             ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
             ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER))
-        }
-        // 改行後は新しい行の文頭なので、英字の自動大文字化を評価し直す
-        if (mode.isDirectInput) {
-            if (alphabetController.onAfterEnter(currentAlphabetSettings())) {
-                refreshKeyboardLayout()
+            // 改行後は新しい行の文頭なので、英字の自動大文字化を評価し直す。
+            // sendKeyEvent はエディタ側で非同期に処理されるため、次フレームでも再評価する。
+            if (mode.isDirectInput) {
+                if (alphabetController.onAfterEnter(currentAlphabetSettings())) {
+                    refreshKeyboardLayout()
+                }
+                updateEnglishPredictions()
+                uiHandler.post {
+                    if (!mode.isDirectInput) return@post
+                    if (alphabetController.onAfterEnter(currentAlphabetSettings())) {
+                        refreshKeyboardLayout()
+                    }
+                    updateEnglishPredictions()
+                }
             }
-            updateEnglishPredictions()
         }
     }
 
@@ -1306,6 +1353,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         if (finishComposing) {
             currentInputConnection?.finishComposingText()
         }
+        updateTopBar()
     }
 
     // ------------------------------------------------------------------
@@ -1386,7 +1434,11 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
                 bar.visibility = View.VISIBLE
             }
 
-            else -> bar.visibility = View.GONE
+            else -> {
+                candidatesView.visibility = View.GONE
+                toolbar?.visibility = View.GONE
+                bar.visibility = View.GONE
+            }
         }
         keyboardView?.topOverflowAllowancePx =
             if (bar.visibility == View.VISIBLE) dp(48).toFloat() else 0f

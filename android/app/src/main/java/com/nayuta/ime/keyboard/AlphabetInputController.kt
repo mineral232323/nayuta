@@ -303,6 +303,17 @@ class AlphabetInputController(
     }
 
     /**
+     * テキスト欄の選択位置変化（ユーザーによる直接タップ等）に合わせて自動大文字化だけを再評価する。
+     *
+     * 自分の入力直後に非同期で届く `onUpdateSelection` でダブルスペース判定の時刻や
+     * 手動解除状態を壊さないよう、他の状態はリセットしない。
+     *
+     * @return Shift 状態が変化してレイアウト再描画が必要なら `true`。
+     */
+    fun syncAutoCapitalize(settings: AlphabetSettingsSnapshot): Boolean =
+        evaluateAutoCapitalize(settings)
+
+    /**
      * 現在のカーソル直前の「入力中の英単語」を抽出する（Task E の予測エンジン用）。
      *
      * 例: `"Hello wor"` → `"wor"`。空白直後・記号直後、またはカーソル直後が英字
