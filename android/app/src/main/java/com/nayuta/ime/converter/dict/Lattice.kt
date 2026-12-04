@@ -301,7 +301,21 @@ internal fun rerank(
     beta: Float,
     userCost: Int = 0,
     worstLogProb: Float = WORST_LOGPROB_RAW,
-): List<List<Arc>> {
+): List<List<Arc>> =
+    rerankScored(paths, logp, lm, beta, userCost, worstLogProb).map { it.second }
+
+/**
+ * 後段再ランクのコスト付き版。`Pair(stage1CostInCentiNat, path)` の昇順リストを返す。
+ * 2 段目の確信度ゲート（1 位と 2 位のコスト差）とスコア統合に使う。
+ */
+internal fun rerankScored(
+    paths: List<List<Arc>>,
+    logp: Map<Long, Map<String, Float>>,
+    lm: BigramCost?,
+    beta: Float,
+    userCost: Int = 0,
+    worstLogProb: Float = WORST_LOGPROB_RAW,
+): List<Pair<Int, List<Arc>>> {
     val scored = ArrayList<Pair<Int, List<Arc>>>(paths.size)
     for (path in paths) {
         var c = 0
@@ -321,5 +335,86 @@ internal fun rerank(
         scored.add(Pair(c, path))
     }
     scored.sortBy { it.first }
-    return scored.map { it.second }
+    return scored
+}
+
+/** 2 段目表記文リランクの結果。 */
+internal data class SurfaceRerankResult(
+    val paths: List<List<Arc>>,
+    /** 確信度ゲートを通過して 2 段目モデルを実行したか。 */
+    val triggered: Boolean,
+)
+
+/**
+ * 確信度ゲート付きの 2 段目表記文リランク（純 Kotlin・テスト容易）。
+ *
+ * 1. 表記文字列ごとに最小コストの経路だけ残す（重複除去）
+ * 2. 候補数 <= 1、または 1 位がユーザー辞書語を含む場合は 2 段目をスキップ
+ * 3. `marginThreshold > 0` かつ `cost[1] - cost[0] >= marginThreshold`（1 段目が十分確信）
+ *    の場合も 2 段目をスキップして省電力を保つ
+ * 4. 接戦時のみ上位 [topK] 候補を [scorer] で採点し、`stage1Cost - (gamma * score * 100)` で並べ替える
+ */
+internal fun rerankBySurface(
+    scoredPaths: List<Pair<Int, List<Arc>>>,
+    topK: Int,
+    marginThreshold: Int,
+    gamma: Float,
+    userCost: Int = 0,
+    scorer: (List<String>) -> FloatArray,
+): SurfaceRerankResult {
+    if (scoredPaths.isEmpty()) return SurfaceRerankResult(emptyList(), triggered = false)
+
+    // 呼び出し側の並びに依存しないよう、1 段目コストの昇順に直してから重複除去する。
+    // これで「同じ表記の分割違いは最小コストの 1 件だけ残る」ことが保証される。
+    val ordered = scoredPaths.sortedBy { it.first }
+
+    // 表記文字列で重複除去（最小コストの経路を残す）
+    val unique = ArrayList<Triple<String, Int, List<Arc>>>(ordered.size)
+    val seen = HashSet<String>(ordered.size * 2)
+    for ((cost, path) in ordered) {
+        val surface = buildString { for (a in path) append(a.surface) }
+        if (seen.add(surface)) {
+            unique.add(Triple(surface, cost, path))
+        }
+    }
+
+    if (unique.size <= 1) {
+        return SurfaceRerankResult(unique.map { it.third }, triggered = false)
+    }
+
+    // 1 位経路にユーザー辞書語が含まれる場合は最優先仕様を守るため 2 段目をスキップ
+    if (unique[0].third.any { it.cost == userCost }) {
+        return SurfaceRerankResult(unique.map { it.third }, triggered = false)
+    }
+
+    // 確信度ゲート: 1 位と 2 位のコスト差が閾値以上ならスキップして省電力を保つ。
+    // `marginThreshold <= 0` は「常に 2 段目を走らせる」指定として扱う。
+    val margin = unique[1].second - unique[0].second
+    if (marginThreshold > 0 && margin >= marginThreshold) {
+        return SurfaceRerankResult(unique.map { it.third }, triggered = false)
+    }
+
+    val k = minOf(topK.coerceAtLeast(2), unique.size)
+    val head = unique.subList(0, k)
+    val scores = scorer(head.map { it.first })
+    if (scores.size < k) {
+        return SurfaceRerankResult(unique.map { it.third }, triggered = false)
+    }
+
+    val rescored = ArrayList<Pair<Int, List<Arc>>>(k)
+    for (i in 0 until k) {
+        val (_, stage1Cost, path) = head[i]
+        val finalCost = if (path.any { it.cost == userCost }) {
+            stage1Cost
+        } else {
+            stage1Cost - (gamma * scores[i] * 100f).toInt()
+        }
+        rescored.add(Pair(finalCost, path))
+    }
+    rescored.sortBy { it.first }
+
+    val out = ArrayList<List<Arc>>(unique.size)
+    for (p in rescored) out.add(p.second)
+    for (i in k until unique.size) out.add(unique[i].third)
+    return SurfaceRerankResult(out, triggered = true)
 }

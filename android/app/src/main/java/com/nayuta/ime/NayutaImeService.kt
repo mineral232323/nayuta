@@ -126,6 +126,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
                     NayutaSettings.KEY_VIBRATE,
                     NayutaSettings.KEY_LIVE_DELAY,
                     NayutaSettings.KEY_ENGLISH,
+                    NayutaSettings.KEY_SURFACE_RERANK,
                     NayutaSettings.KEY_FLICK_SENSITIVITY -> Unit
                     else -> {
                         KeyboardColors.resolve(this)
