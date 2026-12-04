@@ -17,7 +17,8 @@ BERT に読ませて「どの表記が自然か」を採点する。予測で文
 - **英字入力（QWERTY / 片手打ち 12 キーフリック）** — 変換を迂回する直接入力。マルチタッチ（ロールオーバー）、スライド修正、Shift / CapsLock（ダブルタップ固定）、自動大文字化、ダブルスペース `. `、スペースバー左右スワイプでカーソル移動、`⌫` 左スワイプで単語削除、長押し代替文字ポップアップ、記号 2 ページ（ASCII 記号 32 種網羅）、入力欄（パスワード・メール・URL・数値）に応じた自動切替・専用下段キー
 - **上部クイック記号バー＆オフライン英単語予測** — 英字入力中は完全オフラインの頻出 4,000 語＋編集距離 1 スペル補完を候補表示、未入力時はカーソル `◀ ▶` と用途別記号チップを表示（パスワード欄等では自動無効化）
 - **ライブ変換** — 入力が止まって 500ms で自動変換（待ち時間は設定可、オフも可）
-- **単語ごとの変換** — 文節の区切りを ◀▶ で調整し、候補をタップで選択
+- **2 段目 表記ベース AI 補正（SurfaceRefiner）** — 変換後の漢字列を `B=1` の非自己回帰 BERT に 1 回通し、文脈に合わない誤変換を自動修正・候補順を改善（設定でオン／オフ可）
+- **単語ごとの変換** — 文節の区切りを ◀▶ で調整し、候補をタップで選択。**「曖昧な語だけ候補を出す（ベータ）」** をオンにすると、2 段目 AI の誤り確率 `p_err` に基づいて怪しい語だけを巡回できる（上下フリックで全語へ移動可）
 - **カーソル移動** — ◀▶ のタップで左右、フリックで上下左右。左右は入力中も確定しない（上下は読みを確定して移動）
 - **カタカナ語 → 英語** — `あんどろいど` → `Android`
 - **端末内オンライン学習** — 確定のたびに「自分の癖」だけを学習（[詳細](docs/online-learning.md)）
@@ -44,55 +45,56 @@ BERT に読ませて「どの表記が自然か」を採点する。予測で文
 ```
 入力（かな）
    ↓
-単語ラティス構築（辞書 22万語 + ユーザー辞書 + 英単語 + 未知語）
+単語ラティス構築（辞書 50 万読み + ユーザー辞書 + 未知語）
    ↓
-Viterbi 探索（単語 bigram 連接コスト付き）
+bigram 誘導ビーム探索（beam 32 / want 48）
    ↓  N-best 経路
-BERT 再ランク（文字レベル BERT で各スパン×候補を文脈採点）
+1 段目 BERT 再ランク（読みベース・文字レベル BERT 6 層で各スパン×候補を文脈採点）
+   ↓  トップ 1 表記文
+2 段目 表記 Refiner BERT（B=1 1 パス・2 層で変換後の漢字文脈から誤り確率 p_err と局所候補を再採点）
    ↓
-表示・確定
+表示・確定（ライブ変換自動修正 / 単語モード候補順・曖昧語フォーカス連動）
 ```
 
-- モデル: 文字レベル BERT のスパン採点器（6 層 / hidden 384 / 語彙 7027 / 14.0M パラメータ）。
-  12 層の上限モデルから蒸留して学習し、int8 量子化して端末に載せる
-- 端末推論: int8 量子化した ONNX（14.2MB）+ ONNX Runtime
-- 再ランクは 2 段階（unigram ビーム探索で候補経路を作り、その中のスパンを採点）
+- **1 段目モデル（`scorer.onnx`）**: 読みベース文字レベル BERT（6 層 / hidden 384 / 語彙 7,027 / 14.0M パラメータ）。Cost-Fused Full-Lexicon Listwise で学習（v4a）し、int8 量子化（14.2MB）
+- **2 段目モデル（`surface_refiner.onnx`）**: 表記ベース非自己回帰 Refiner BERT（`cl-tohoku/bert-base-japanese-char-v3` 連続 2 層 `[0, 1]` / hidden 768 / int8 26.1MB）。12 層教師からオンライン蒸留し、**`B=1` の 1 パス推論** で誤り検出 `p_err(w)` と局所候補再採点 `cand_logits(w, j)` を同時に出力（[設計と実験](docs/surface-refiner.md)）
+- **端末推論**: 両モデルとも自己回帰生成を使わない非自己回帰 BERT＋ONNX Runtime（ネイティブ追加なし・完全オフライン）
 
 ## 精度と速度
 
-評価: 固定評価セット 2,000 文。Wikipedia（[`data/eval/wiki2000.jsonl`](data/eval/wiki2000.jsonl)）と
-国会会議録 = 話し言葉（[`data/eval/sns2000.jsonl`](data/eval/sns2000.jsonl)）。文正解率。
+固定評価セット 4 種での文完全一致率（EM、beam 32 / want 48、端末と同一条件。`wiki2000` / `sns2000` は各 500 文、`head_prior_wrong` は 353 文、`suru_amb` は 300 文で比較）。
 
-| 構成（beam 32 / want 48） | Wikipedia | 話し言葉 |
-|---|---|---|
-| unigram ビーム探索のみ | 38.80% | 16.55% |
-| ＋ bigram 連接コスト | 55.45% | 65.15% |
-| **＋ BERT 再ランク（v3）** | **57.10%** | **67.60%** |
-| （参考）再学習前の v2 一式 | 53.55% | 42.45% |
+| 構成 | Wikipedia (`wiki2000`) | 話し言葉 (`sns2000`) | 文頭難例 (`head_prior`) | する接続 (`suru_amb`) | 正解破壊 (`-brk` 合計) |
+|---|---:|---:|---:|---:|---:|
+| （参考）1 段目 v3（旧） | 57.10%* | 67.60%* | — | — | — |
+| 1 段目 v4a（現行ベース） | 63.80% | 77.20% | 38.53% | 63.00% | 0 |
+| ＋ Phase 1 表記文リランカー（`B=8`, 14.8MB） | 64.00% (+0.20pt) | 80.00% (+2.80pt) | **41.08% (+2.55pt)** | **65.00% (+2.00pt)** | -41 文 |
+| **＋ Phase 2 表記 Refiner（`B=1`, 26.1MB・採用）** | **64.60% (+0.80pt)** | **80.80% (+3.60pt)** | **41.08% (+2.55pt)** | 63.67% (+0.67pt) | **-15 文** |
+| （参考）Phase 2 12 層教師上限 | 65.60% (+1.80pt) | 81.20% (+4.00pt) | 42.49% (+3.96pt) | 64.67% (+1.67pt) | — |
 
-- 天井（正解経路が辞書・候補内に存在）: **90.85%**（v2 は 84.95%）
-- 正解が N-best に入る率: 71.40%（beam 32/48）/ 74.20%（beam 128/256）
-- ビームを 128/256 に広げると Wikipedia **58.95%** / 話し言葉 **70.55%**（探索コストは約 4 倍）
-- 実機（AQUOS sense6 / Android 16）での変換時間: **定常 7〜11ms**（v2 時点）。
-  v3 は辞書が 14.5 万 → 50 万読みになるため、初回の辞書ロードが約 1.8s に増える見込み
-- 詳細は [docs/retrain-v3.md](docs/retrain-v3.md)（辞書・コーパス・文脈・蒸留の切り分け）と
-  [docs/phase0-ceiling.md](docs/phase0-ceiling.md)（天井の分解測定）
+*\* v3 のみ 2,000 文全件での測定値。*
+
+- **2 段目 Refiner の採用理由**: Phase 1（`B=8`）と比べ、4 セット平均改善幅で上回り（`+1.91pt` vs `+1.89pt`）、**正解文を壊す数（`-broken`）を 41 文 → 15 文と約 1/3 に削減**。推論も `B=1` 1 パスのため CPU **2.0〜4.6ms** と 3〜4 倍高速
+- **曖昧語フォーカス UX の誤り検出精度（`p_err` AUROC）**: Wikipedia `0.890` / 話し言葉 `0.944` / 文頭 `0.883` / する接続 `0.915`（4 セット平均 **0.9082**。1 段目マージン判定の平均 `0.8657` から **+4.25pt** 改善）。`tau = 0.25` で文中の 5〜13% の語だけに絞り込みつつ誤変換の 55〜66% を捕捉
+- 天井（正解経路が辞書・候補内に存在）: **90.85%**（v3 時点、2,000 文測定）
+- 詳細は [docs/surface-refiner.md](docs/surface-refiner.md)（Phase 2）、[docs/surface-reranker.md](docs/surface-reranker.md)（Phase 1）、[docs/retrain-v3.md](docs/retrain-v3.md)、[docs/phase0-ceiling.md](docs/phase0-ceiling.md) を参照
 
 ## リポジトリ構成
 
 ```
 docs/       設計書と実験レポート
-train/      BERT スパン採点器の学習・評価・書き出し（Python）
+train/      1 段目 BERT 採点器・2 段目 Refiner の学習・評価・書き出し（Python）
+notebooks/  Colab 向け学習・評価ノートブック
 android/    IME 本体（Kotlin）
-scripts/    SDK セットアップ、ビルド、デバッグ CLI
-tests/      UI の回帰テストケース（JSON）
+scripts/    SDK セットアップ、ビルド、アセット取得・公開、デバッグ CLI
+tests/      UI の回帰テストケース（JSON）および Python 単体テスト
 .github/    CI（PR/master でビルド検証）とリリース（v* タグで pre-release 作成）
 ```
 
 アップデート確認・アプリ内更新の仕組みは [docs/in-app-update.md](docs/in-app-update.md) を参照。
 
-学習済みモデルと辞書（合計 30MB 程度）は**リポジトリに含めていない**。
-下の手順で生成する（または Releases の APK を使う）。
+学習済みモデルと辞書（展開後 合計約 89MB: 辞書 23.9MB / bigram 23.7MB / 1 段目 ONNX 14.2MB / 2 段目 Refiner ONNX 26.1MB など）は**リポジトリに含めていない**。
+`scripts/android/fetch_assets.sh` で自動取得する（または下の手順で学習から生成する）。
 
 ## ビルド
 
@@ -158,7 +160,7 @@ adb shell ime enable com.nayuta.ime/.NayutaImeService
 adb shell ime set    com.nayuta.ime/.NayutaImeService
 ```
 
-APK は約 54MB（ONNX Runtime のネイティブライブラリが大半）。
+APK は約 101MB（ONNX Runtime のネイティブライブラリ＋辞書 50 万読み＋1 段目/2 段目 int8 ONNX を同梱）。
 
 ### 4. リリース（CI/CD が自動で実行）
 
@@ -276,17 +278,17 @@ BERT 本体は凍結し、**最後の薄い線形層だけ**を確定のたび�
 - [docs/device-memory.md](docs/device-memory.md) — 実機メモリの内訳（Sumire / Samsung 標準との比較）
 - [docs/eval-head.md](docs/eval-head.md) — 文頭 prior-wrong 評価セットと文頭語正解率
 - [docs/rerank-listwise.md](docs/rerank-listwise.md) — 文頭 hard negative の経路単位再ランク学習
+- [docs/surface-reranker.md](docs/surface-reranker.md) — Phase 1: 非自己回帰 2 段目表記文リランカーの設計と実験結果（Step 0 / v1 / v2）
+- [docs/surface-refiner.md](docs/surface-refiner.md) — Phase 2: `B=1` 非自己回帰・表記ベース Refiner BERT の設計と実験結果（現行採用）
+- [docs/phase2-local-gpu-runbook.md](docs/phase2-local-gpu-runbook.md) — Phase 2 ローカル GPU（RTX 5070 Ti 等）学習・評価の実行手順書
 - [docs/alphabet-ux/00-overview.md](docs/alphabet-ux/00-overview.md) — アルファベット画面 UX 改善（QWERTY タッチ・記号 2 ページ・描画・入力制御・オフライン英語予測の設計書）
 - [docs/debug-bridge.md](docs/debug-bridge.md) — デバッグ API と UI テスト
 
 ## 既知の制約
 
-- 変換精度は実用水準にはまだ遠い（文正解率 57%）。話し言葉は大きく改善したが、
-  **再ランクの選択損失がまだ大きい**（N-best 天井 71.4% に対して実力 57.1%）
-- 端末の辞書が 50 万読みになり、初回ロードが約 1.8s（旧 518ms）。APK も 77MB
-- 上限モデル（12 層）は 1 epoch で打ち切っており、蒸留の教師としては未完成。
-  Wikipedia 指標では旧モデルの重み + 新アセット（58.15%）が最良
-- 学習は単語モードの確定時のみ（通常の変換確定では文節境界が取れないため）
+- 変換精度は Phase 2 Refiner により Wikipedia 64.6% / 話し言葉 80.8% まで改善したが、辞書・N-best 天井との差はまだ残る（12 層教師上限は Wikipedia 65.6% / 話し言葉 81.2% / 文頭 42.5%）
+- 辞書 50 万読み＋2 段目 Refiner モデル（26.1MB）の同梱により、APK は約 101MB、初回の辞書ロードは約 1.8s かかる
+- オンライン学習は単語モードの確定時のみ（通常の変換確定では文節境界が取れないため）
 - 端末は arm64-v8a のみ
 
 ## ライセンス
