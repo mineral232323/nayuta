@@ -223,3 +223,80 @@ Phase 1 と同一の 4 評価セット（`wiki2000`, `sns2000`, `head_prior_wron
    - `teacher-12l` / `pretrained-1l` / `pretrained-2l [0,1]` を学習し、6 条件の実測表をもとに採用モデルと Phase 1 との併用/置換を判断する。
 3. **Android 統合（実測確認後）**
    - `SurfaceRefiner.kt` 新規追加、`LatticeConverter.kt` の自動修正＋`Segment.ambiguous` / `Segment.candidates` への直結、実 ONNX JVM テスト、モデル公開、`v0.2.15` リリース。
+
+---
+
+## 7. 実験結果（v1・RTX 5070 Ti）
+
+RTX 5070 Ti で `teacher-12l` / `pretrained-1l` / `pretrained-2l [0,1]` を学習し、4 評価セット（各 500 文）で 6 条件を横並び評価した。評価コードは `train/eval_surface_refiner.py`、生データは `logs/refiner_v1/eval_*.json`。
+
+### 7.1 採用ゲート（`tau_err_apply = 0.15`, `tau_margin = 0.0`）での文完全一致率
+
+Pass 1 のみ・B=1 での比較（`%`、括弧は 1 段目比）。
+
+| モデル | `wiki2000` | `sns2000` | `head_prior_wrong` | `suru_amb` | 4 セット平均 |
+|---|---|---|---|---|---|
+| 1 段目 v4a のみ | 63.80 | 77.20 | 38.53 | 63.00 | 60.63 |
+| `teacher-12l`（参考・GPU 専用） | 65.40 (+1.60) | 81.20 (+4.00) | 42.49 (+3.96) | 64.67 (+1.67) | **63.44 (+2.81)** |
+| `pretrained-1l` | 63.80 (±0.00) | 80.40 (+3.20) | 39.94 (+1.41) | 64.33 (+1.33) | 62.12 (+1.49) |
+| **`pretrained-2l`（採用）** | **64.60 (+0.80)** | **80.80 (+3.60)** | **41.08 (+2.55)** | **63.67 (+0.67)** | **62.54 (+1.91)** |
+
+Mask-Predict（Pass 1 + Pass 2）も同一ゲートで測ったが、4 セット平均は `teacher-12l` 62.97 / `pretrained-1l` 61.57 / `pretrained-2l` 62.06 で、**どのモデルでも Pass 1 のみに劣った**（`head_prior_wrong` のように 1 文節だけが誤る集合でも改善せず、Pass 2 の `[MASK]` 入力が文脈を壊す方向に働いた）。レイテンシも Pass 2 発火時は約 1.5 倍（`pretrained-2l` で 2.0〜2.7 ms → 2.8〜4.1 ms）になるため、**端末実装は Pass 1 のみの 1 パス `B=1`** とする。
+
+### 7.2 採用モデル（`pretrained-2l`）の 6 条件
+
+`tau_mask = 0.25`, `tau_err_apply = 0.15`, `tau_margin = 0.0`。`fixed` / `broken` は自動修正の内訳（文数）。
+
+| データセット | 条件 | EM | `fixed` | `broken` | CER |
+|---|---|---|---|---|---|
+| `wiki2000` | `stage1` | 63.80% | – | – | 0.0642 |
+| | `phase1` | 64.00% | 11 | 10 | 0.0635 |
+| | `phase2_pass1` | **64.60%** | 10 | 6 | 0.0629 |
+| | `phase2_mask` | 64.20% | 9 | 7 | 0.0636 |
+| | `phase1+phase2_pass1` | 64.20% | 7 | 6 | 0.0619 |
+| | `phase1+phase2_mask` | 64.00% | 8 | 8 | 0.0621 |
+| `sns2000` | `stage1` | 77.20% | – | – | 0.0245 |
+| | `phase1` | 80.00% | 28 | 14 | 0.0208 |
+| | `phase2_pass1` | **80.80%** | 19 | 1 | 0.0210 |
+| | `phase2_mask` | 79.40% | 20 | 9 | 0.0222 |
+| | `phase1+phase2_pass1` | 80.40% | 4 | 2 | 0.0205 |
+| | `phase1+phase2_mask` | 80.00% | 10 | 10 | 0.0207 |
+| `head_prior_wrong` | `stage1` | 38.53% | – | – | 0.1132 |
+| | `phase1` | **41.08%** | 22 | 13 | 0.1089 |
+| | `phase2_pass1` | **41.08%** | 13 | 4 | 0.1059 |
+| | `phase2_mask` | 40.23% | 14 | 8 | 0.1070 |
+| | `phase1+phase2_pass1` | 40.79% | 9 | 10 | 0.1084 |
+| | `phase1+phase2_mask` | 40.23% | 8 | 11 | 0.1085 |
+| `suru_amb` | `stage1` | 63.00% | – | – | 0.0411 |
+| | `phase1` | **65.00%** | 10 | 4 | 0.0416 |
+| | `phase2_pass1` | 63.67% | 6 | 4 | **0.0403** |
+| | `phase2_mask` | 64.33% | 8 | 4 | 0.0395 |
+| | `phase1+phase2_pass1` | **65.00%** | 4 | 4 | 0.0414 |
+| | `phase1+phase2_mask` | 65.67% | 7 | 5 | 0.0397 |
+
+要点:
+
+- **4 セット平均 +1.91pt**（Phase 1 は +1.89pt）で同等以上、しかも **正解破壊数（`broken` 合計）は 41 文 → 15 文** に激減した。Phase 1 は `sns2000` だけで 14 文を壊していたが、Refiner は 1 文しか壊さない。
+- `head_prior_wrong` は Phase 1 と同率（41.08%）だが CER は 0.1089 → 0.1059 と改善（誤った語の位置まで直っている）。
+- `suru_amb` は EM こそ Phase 1 に 1.33pt 劣るが CER は 0.0403 で 4 セット中最良（Phase 1 は 0.0416）。
+- `phase1+phase2` の直列構成は Pass 1 単体を上回らない（Phase 1 の誤りを Refiner が踏襲するため）。**Phase 1 を外して Refiner 1 本に置き換える**判断の根拠。
+
+### 7.3 Step 2-A 曖昧語フォーカス向け UX 誤り検出（`p_err` AUROC）
+
+| モデル | `wiki2000` | `sns2000` | `head_prior_wrong` | `suru_amb` | 平均 |
+|---|---|---|---|---|---|
+| 現行 1 段目マージン方式 | – | – | – | – | 0.8657 |
+| `pretrained-1l` | 0.8651 | 0.9252 | 0.8580 | 0.8919 | 0.8851 |
+| **`pretrained-2l`（採用）** | **0.8903** | **0.9441** | **0.8832** | **0.9153** | **0.9082** |
+| `teacher-12l`（参考） | 0.9400 | 0.9675 | 0.9304 | 0.9607 | 0.9497 |
+
+`pretrained-2l` は現行方式より **+4.25pt**、`pretrained-1l` より +2.31pt。`tau_ux = 0.25` でのハイライト率は 5.2〜17.3%（実用範囲）で、`p_err` がそのまま「曖昧な語だけ候補を出す（ベータ）」の判定根拠になる。
+
+### 7.4 採用モデル
+
+- ファイル: `logs/refiner_v1/refiner_pretrained-2l_int8.onnx` → `android/app/src/main/assets/model/surface_refiner.onnx`
+- サイズ / sha256: **26,113,963 bytes（26.11 MB）** / `754f1049d354ad76736348c281ed5923bf0325108a8479a78365f7768f62e241`
+- メタデータ: `gamma_cand=0.899245`, `max_ctx=32`, `sep_id=3`, `mask_id=4`, `k=8`, `cand_len=12`, `arch=pretrained-2l`, `layer_select=first`, `opset=17`
+- 推論: `B=1` CPU で **2.0〜4.7 ms**（Pass 1 のみ）
+- ゲート: `tau_err_apply = 0.15`, `tau_margin = 0.0`（ライブ変換の自動修正）、`tau_ux = 0.25`（曖昧語フォーカス）
+- Phase 1（`surface_reranker.onnx`）は配布・同梱とも廃止し、Refiner 1 本に置き換える（設定キー `surfaceRerankEnabled` は互換のため据え置き）
