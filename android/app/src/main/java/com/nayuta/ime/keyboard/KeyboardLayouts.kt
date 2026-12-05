@@ -340,28 +340,37 @@ object KeyboardLayouts {
     }.toMap()
 
     /**
-     * Dvorak の英字行（上から順）。
+     * Dvorak の 1・2 段目。
      *
      * ```
      *  ',.pyfgcrl
      *   aoeuidhtns
-     *  ;qjkxbmwvz
      * ```
-     * 記号 `'` `,` `.` `;` も Dvorak では英字面に並ぶので、そのまま記号キーとして置く
+     * 記号 `'` `,` `.` も Dvorak では英字面に並ぶので、そのまま記号キーとして置く
      * （記号ページにも同じ記号がある）。
      */
-    private val dvorakLetterRows: List<String> = listOf(
+    private val dvorakTopRows: List<String> = listOf(
         "',.pyfgcrl",
         "aoeuidhtns",
-        ";qjkxbmwvz",
     )
+
+    /**
+     * Dvorak の 3 段目。標準の Dvorak は `; q j k x b m w v z` の 10 キーだが、
+     * 10 キーを Shift / ⌫ と横に並べると 1 キーが極端に細くなる。
+     * Gboard の Dvorak と同じく `q` と `z` を最下段へ移し、`;` は記号ページに任せる。
+     */
+    private const val DVORAK_THIRD_ROW = "jkxbmwv"
+
+    /** Dvorak で最下段（スペースの左右）に置く英字。 */
+    private const val DVORAK_BOTTOM_LEFT = 'q'
+    private const val DVORAK_BOTTOM_RIGHT = 'z'
 
     /**
      * 数字行 OFF のときに 1 段目へ割り当てる数字。QWERTY と同じ「打った指の位置」で
      * 1〜0 を出す（記号キーには数字を振らない）。
      */
     private val dvorakNumberRowHints: Map<Char, String> = run {
-        val top = dvorakLetterRows.first()
+        val top = dvorakTopRows.first()
         val hints = mutableMapOf<Char, String>()
         top.forEachIndexed { i, c ->
             if (c.isLetter()) {
@@ -527,10 +536,10 @@ object KeyboardLayouts {
     /**
      * 英字（QWERTY / Dvorak）の配列。どちらも同じ 4 段構成で、英字の並びだけが違う。
      *
-     * Dvorak は実際のキー配列どおり、`' , . p y f g c r l` / `a o e u i d h t n s` /
-     * `; q j k x b m w v z` をそのまま並べる（`,` と `.` は下段の句読点キーとも重複するが、
-     * Dvorak では指の位置が英字段にあるのが正しい）。そのため 3 段目は 10 キーになり、
-     * 行の幅合計を 10.0 に保つために英字キーだけ狭くする。
+     * Dvorak は 1・2 段目を本来の並び（`' , . p y f g c r l` / `a o e u i d h t n s`）にし、
+     * 3 段目は Gboard と同じく 7 キー（`j k x b m w v`）だけにする。`q` と `z` は
+     * 最下段のスペース左右へ移す（[dvorakBottomRow]）。こうすると全段が 10 幅のまま
+     * 1 キーの幅を揃えられる。`;` は記号ページにある。
      */
     private fun alphabetQwerty(
         shiftState: ShiftState,
@@ -548,7 +557,7 @@ object KeyboardLayouts {
         }
 
         val letterRows = if (dvorak) {
-            dvorakLetterRows
+            dvorakTopRows
         } else {
             listOf("qwertyuiop", "asdfghjkl", "zxcvbnm")
         }
@@ -567,18 +576,19 @@ object KeyboardLayouts {
                 letterKeysWithSidePadding(letterRows[1], upper),
             ),
         )
-        // 3 段目。Shift と ⌫ の 1.5 + 1.5 と合わせて行幅 10.0 になるよう英字幅を決める。
-        val thirdRowLetterWidth = (10f - 1.5f - 1.5f) / letterRows[2].length
+        // 3 段目。QWERTY は 7 キー、Dvorak は Gboard と同じ 7 キー（q と z は最下段）。
+        val thirdRow = if (dvorak) DVORAK_THIRD_ROW else "zxcvbnm"
+        val thirdRowLetterWidth = (10f - 1.5f - 1.5f) / thirdRow.length
         rows.add(
             KeyboardRow(
                 listOf(shiftKey(shiftState, 1.5f)) +
-                    letterRows[2].map { c ->
+                    thirdRow.map { c ->
                         letterKey(c, upper, null, widthWeight = thirdRowLetterWidth)
                     } +
                     listOf(deleteKey(1.5f)),
             ),
         )
-        rows.add(alphabetBottomRow(editorContext))
+        rows.add(if (dvorak) dvorakBottomRow(editorContext, upper) else alphabetBottomRow(editorContext))
 
         return KeyboardLayout(
             rows = rows,
@@ -587,6 +597,49 @@ object KeyboardLayouts {
             shiftState = shiftState,
             enterAction = editorContext.enterAction,
         )
+    }
+
+    /**
+     * Dvorak の最下段。`q` と `z` をスペースの左右に置く（Gboard の Dvorak と同じ考え方）。
+     *
+     * メール / URL 欄では QWERTY と同じく `@` / `/` を出す。そのぶんスペースを詰める
+     * （合計はどの欄でも 10.0）。`.` は 1 段目に、`;` は記号ページにある。
+     */
+    private fun dvorakBottomRow(editorContext: EditorContext, upper: Boolean): KeyboardRow {
+        fun q(weight: Float = 0.9f) = letterKey(DVORAK_BOTTOM_LEFT, upper, null, weight)
+        fun z(weight: Float = 0.9f) = letterKey(DVORAK_BOTTOM_RIGHT, upper, null, weight)
+
+        val fieldKey: FlickKey? = when (editorContext.fieldKind) {
+            EditorFieldKind.EMAIL -> FlickKey(
+                label = "@",
+                center = "@",
+                widthWeight = 0.9f,
+                longPressPopup = listOf("_", "-", "+", ":"),
+            )
+
+            EditorFieldKind.URI -> FlickKey(
+                label = "/",
+                center = "/",
+                widthWeight = 0.9f,
+                longPressPopup = listOf(":", "?", "&", "=", "#", "_"),
+            )
+
+            else -> null
+        }
+
+        val keys = if (fieldKey == null) {
+            listOf(kanaToggleKey(1.5f, KeyAction.MODE_TOGGLE), symbolToggleKey(1.2f), q(), spaceKey(4.0f), z())
+        } else {
+            listOf(
+                kanaToggleKey(1.4f, KeyAction.MODE_TOGGLE),
+                symbolToggleKey(1.1f),
+                q(),
+                spaceKey(3.3f),
+                fieldKey,
+                z(),
+            )
+        }
+        return KeyboardRow(keys + enterKey(editorContext, 1.5f))
     }
 
     /** 中央寄せの英字行。端数は左右の余白に配す（QWERTY の 2 段目など）。 */

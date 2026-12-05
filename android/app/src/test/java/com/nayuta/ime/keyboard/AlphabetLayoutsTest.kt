@@ -1,6 +1,7 @@
 package com.nayuta.ime.keyboard
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -455,9 +456,16 @@ class AlphabetLayoutsTest {
             assertTrue("Dvorak で英字 $c を入力できない", produced.contains(c.toString()))
         }
         // 記号は Dvorak の英字面にそのまま置く
-        listOf("'", ",", ".", ";").forEach { symbol ->
+        listOf("'", ",", ".").forEach { symbol ->
             assertTrue("Dvorak で記号 $symbol を入力できない", produced.contains(symbol))
         }
+        // `;` は 3 段目から外したので記号ページから入れる
+        assertFalse("`;` は英字面に出さない", produced.contains(";"))
+        val symbolPage = KeyboardLayouts.symbolPage1()
+        assertTrue(
+            "記号ページに `;` が無い",
+            symbolPage.allKeys().filterIsInstance<FlickKey>().any { it.center == ";" },
+        )
     }
 
     @Test
@@ -469,13 +477,33 @@ class AlphabetLayoutsTest {
         val labels = dvorak.rows.map { row -> row.keys.map { it.label } }
         assertEquals("',.pyfgcrl".map { it.toString() }, labels[0])
         assertEquals("aoeuidhtns".map { it.toString() }, labels[1])
-        // 3 段目は Shift（⇧）と ⌫ に挟まれる
+        // 3 段目は Gboard の Dvorak と同じ 7 キー（q と z は最下段へ）
         assertEquals(
-            listOf("⇧") + ";qjkxbmwvz".map { it.toString() } + listOf("⌫"),
+            listOf("⇧") + "jkxbmwv".map { it.toString() } + listOf("⌫"),
             labels[2],
         )
-        // 下段は QWERTY と共通
-        assertEquals(listOf("あa", "123", ",", "Space", ".", "✓"), labels[3])
+        // 4 段目はスペースの左右に q と z
+        assertEquals(listOf("あa", "123", "q", "Space", "z", "✓"), labels[3])
+
+        // メール / URL 欄では QWERTY と同じ専用キーを出しつつ q / z を残す
+        val email = KeyboardLayouts.alphabet(
+            arrangement = AlphabetArrangement.DVORAK,
+            numberRow = false,
+            editorContext = EditorContext(fieldKind = EditorFieldKind.EMAIL),
+        )
+        assertEquals(
+            listOf("あa", "123", "q", "Space", "@", "z", "✓"),
+            email.rows.last().keys.map { it.label },
+        )
+        val uri = KeyboardLayouts.alphabet(
+            arrangement = AlphabetArrangement.DVORAK,
+            numberRow = false,
+            editorContext = EditorContext(fieldKind = EditorFieldKind.URI),
+        )
+        assertEquals(
+            listOf("あa", "123", "q", "Space", "/", "z", "✓"),
+            uri.rows.last().keys.map { it.label },
+        )
 
         // QWERTY と Dvorak で英字キーの出力が違う（配列が本当に差し替わっている）
         val qwerty = KeyboardLayouts.alphabet(numberRow = false)
@@ -511,6 +539,9 @@ class AlphabetLayoutsTest {
         // 記号キーにはヒントを振らない
         assertNull(letters[0].longPressHint)
         assertEquals("5", letters[4].longPressHint)
+        // 最下段へ移した q と z は数字行 OFF でもヒントを持たない（指の位置が変わるため）
+        val bottom = layout.rows.last().keys.filterIsInstance<FlickKey>().map { it.label }
+        assertEquals(listOf("q", "z"), bottom)
 
         val withRow = KeyboardLayouts.alphabet(
             arrangement = AlphabetArrangement.DVORAK,

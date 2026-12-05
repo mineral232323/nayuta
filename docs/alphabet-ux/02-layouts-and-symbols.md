@@ -36,13 +36,15 @@ object KeyboardLayouts {
      * @param shiftState Shift / CapsLock 状態
      * @param numberRow 数字行を表示するか（QWERTY のみ有効）
      * @param editorContext 入力欄の用途・Enter アクション
-     * @param use12Key true なら 12 キーフリック英字配列を返す
+     * @param use12Key true なら 12 キーフリック英字配列を返す（[arrangement] より優先）
+     * @param arrangement 英字の配列（QWERTY / Dvorak / 12 キーフリック）
      */
     fun alphabet(
         shiftState: ShiftState = ShiftState.OFF,
         numberRow: Boolean = true,
         editorContext: EditorContext = EditorContext(),
         use12Key: Boolean = false,
+        arrangement: AlphabetArrangement = AlphabetArrangement.QWERTY,
     ): KeyboardLayout
 
     /** 既存互換オーバーロード。 */
@@ -210,6 +212,29 @@ object KeyboardLayouts {
 
 - `123` キー: `FunctionKey(label = "123", action = KeyAction.SYMBOL_TOGGLE, widthWeight = 1.5f)`（記号 1 ページ目へ戻る）
 - この 2 ページで印刷可能な ASCII 記号 32 種（`` ! " # $ % & ' ( ) * + , - . / : ; < = > ? @ [ \ ] ^ _ ` { | } ~ ``）をすべて網羅する。
+
+---
+
+## 4b. Dvorak 配列（`arrangement = DVORAK`）
+
+設定 `alphabet_layout = 2` で選ぶ。QWERTY と同じ 4 段・同じ `widthWeight` の規則
+（全行合計 `10.0f`）を保ちながら、英字の並びだけを Dvorak にする。
+
+```text
+[任意] 数字行:   1   2   3   4   5   6   7   8   9   0        (各 1.0)
+1 段目:        '   ,   .   p   y   f   g   c   r   l        (各 1.0)
+2 段目:        a   o   e   u   i   d   h   t   n   s        (各 1.0)
+3 段目:      ⇧(1.5)  j  k  x  b  m  w  v          ⌫(1.5)    (英字は各 1.0)
+4 段目:      あa(1.5) 123(1.2) q(0.9) Space(4.0) z(0.9) ↵(1.5)
+```
+
+- 標準 Dvorak の 3 段目は `; q j k x b m w v z` の 10 キーだが、10 キーを
+  Shift / `⌫` と横に並べると 1 キーが極端に細くなる。Gboard の Dvorak と同じく
+  **`q` と `z` を最下段のスペース左右へ移し、3 段目は 7 キー**にする。
+- `;` は英字面から外し、記号 1 ページ目（`123`）から入力する（`'` `,` `.` は 1 段目に残す）。
+- 数字行 OFF のときの数字ヒントは 1 段目の英字にだけ振る（`'` `,` `.` には振らない）。
+  最下段の `q` / `z` は指の位置が変わるためヒントを付けない。
+- 長押しのアクセント（`a` `e` `i` `o` `u` `s` `c` `n`）は QWERTY と同じ表を使う。
 
 ---
 
