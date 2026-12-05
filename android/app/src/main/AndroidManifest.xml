@@ -46,6 +46,17 @@
             </intent-filter>
         </activity>
 
+        <!--
+          初回起動チュートリアル。アプリ内からしか開かないので exported=false。
+          試打用の入力欄がキーボードに隠れないよう adjustResize を指定する。
+        -->
+        <activity
+            android:name=".onboarding.OnboardingActivity"
+            android:exported="false"
+            android:label="@string/onboarding_title"
+            android:theme="@style/NayutaActivityTheme"
+            android:windowSoftInputMode="adjustResize" />
+
         <activity
             android:name=".TestInputActivity"
             android:exported="true"

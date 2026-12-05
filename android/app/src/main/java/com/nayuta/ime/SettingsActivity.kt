@@ -25,6 +25,8 @@ import com.google.android.material.progressindicator.LinearProgressIndicator
 import com.google.android.material.textfield.MaterialAutoCompleteTextView
 import com.google.android.material.textfield.TextInputLayout
 import com.nayuta.ime.converter.dict.UserDictionary
+import com.nayuta.ime.onboarding.OnboardingActivity
+import com.nayuta.ime.onboarding.OnboardingLogic
 import com.nayuta.ime.update.ApkInstaller
 import com.nayuta.ime.update.ReleaseInfo
 import com.nayuta.ime.update.UpdateManager
@@ -164,6 +166,13 @@ class SettingsActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         NayutaSettings.init(this)
+
+        // 初回起動ならチュートリアルへ転送する（このとき設定画面は組み立てない）。
+        if (shouldLaunchOnboarding()) {
+            startActivity(OnboardingActivity.createIntent(this, replay = false))
+            finish()
+            return
+        }
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -539,6 +548,28 @@ class SettingsActivity : AppCompatActivity() {
                     },
                 )
                 addView(divider())
+                addView(
+                    MaterialButton(
+                        this@SettingsActivity,
+                        null,
+                        com.google.android.material.R.attr.materialButtonOutlinedStyle,
+                    ).apply {
+                        text = "初回チュートリアルをもう一度見る"
+                        setOnClickListener {
+                            startActivity(
+                                OnboardingActivity.createIntent(
+                                    this@SettingsActivity,
+                                    replay = true,
+                                ),
+                            )
+                        }
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ).apply { topMargin = dp(8); bottomMargin = dp(8) }
+                    },
+                )
+                addView(divider())
                 addView(caption("バージョン ${versionName()}"))
                 addView(
                     caption(
@@ -578,6 +609,24 @@ class SettingsActivity : AppCompatActivity() {
     override fun onStop() {
         UpdateManager.removeListener(updateListener)
         super.onStop()
+    }
+
+    /**
+     * チュートリアルへ転送すべきか。
+     *
+     * アップデート通知からの起動（設定を見せたい）と、チュートリアルから
+     * 戻ってきた起動（転送ループになる）は除外する。
+     */
+    private fun shouldLaunchOnboarding(): Boolean {
+        val fromUpdateIntent =
+            intent?.getBooleanExtra(UpdateNotifier.EXTRA_OPEN_UPDATE, false) == true
+        val fromOnboarding =
+            intent?.getBooleanExtra(OnboardingActivity.EXTRA_FROM_ONBOARDING, false) == true
+        return OnboardingLogic.shouldLaunchOnboarding(
+            completed = NayutaSettings.onboardingCompleted,
+            isUpdateNotificationIntent = fromUpdateIntent,
+            fromOnboarding = fromOnboarding,
+        )
     }
 
     /** 通知タップで起動されたら、アップデート欄までスクロールして再確認する。 */
