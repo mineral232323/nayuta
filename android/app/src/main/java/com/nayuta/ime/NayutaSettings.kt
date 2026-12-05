@@ -41,7 +41,7 @@ object NayutaSettings {
     const val DEFAULT_LIVE_DELAY = 500
     const val DEFAULT_ENGLISH = true
     const val DEFAULT_SURFACE_RERANK = true
-    const val DEFAULT_AMBIGUOUS_FOCUS_BETA = false
+    const val DEFAULT_AMBIGUOUS_FOCUS_BETA = true
     const val DEFAULT_KEY_HEIGHT = 2        // 0=小 / 1=中 / 2=大
     const val DEFAULT_VIBRATE = true
     const val DEFAULT_THEME = 0             // 0=システム / 1=ライト / 2=ダーク
@@ -109,8 +109,8 @@ object NayutaSettings {
         set(value) = p()?.edit()?.putBoolean(KEY_SURFACE_RERANK, value)?.apply() ?: Unit
 
     /**
-     * 単語モードで「曖昧な語だけ候補を出して巡回する」ベータ機能。
-     * 既定はオフ（従来どおり先頭の語から 1 語ずつ）。
+     * 単語モードで変換時に曖昧な語へ自動でフォーカスを合わせる設定。
+     * 既定はオン。キー名は後方互換のため維持する。
      */
     var ambiguousFocusBetaEnabled: Boolean
         get() = p()?.getBoolean(KEY_AMBIGUOUS_FOCUS_BETA, DEFAULT_AMBIGUOUS_FOCUS_BETA)
