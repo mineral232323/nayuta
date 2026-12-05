@@ -44,11 +44,13 @@ object UpdateNotifier {
     /**
      * 新バージョンがあれば通知する。送信したら true。
      *
-     * [NayutaSettings.lastNotifiedTag] と同じタグなら重複通知しない。
+     * [NayutaSettings.lastNotifiedTag] と同じタグ・同じ APK なら重複通知しない。
      */
     fun notifyIfNeeded(context: Context, release: ReleaseInfo): Boolean {
         NayutaSettings.init(context)
-        if (NayutaSettings.lastNotifiedTag == release.tagName) return false
+        // タグ + APK のハッシュ。同じタグでもビルドが変われば通知し直す。
+        val key = UpdateDecision.notifyKey(release)
+        if (NayutaSettings.lastNotifiedTag == key) return false
         if (!canPostNotifications(context)) return false
 
         ensureChannel(context)
@@ -81,7 +83,7 @@ object UpdateNotifier {
 
         return try {
             NotificationManagerCompat.from(context).notify(NOTIFICATION_ID, notification)
-            NayutaSettings.lastNotifiedTag = release.tagName
+            NayutaSettings.lastNotifiedTag = key
             true
         } catch (e: SecurityException) {
             // 権限が取り消された直後など。通知できなくても致命的ではない。

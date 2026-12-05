@@ -18,6 +18,13 @@ data class ReleaseInfo(
     val apkDownloadUrl: String,
     val apkSizeBytes: Long,
     val isPrerelease: Boolean,
+    /**
+     * GitHub が返す APK アセットの SHA-256（小文字 16 進、`sha256:` は落とす）。
+     *
+     * `digest` フィールドを持たない古いリリースでは空文字。空なら中身の比較はできない
+     * （バージョン番号だけで判定する）。
+     */
+    val apkSha256: String = "",
 )
 
 object GitHubReleaseParser {
@@ -65,10 +72,16 @@ object GitHubReleaseParser {
             apkDownloadUrl = asset.url,
             apkSizeBytes = asset.size,
             isPrerelease = obj.optBoolean("prerelease", version.isPrerelease),
+            apkSha256 = asset.sha256,
         )
     }
 
-    private data class ApkAsset(val name: String, val url: String, val size: Long)
+    private data class ApkAsset(
+        val name: String,
+        val url: String,
+        val size: Long,
+        val sha256: String,
+    )
 
     /**
      * `assets` から APK を選ぶ。
@@ -87,9 +100,28 @@ object GitHubReleaseParser {
             if (!name.endsWith(".apk")) continue
             val url = asset.optString("browser_download_url", "")
             if (!UpdateUrls.isAllowedDownloadUrl(url)) continue
-            candidates.add(ApkAsset(name, url, asset.optLong("size", 0L)))
+            candidates.add(
+                ApkAsset(
+                    name = name,
+                    url = url,
+                    size = asset.optLong("size", 0L),
+                    sha256 = parseDigest(asset.optString("digest", "")),
+                ),
+            )
         }
         if (candidates.isEmpty()) return null
         return candidates.firstOrNull { it.name.endsWith("-release.apk") } ?: candidates.first()
+    }
+
+    /**
+     * `"sha256:abc..."` を小文字の 16 進だけにする。
+     *
+     * 未対応のアルゴリズム（`sha512:` など）や空文字は「不明」として空文字を返す。
+     */
+    private fun parseDigest(raw: String): String {
+        val prefix = "sha256:"
+        if (!raw.startsWith(prefix, ignoreCase = true)) return ""
+        val hex = raw.substring(prefix.length).trim().lowercase()
+        return if (hex.length == 64 && hex.all { it in "0123456789abcdef" }) hex else ""
     }
 }

@@ -33,6 +33,7 @@ import com.nayuta.ime.update.ReleaseInfo
 import com.nayuta.ime.update.UpdateManager
 import com.nayuta.ime.update.UpdateNotifier
 import com.nayuta.ime.update.UpdateScheduler
+import com.nayuta.ime.update.UpdateDecision
 import com.nayuta.ime.update.UpdateUrls
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -1048,7 +1049,19 @@ class SettingsActivity : AppCompatActivity() {
                 text.append("\n最新バージョンです")
 
             is UpdateManager.UpdateState.Available -> {
-                text.append("\n新バージョン ${state.release.tagName} があります")
+                // バージョン番号が同じで APK だけ差し替わった再ビルドは、そう書く
+                // （「新バージョン 0.2.18」だと今の版と同じに見えて混乱する）。
+                text.append(
+                    if (UpdateDecision.isSameVersionRebuild(
+                            versionName(),
+                            state.release,
+                        )
+                    ) {
+                        "\n同じバージョン（${state.release.tagName}）の新しいビルドがあります"
+                    } else {
+                        "\n新バージョン ${state.release.tagName} があります"
+                    },
+                )
                 if (state.release.apkSizeBytes > 0) {
                     text.append("（${formatBytes(state.release.apkSizeBytes)}）")
                 }
@@ -1066,6 +1079,7 @@ class SettingsActivity : AppCompatActivity() {
 
             is UpdateManager.UpdateState.ReadyToInstall ->
                 text.append("\n${state.release.tagName} の準備ができました")
+
 
             is UpdateManager.UpdateState.Error ->
                 text.append("\nエラー: ").append(state.message)
@@ -1108,7 +1122,12 @@ class SettingsActivity : AppCompatActivity() {
 
         when (state) {
             is UpdateManager.UpdateState.Available -> {
-                actionButton.text = "${state.release.tagName} にアップデート"
+                actionButton.text =
+                    if (UpdateDecision.isSameVersionRebuild(versionName(), state.release)) {
+                        "作り直されたビルドをインストール"
+                    } else {
+                        "${state.release.tagName} にアップデート"
+                    }
                 actionButton.visibility = View.VISIBLE
             }
 
