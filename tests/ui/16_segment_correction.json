@@ -25,6 +25,6 @@
     {"press": "ENTER"},
     {"expect": {"segment_active": false, "state": "IDLE"}},
 
-    {"set": {"live_delay_ms": 500, "ambiguous_focus_beta": false}}
+    {"set": {"live_delay_ms": 500, "ambiguous_focus_beta": true}}
   ]
 }
