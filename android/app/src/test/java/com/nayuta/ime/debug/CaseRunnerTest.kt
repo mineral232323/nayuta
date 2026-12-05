@@ -120,6 +120,23 @@ class CaseRunnerTest {
     }
 
     @Test
+    fun `clear_editor は入力欄を消すツールを呼ぶ`() {
+        val calls = mutableListOf<String>()
+        val runner = CaseRunner { tool, _ ->
+            calls += tool
+            json("state" to emptyState())
+        }
+        val case = JsonParser.parse(
+            """{"steps":[{"clear_editor":true},{"clear":true}]}""",
+        ) as Json.Obj
+
+        val result = runner.run(case)
+        assertTrue(result.encode(), result.bool("passed")!!)
+        // `clear`（未確定の破棄）とは別のツールで、入力欄そのものを消す
+        assertEquals(listOf("clear_editor", "clear"), calls)
+    }
+
+    @Test
     fun `tool error stops the case`() {
         var calls = 0
         val runner = CaseRunner { _, _ ->

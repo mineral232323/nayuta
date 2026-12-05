@@ -103,6 +103,7 @@ class DebugApi(private val context: Context) {
         "set_reading" -> setReading(args)
         "commit" -> simpleAction("commit") { it.debugCommit() }
         "clear" -> simpleAction("clear") { it.debugClear() }
+        "clear_editor" -> simpleAction("clear_editor") { it.debugClearEditor() }
         "select" -> select(args)
         "segment" -> segment(args)
         "convert" -> engineConvert(args)

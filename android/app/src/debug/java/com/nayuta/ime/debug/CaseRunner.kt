@@ -135,6 +135,7 @@ class CaseRunner(private val execute: (String, Json.Obj) -> Json.Obj) {
         if (step.bool("reset") == true) return Action("clear", json())
         if (step.bool("commit") == true) return Action("commit", json())
         if (step.bool("clear") == true) return Action("clear", json())
+        if (step.bool("clear_editor") == true) return Action("clear_editor", json())
         if (step.bool("open_editor") == true) return Action("open_editor", json())
         return null
     }

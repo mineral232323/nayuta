@@ -2033,6 +2033,25 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
      * 使えない。空の composing text を書いてから finish することで、エディタ側にも
      * 読みを残さずに消す。
      */
+    /**
+     * エディタの全テキストを消す（デバッグ・テスト用）。
+     *
+     * `debugClear` は未確定の読みだけを捨てるため、ケースをまたいだ入力欄の
+     * 残りは消えない。「消えたこと」を検証するケースが前のケースの文字を
+     * 拾って誤判定しないよう、こちらで入力欄そのものを空にする。
+     */
+    internal fun debugClearEditor() {
+        val ic = currentInputConnection ?: return
+        resetComposing(finishComposing = false)
+        val len = try {
+            ic.getExtractedText(android.view.inputmethod.ExtractedTextRequest(), 0)?.text?.length ?: 0
+        } catch (e: Exception) {
+            0
+        }
+        // 入力欄の端までをまとめて消す（カーソル位置より前後を十分大きく指定する）
+        ic.deleteSurroundingText(len + 256, len + 256)
+    }
+
     internal fun debugClear() {
         resetComposing(finishComposing = false)
         clearComposingText()

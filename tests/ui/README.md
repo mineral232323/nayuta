@@ -33,6 +33,7 @@ JSON 1 ファイル = 1 ケース。実機のキーボードを**本物のタッ
 | `set` | 設定（`live_delay_ms` / `english` / `key_height` / `theme` / `number_row` / `auto_capitalize` / `double_space_period` / `space_swipe_cursor` / `delete_swipe_word` / `english_prediction` / `alphabet_toolbar` / `auto_switch_input_type` / `alphabet_layout` …） |
 | `wait` | `{"ms": 500}` または `{"until": {"state": "CONVERTING"}, "timeout_ms": 5000}` |
 | `reset` / `clear` / `commit` | 未確定の破棄・確定 |
+| `clear_editor` | 入力欄のテキストも消す。ケースをまたいでも「消えたこと」を検証できる |
 
 ### 期待値
 
@@ -55,7 +56,10 @@ JSON 1 ファイル = 1 ケース。実機のキーボードを**本物のタッ
 ## 注意
 
 - ケースは端末の設定を変更する（`live_delay_ms` など）。デバッグ用端末で実行する。
+- 英字の並びに依存するケースは `set` で `alphabet_layout` を明示する
+  （`0=QWERTY` / `1=12キーフリック` / `2=Dvorak`）。前のケースの設定が残るため。
 - `editor_text` はアプリの入力欄の内容なので、ケースをまたぐと蓄積する。
+  `clear_editor` を使うと入力欄も空にできる。
   基本は `reading` を見て、エディタは `editor_contains` / `editor_not_contains` で確認する。
   消えたことを見たいとき（例: 最後の 1 文字の削除）は `editor_not_contains` を使う。
 - 変換候補の中身は辞書・モデルに依存する。個数や「空でない」で見るのが安全。

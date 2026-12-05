@@ -3,7 +3,7 @@
   "description": "1 文字入力して ⌫ を 1 回押すと、確定を挟まずにエディタからも消えること。",
   "steps": [
     {"set": {"live_delay_ms": 0}},
-    {"clear": true},
+    {"clear_editor": true},
     {"press": "KANA_TOGGLE"},
     {"type": "あ"},
     {"expect": {"state": "COMPOSING", "reading": "あ"}},
