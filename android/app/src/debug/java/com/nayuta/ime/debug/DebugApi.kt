@@ -508,6 +508,10 @@ class DebugApi(private val context: Context) {
                 "alphabet_layout" -> NayutaSettings.alphabetLayoutMode = value.asInt()
                     ?: throw DebugToolException("alphabet_layout は数値", code = "bad_argument")
 
+                // 初回起動チュートリアルの完了フラグ（UI テストで出し分けるため）。
+                "onboarding_completed" ->
+                    NayutaSettings.onboardingCompleted = boolSetting(key, value)
+
                 else -> throw DebugToolException("unknown setting: $key", code = "bad_argument")
             }
         }
@@ -535,6 +539,7 @@ class DebugApi(private val context: Context) {
         "alphabet_toolbar" to NayutaSettings.alphabetToolbarEnabled,
         "auto_switch_input_type" to NayutaSettings.autoSwitchInputTypeEnabled,
         "alphabet_layout" to NayutaSettings.alphabetLayoutMode,
+        "onboarding_completed" to NayutaSettings.onboardingCompleted,
     )
 
     private fun wait(args: Json.Obj): Json.Obj {

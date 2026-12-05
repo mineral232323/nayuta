@@ -25,6 +25,7 @@ object NayutaSettings {
     const val KEY_AUTO_UPDATE_CHECK = "auto_update_check"
     const val KEY_LAST_NOTIFIED_TAG = "last_notified_tag"
     const val KEY_LAST_UPDATE_CHECK_MS = "last_update_check_ms"
+    const val KEY_ONBOARDING_COMPLETED = "onboarding_completed"
 
     // ---- 英字（アルファベット）入力 UX のキー ----
     const val KEY_AUTO_CAPITALIZE = "auto_capitalize"
@@ -48,6 +49,7 @@ object NayutaSettings {
     const val DEFAULT_FLICK_SENSITIVITY = 2 // 0=とても低い / 1=低い / 2=標準 / 3=高い / 4=とても高い
     const val DEFAULT_NUMBER_ROW = true     // 英字の上に数字行を出す
     const val DEFAULT_AUTO_UPDATE_CHECK = true
+    const val DEFAULT_ONBOARDING_COMPLETED = false
 
     // ---- 英字（アルファベット）入力 UX の既定値 ----
     const val DEFAULT_AUTO_CAPITALIZE = true
@@ -157,6 +159,15 @@ object NayutaSettings {
         get() = p()?.getBoolean(KEY_AUTO_UPDATE_CHECK, DEFAULT_AUTO_UPDATE_CHECK)
             ?: DEFAULT_AUTO_UPDATE_CHECK
         set(value) = p()?.edit()?.putBoolean(KEY_AUTO_UPDATE_CHECK, value)?.apply() ?: Unit
+
+    /**
+     * 初回起動チュートリアルを完了（またはスキップ）したか。
+     * false のまま SettingsActivity を開くと、チュートリアルへ転送される。
+     */
+    var onboardingCompleted: Boolean
+        get() = p()?.getBoolean(KEY_ONBOARDING_COMPLETED, DEFAULT_ONBOARDING_COMPLETED)
+            ?: DEFAULT_ONBOARDING_COMPLETED
+        set(value) = p()?.edit()?.putBoolean(KEY_ONBOARDING_COMPLETED, value)?.apply() ?: Unit
 
     /** 最後に通知した GitHub タグ（同じタグの重複通知を抑止する）。 */
     var lastNotifiedTag: String
