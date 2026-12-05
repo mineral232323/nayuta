@@ -165,7 +165,7 @@ POST /v1/convert     {"reading": "きょうはいいてんき", "context": ""}
 POST /v1/segments    {"reading": "きょうはいいてんき"}
 
 // 設定・待機・画面
-POST /v1/settings    {"live_delay_ms": 0, "english": true, "auto_capitalize": false, "double_space_period": true, "space_swipe_cursor": true, "delete_swipe_word": true, "english_prediction": true, "alphabet_toolbar": true, "auto_switch_input_type": true, "alphabet_layout": 0}
+POST /v1/settings    {"live_delay_ms": 0, "english": true, "auto_capitalize": false, "double_space_period": true, "space_swipe_cursor": true, "delete_swipe_word": true, "english_prediction": true, "alphabet_toolbar": true, "auto_switch_input_type": true, "alphabet_layout": 0}  # 0=QWERTY / 1=12キーフリック / 2=Dvorak
 POST /v1/wait        {"until": {"reading": "こ"}, "timeout_ms": 3000}
 POST /v1/wait        {"ms": 500}
 POST /v1/open_editor {}

@@ -1,0 +1,22 @@
+{
+  "name": "Dvorak 配列での英字入力（issue #27）",
+  "description": "英字配列を Dvorak にすると、キーの並びが Dvorak になり、打ったキーの文字がそのまま入力されること。",
+  "steps": [
+    {"set": {"live_delay_ms": 0, "auto_capitalize": false, "number_row": false, "alphabet_layout": 2}},
+    {"clear": true},
+    {"press": "ALPHABET_TOGGLE"},
+    {"expect": {"mode": "ALPHABET"}},
+    {"tap": "h"},
+    {"tap": "e"},
+    {"tap": "l"},
+    {"tap": "l"},
+    {"tap": "o"},
+    {"expect": {"editor_contains": "hello"}},
+    {"tap": ";"},
+    {"tap": "'"},
+    {"expect": {"editor_contains": "hello;'"}},
+    {"set": {"alphabet_layout": 0}},
+    {"tap": "q"},
+    {"expect": {"editor_contains": "hello;'q"}}
+  ]
+}

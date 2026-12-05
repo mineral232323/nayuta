@@ -23,7 +23,7 @@
 
 | UI 種別 | ラベル（日本語） | 紐づく `NayutaSettings` プロパティ |
 |---|---|---|
-| `dropdown` | `英字キーボードの配列`（選択肢: `QWERTY`, `12キーフリック`） | `alphabetLayoutMode` |
+| `dropdown` | `英字キーボードの配列`（選択肢: `QWERTY`, `Dvorak`, `12キーフリック`） | `alphabetLayoutMode` |
 | `switchRow` | `英字の上に数字行を出す`（既存「キーボード」から移動しても残してもよいが、既存箇所を残すとテスト互換が高いので新設カードには重複させない） | （既存維持） |
 | `switchRow` | `文頭を自動で大文字にする` | `autoCapitalizeEnabled` |
 | `switchRow` | `スペース 2 回でピリオドを入力` | `doubleSpacePeriodEnabled` |

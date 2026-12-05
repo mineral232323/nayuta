@@ -339,6 +339,39 @@ object KeyboardLayouts {
         c to (i + 1).toString().let { if (it == "10") "0" else it }
     }.toMap()
 
+    /**
+     * Dvorak の英字行（上から順）。
+     *
+     * ```
+     *  ',.pyfgcrl
+     *   aoeuidhtns
+     *  ;qjkxbmwvz
+     * ```
+     * 記号 `'` `,` `.` `;` も Dvorak では英字面に並ぶので、そのまま記号キーとして置く
+     * （記号ページにも同じ記号がある）。
+     */
+    private val dvorakLetterRows: List<String> = listOf(
+        "',.pyfgcrl",
+        "aoeuidhtns",
+        ";qjkxbmwvz",
+    )
+
+    /**
+     * 数字行 OFF のときに 1 段目へ割り当てる数字。QWERTY と同じ「打った指の位置」で
+     * 1〜0 を出す（記号キーには数字を振らない）。
+     */
+    private val dvorakNumberRowHints: Map<Char, String> = run {
+        val top = dvorakLetterRows.first()
+        val hints = mutableMapOf<Char, String>()
+        top.forEachIndexed { i, c ->
+            if (c.isLetter()) {
+                hints[c] = (i + 1).toString().let { if (it == "10") "0" else it }
+            }
+        }
+        hints
+    }
+
+
     /** 長押しで選べる英字アクセント（Shift ON / CapsLock 時は大文字化する）。 */
     private val letterAccents: Map<Char, List<String>> = mapOf(
         'a' to listOf("á", "à", "â", "ä", "æ", "ã", "å"),
@@ -374,7 +407,12 @@ object KeyboardLayouts {
      *
      * @param digitHint 数字行 OFF のときだけ `1`〜`0` を長押しヒントに出す（ON のときは null）。
      */
-    private fun letterKey(char: Char, upper: Boolean, digitHint: String?): FlickKey {
+    private fun letterKey(
+        char: Char,
+        upper: Boolean,
+        digitHint: String?,
+        widthWeight: Float = 1f,
+    ): FlickKey {
         val output = if (upper) char.uppercaseChar().toString() else char.toString()
         val accents = letterAccents[char].orEmpty()
             .map { if (upper) it.uppercaseSingle() else it }
@@ -383,6 +421,7 @@ object KeyboardLayouts {
         return FlickKey(
             label = output,
             center = output,
+            widthWeight = widthWeight,
             longPressHint = digitHint,
             longPressPopup = popup,
         )
@@ -397,7 +436,7 @@ object KeyboardLayouts {
         )
 
     /**
-     * 英字 QWERTY の 4 段目（下段）。入力欄の用途に応じて `,` `.` の位置に専用キーを置く。
+     * 英字 QWERTY / Dvorak の 4 段目（下段）。入力欄の用途に応じて `,` `.` の位置に専用キーを置く。
      * 左下はかな 12 キーと同じ「あa」に揃え、隣に「123」を置く。
      *
      * - `TEXT` / `PASSWORD` / `NUMBER`: `あa 123 , Space . Enter`
@@ -485,34 +524,57 @@ object KeyboardLayouts {
         )
     }
 
+    /**
+     * 英字（QWERTY / Dvorak）の配列。どちらも同じ 4 段構成で、英字の並びだけが違う。
+     *
+     * Dvorak は実際のキー配列どおり、`' , . p y f g c r l` / `a o e u i d h t n s` /
+     * `; q j k x b m w v z` をそのまま並べる（`,` と `.` は下段の句読点キーとも重複するが、
+     * Dvorak では指の位置が英字段にあるのが正しい）。そのため 3 段目は 10 キーになり、
+     * 行の幅合計を 10.0 に保つために英字キーだけ狭くする。
+     */
     private fun alphabetQwerty(
         shiftState: ShiftState,
         numberRow: Boolean,
         editorContext: EditorContext,
+        arrangement: AlphabetArrangement = AlphabetArrangement.QWERTY,
     ): KeyboardLayout {
         val upper = shiftState != ShiftState.OFF
         val rows = mutableListOf<KeyboardRow>()
+        val dvorak = arrangement == AlphabetArrangement.DVORAK
+        val hints = if (dvorak) dvorakNumberRowHints else numberRowHints
 
         if (numberRow) {
             rows.add(KeyboardRow("1234567890".map { longPressDigitKey(it) }))
         }
-        // 数字行があるときは 1 段目のヒントを出さない（すっきりさせる）。母音のアクセントは残す。
+
+        val letterRows = if (dvorak) {
+            dvorakLetterRows
+        } else {
+            listOf("qwertyuiop", "asdfghjkl", "zxcvbnm")
+        }
+
+        // 1 段目。数字行があるときはヒントを出さない（すっきりさせる）。アクセントは残す。
         rows.add(
             KeyboardRow(
-                "qwertyuiop".map { c -> letterKey(c, upper, if (numberRow) null else numberRowHints[c]) },
+                letterRows[0].map { c ->
+                    letterKey(c, upper, if (numberRow) null else hints[c])
+                },
             ),
         )
+        // 2 段目。QWERTY は 9 キーなので左右に余白、Dvorak は 10 キーで埋まる。
         rows.add(
             KeyboardRow(
-                listOf(SpacerKey(0.5f)) +
-                    "asdfghjkl".map { letterKey(it, upper, null) } +
-                    listOf(SpacerKey(0.5f)),
+                letterKeysWithSidePadding(letterRows[1], upper),
             ),
         )
+        // 3 段目。Shift と ⌫ の 1.5 + 1.5 と合わせて行幅 10.0 になるよう英字幅を決める。
+        val thirdRowLetterWidth = (10f - 1.5f - 1.5f) / letterRows[2].length
         rows.add(
             KeyboardRow(
                 listOf(shiftKey(shiftState, 1.5f)) +
-                    "zxcvbnm".map { letterKey(it, upper, null) } +
+                    letterRows[2].map { c ->
+                        letterKey(c, upper, null, widthWeight = thirdRowLetterWidth)
+                    } +
                     listOf(deleteKey(1.5f)),
             ),
         )
@@ -525,6 +587,15 @@ object KeyboardLayouts {
             shiftState = shiftState,
             enterAction = editorContext.enterAction,
         )
+    }
+
+    /** 中央寄せの英字行。端数は左右の余白に配す（QWERTY の 2 段目など）。 */
+    private fun letterKeysWithSidePadding(row: String, upper: Boolean): List<KeySpec> {
+        val padding = (10f - row.length) / 2f
+        if (padding <= 0f) return row.map { letterKey(it, upper, null) }
+        return listOf(SpacerKey(padding)) +
+            row.map { letterKey(it, upper, null) } +
+            listOf(SpacerKey(padding))
     }
 
     // ---------------- 英字 12 キーフリック ----------------
@@ -642,19 +713,21 @@ object KeyboardLayouts {
      * @param shiftState Shift / CapsLock 状態
      * @param numberRow 数字行を表示するか（QWERTY のみ有効）
      * @param editorContext 入力欄の用途・Enter アクション
-     * @param use12Key true なら 12 キーフリック英字配列を返す
+     * @param use12Key true なら 12 キーフリック英字配列を返す（[arrangement] より優先）
+     * @param arrangement 英字の配列（QWERTY / Dvorak / 12 キーフリック）
      */
     fun alphabet(
         shiftState: ShiftState = ShiftState.OFF,
         numberRow: Boolean = true,
         editorContext: EditorContext = EditorContext(),
         use12Key: Boolean = false,
-    ): KeyboardLayout =
-        if (use12Key) {
+        arrangement: AlphabetArrangement = AlphabetArrangement.QWERTY,
+    ): KeyboardLayout = when {
+        use12Key || arrangement == AlphabetArrangement.TWELVE_KEY ->
             alphabet12Key(shiftState, editorContext)
-        } else {
-            alphabetQwerty(shiftState, numberRow, editorContext)
-        }
+
+        else -> alphabetQwerty(shiftState, numberRow, editorContext, arrangement)
+    }
 
     /** 既存互換オーバーロード。 */
     fun alphabet(shift: Boolean, numberRow: Boolean = true): KeyboardLayout =
@@ -819,13 +892,15 @@ object KeyboardLayouts {
         numberRow: Boolean = true,
         editorContext: EditorContext = EditorContext(),
         use12KeyAlphabet: Boolean = false,
+        arrangement: AlphabetArrangement =
+            if (use12KeyAlphabet) AlphabetArrangement.TWELVE_KEY else AlphabetArrangement.QWERTY,
     ): KeyboardLayout = when (mode) {
         KeyboardMode.KANA -> KeyboardLayout(kanaRows)
         KeyboardMode.ALPHABET -> alphabet(
             shiftState = shiftState,
             numberRow = numberRow,
             editorContext = editorContext,
-            use12Key = use12KeyAlphabet,
+            arrangement = arrangement,
         )
 
         KeyboardMode.NUMBER -> KeyboardLayout(numberRows)
