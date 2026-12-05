@@ -27,14 +27,16 @@ class GitHubReleaseParserTest {
             "nayuta-v0.0.0-release.apk" to
                 "https://github.com/mineral232323/nayuta/releases/download/$tag/nayuta-release.apk",
         ),
-    ): JSONObject {
+        digest: String = "sha256:${"a".repeat(64)}",
+): JSONObject {
         val array = JSONArray()
         for ((name, url) in assets) {
             array.put(
                 JSONObject()
                     .put("name", name)
                     .put("browser_download_url", url)
-                    .put("size", 12345L),
+                    .put("size", 12345L)
+                    .put("digest", digest),
             )
         }
         return JSONObject()
@@ -143,5 +145,27 @@ class GitHubReleaseParserTest {
         assertTrue(release.isPrerelease)
         assertTrue(GitHubReleaseParser.parseReleases("[]").isEmpty())
         assertNull(GitHubReleaseParser.selectLatest("not json"))
+    }
+
+    @Test
+    fun `apk アセットの sha256 を読み取る`() {
+        val hash = "0123456789abcdef".repeat(4)
+        val json = releases(release("v0.2.18-pre", digest = "sha256:$hash"))
+        assertEquals(hash, GitHubReleaseParser.selectLatest(json)?.apkSha256)
+    }
+
+    @Test
+    fun `大文字や sha512 の digest は扱いを分ける`() {
+        val hash = "ABCDEF0123456789".repeat(4)
+        val upper = releases(release("v0.2.18-pre", digest = "SHA256:$hash"))
+        assertEquals(hash.lowercase(), GitHubReleaseParser.selectLatest(upper)?.apkSha256)
+
+        // sha256 以外・長さ違いは「不明」として空文字にする（判定はバージョン番号だけに戻る）
+        val sha512 = releases(release("v0.2.18-pre", digest = "sha512:${"a".repeat(128)}"))
+        assertEquals("", GitHubReleaseParser.selectLatest(sha512)?.apkSha256)
+        val broken = releases(release("v0.2.18-pre", digest = "sha256:short"))
+        assertEquals("", GitHubReleaseParser.selectLatest(broken)?.apkSha256)
+        val empty = releases(release("v0.2.18-pre", digest = ""))
+        assertEquals("", GitHubReleaseParser.selectLatest(empty)?.apkSha256)
     }
 }

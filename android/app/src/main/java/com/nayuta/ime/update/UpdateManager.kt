@@ -94,8 +94,10 @@ object UpdateManager {
                 val versionName = currentVersionName(appContext)
                 val release = UpdateClient().fetchLatestRelease(versionName)
                 NayutaSettings.lastUpdateCheckMs = System.currentTimeMillis()
-                val latest = currentVersion(appContext)
-                if (release == null || !release.version.isNewerThan(latest)) {
+                val apkDigest = LocalApkDigest.of(appContext)
+                if (release == null ||
+                    !UpdateDecision.isUpdateAvailable(versionName, apkDigest, release)
+                ) {
                     UpdateNotifier.cancelNotification(appContext)
                     publish(UpdateState.UpToDate(versionName))
                 } else {
@@ -216,12 +218,13 @@ object UpdateManager {
         val versionName = currentVersionName(appContext)
         val state = current
         if (state is UpdateState.ReadyToInstall) {
-            val latest = SemVer.parse(versionName)
-            if (latest != null && !state.release.version.isNewerThan(latest)) {
+            // 番号が同じでも中身が違えば「まだ更新の途中」なので片付けない。
+            val installed = LocalApkDigest.of(appContext)
+            if (!UpdateDecision.isUpdateAvailable(versionName, installed, state.release)) {
                 ApkInstaller.cleanupOldApks(appContext)
                 UpdateNotifier.cancelNotification(appContext)
                 NayutaSettings.init(appContext)
-                NayutaSettings.lastNotifiedTag = state.release.tagName
+                NayutaSettings.lastNotifiedTag = UpdateDecision.notifyKey(state.release)
                 publish(UpdateState.UpToDate(versionName))
                 return
             }
@@ -247,7 +250,4 @@ object UpdateManager {
     } catch (e: Exception) {
         "-"
     }
-
-    private fun currentVersion(context: Context): SemVer =
-        SemVer.parse(currentVersionName(context)) ?: SemVer(0, 0, 0)
 }

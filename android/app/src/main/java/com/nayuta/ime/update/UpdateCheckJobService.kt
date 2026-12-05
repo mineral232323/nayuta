@@ -21,9 +21,16 @@ class UpdateCheckJobService : JobService() {
             var retry = false
             try {
                 NayutaSettings.init(applicationContext)
-                val release = UpdateClient().fetchLatestRelease(currentVersionName())
+                val versionName = currentVersionName()
+                val release = UpdateClient().fetchLatestRelease(versionName)
                 NayutaSettings.lastUpdateCheckMs = System.currentTimeMillis()
-                if (release != null && release.version.isNewerThan(currentVersion())) {
+                if (release != null &&
+                    UpdateDecision.isUpdateAvailable(
+                        versionName,
+                        LocalApkDigest.of(applicationContext),
+                        release,
+                    )
+                ) {
                     UpdateNotifier.notifyIfNeeded(applicationContext, release)
                 }
             } catch (e: Exception) {
@@ -49,6 +56,4 @@ class UpdateCheckJobService : JobService() {
     } catch (e: Exception) {
         "-"
     }
-
-    private fun currentVersion(): SemVer = SemVer.parse(currentVersionName()) ?: SemVer(0, 0, 0)
 }

@@ -17,6 +17,31 @@ GitHub Releases で配布している Nayuta の新バージョンを検知し�
    - `app/src/debug/AndroidManifest.xml` が `android:name=".debug.NayutaDebugApplication"` を差し替えているため、`main` 側には `Application` クラスを追加しない。
    - 定期ジョブ登録は `SettingsActivity` 起動時・設定切替時に `UpdateScheduler.sync(context)` で行う（`setPersisted(true)` により端末再起動後も OS がジョブを維持する）。
 
+### 1.1 同一バージョンでの再ビルドの検知（issue #31）
+
+`release.yml` は master への push（PR マージを含む）で `versionName` から
+`v<versionName>-pre` を作り、既にあれば APK を `--clobber` で差し替える。
+そのため **`versionName` / `versionCode` を上げない修正も配布物には入る**。
+バージョン番号だけを比べていると、そうした再ビルドを端末が「最新です」と
+誤判定して受け取れない。
+
+そこで更新判定を [UpdateDecision] に集約し、次の順で決める。
+
+1. バージョン番号（`major.minor.patch`）が上がっていれば更新（従来どおり）
+2. 番号が同じでも **APK の中身（SHA-256）が違えば更新**
+   - GitHub Releases API のアセットが返す `digest: "sha256:..."` と、
+     端末内 APK（`ApplicationInfo.sourceDir`）の SHA-256 を比較する
+   - ハッシュ計算は約 100MB の読み込みなので、更新確認のバックグラウンドスレッドでのみ行う
+3. どちらかのハッシュが不明（`digest` を持たない古いリリース、分割 APK など）なら
+   バージョン番号だけで判定する（誤って再インストールを勧めない）
+
+UI では 2 のケースを「同じバージョン（`v0.2.18-pre`）の新しいビルドがあります」
+「作り直されたビルドをインストール」と表示し、通常の更新と区別する。
+通知の重複抑止キーも `タグ@ハッシュ` にして、同じタグの再ビルドで通知し直せるようにする。
+
+APK の署名証明書検証（[ApkVerifier]）は「Nayuta 本人の APK か」を見るもので、
+内容の同一性判定ではないため、この用途には使えない。
+
 ---
 
 ## 2. 権限とマニフェスト設計
@@ -49,6 +74,8 @@ GitHub Releases で配布している Nayuta の新バージョンを検知し�
 ```text
 com.nayuta.ime.update/
 ├── UpdateVersion.kt         SemVer パースと比較（純 Kotlin）
+├── UpdateDecision.kt        「更新あり」判定（バージョン番号 + APK ハッシュ）
+├── LocalApkDigest.kt        端末内 APK の SHA-256
 ├── UpdateUrls.kt            API URL 定数・HTTPS/許可ホスト検証（純 Kotlin）
 ├── GitHubReleaseParser.kt   GitHub Releases JSON パースと最新リリース選定
 ├── UpdateClient.kt          リリース取得と APK ストリームダウンロード（安全リダイレクト）
@@ -233,5 +260,9 @@ sealed class UpdateState {
 3. `GitHubReleaseParserTest`（Robolectric 単体テスト）
    - 実際の GitHub Releases API 互換 JSON から最新リリースを選定できること
    - `draft: true` 除外、APK アセットなし除外、`-release.apk` 優先、不正 URL アセット除外、同数値バージョンでの正式版優先
-4. ビルド・全テスト・lint 確認
+4. `UpdateDecisionTest` / `LocalApkDigestTest`（JVM 単体テスト）
+   - 番号が上がれば更新、同じ番号でハッシュ一致なら更新なし、ハッシュ違いなら更新
+   - ハッシュ不明時はバージョン番号だけで判定
+   - `GitHubReleaseParser` が `sha256:` の digest を読み、`sha512:` や壊れた値は空にする
+5. ビルド・全テスト・lint 確認
    - `bash scripts/android/build.sh testDebugUnitTest assembleDebug lintDebug compileReleaseKotlin` がすべて成功すること
