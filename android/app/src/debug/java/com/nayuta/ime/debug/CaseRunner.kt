@@ -125,6 +125,7 @@ class CaseRunner(private val execute: (String, Json.Obj) -> Json.Obj) {
         step.string("press")?.let { return Action("press", json("action" to it)) }
         step.string("set_reading")?.let { return Action("set_reading", json("text" to it)) }
         step.int("select")?.let { return Action("select", json("index" to it)) }
+        step.obj("segment")?.let { return Action("segment", it) }
         step.string("segment")?.let { return Action("segment", json("direction" to it)) }
         step.obj("set")?.let { return Action("settings", it) }
         step.obj("convert")?.let { return Action("convert", it) }
@@ -239,6 +240,8 @@ class CaseRunner(private val execute: (String, Json.Obj) -> Json.Obj) {
                 Json.Num((state.at("ime.segment.candidates")?.asArr()?.size ?: 0).toString())
 
             "segment_active" -> state.at("ime.segment.active")
+            "segment_index" -> state.at("ime.segment.index")
+            "segment_resplitting" -> state.at("ime.segment.resplitting")
             "editor_text" -> state.at("ime.editor.text")
             "editor_package" -> state.at("ime.editor.package")
             "keyboard_laidOut" -> state.at("keyboard.laidOut")

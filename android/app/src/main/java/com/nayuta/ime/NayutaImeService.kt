@@ -19,9 +19,12 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import com.nayuta.ime.converter.Converter
 import com.nayuta.ime.converter.Converters
+import com.nayuta.ime.converter.Segment
 import com.nayuta.ime.converter.dict.UserDictionary
+import com.nayuta.ime.converter.dict.buildPrefixContext
 import com.nayuta.ime.converter.dict.initialSegmentIndex
-import com.nayuta.ime.converter.dict.nextSegmentIndex
+import com.nayuta.ime.converter.dict.normalizeTailSegments
+import com.nayuta.ime.converter.dict.segmentIndexForSurfaceOffset
 import com.nayuta.ime.converter.english.EnglishWordPredictor
 import com.nayuta.ime.keyboard.AlphabetInputController
 import com.nayuta.ime.keyboard.AlphabetSettingsSnapshot
@@ -110,12 +113,21 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
      */
     private var livePreview: String? = null
 
+    /** ライブ変換で得た文節一覧。テキスト欄の直接タップ訂正や「変換」の即時突入に使う。 */
+    private var liveSegments: List<Segment> = emptyList()
+    private var liveSegmentsReading: String = ""
+    private var liveSegmentsContext: String = ""
+
+    /** ライブ変換の setComposingText による末尾カーソル移動エコーを 1 回だけ無視するためのフラグ。 */
+    private var awaitingLiveSelectionEcho = false
+
     /** 入力が止まってから変換を発火するまでの待ち時間。 */
     private var liveJob: Runnable? = null
 
     // ---- 単語ごとの変換モード ----
     private var segMode = false
     private var segReading = ""
+    private var segBaseContext = ""
     private val segBounds = ArrayList<Int>()
     private val segCands = ArrayList<List<String>>()
     private val segSel = ArrayList<Int>()
@@ -128,6 +140,12 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
     private val segAmbiguityScores = ArrayList<Float>()
     private var segActive = 0
     private var segGeneration = 0
+
+    /** 非同期で末尾を再変換している対象の開始文節インデックス（実行中でなければ -1）。 */
+    private var segResplitTailIndex = -1
+
+    /** 自前の setComposingText による末尾カーソル移動エコーを 1 回だけ無視するためのフラグ。 */
+    private var awaitingSegmentSelectionEcho = false
 
     /** 直前に確定した語（訂正の対象）。 */
     private var selectedIndex = 0
@@ -415,8 +433,11 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
     }
 
     /**
-     * ユーザーがテキスト欄を直接タップしてカーソルを動かしたとき、
-     * 英字直接入力モードの予測候補と自動大文字化を追従させる。
+     * ユーザーがテキスト欄を直接タップしてカーソルを動かしたときの追従処理。
+     *
+     * - 単語ごとの変換モード中: 未確定テキスト内のタップ位置から該当文節を逆引きして選択する
+     *   （アプリ側が未確定状態を保ってくれる入力欄でのベストエフォート対応）
+     * - 英字直接入力モード中: 予測候補と自動大文字化を追従させる
      */
     override fun onUpdateSelection(
         oldSelStart: Int,
@@ -434,6 +455,32 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
             candidatesStart,
             candidatesEnd,
         )
+        if (segMode && segCands.isNotEmpty()) {
+            handleSegmentSelectionTap(
+                oldSelStart = oldSelStart,
+                oldSelEnd = oldSelEnd,
+                newSelStart = newSelStart,
+                newSelEnd = newSelEnd,
+                candidatesStart = candidatesStart,
+                candidatesEnd = candidatesEnd,
+            )
+            return
+        }
+        if (!mode.isDirectInput &&
+            state == ComposingState.COMPOSING &&
+            livePreview != null &&
+            liveSegments.isNotEmpty()
+        ) {
+            handleLiveSelectionTap(
+                oldSelStart = oldSelStart,
+                oldSelEnd = oldSelEnd,
+                newSelStart = newSelStart,
+                newSelEnd = newSelEnd,
+                candidatesStart = candidatesStart,
+                candidatesEnd = candidatesEnd,
+            )
+            return
+        }
         if (!mode.isDirectInput || state != ComposingState.IDLE) return
         if (oldSelStart == newSelStart && oldSelEnd == newSelEnd) return
         if (::alphabetController.isInitialized) {
@@ -482,7 +529,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
             commitDirectText(text)
             return
         }
-        if (segMode) exitSegmentMode()
+        if (segMode) commitSegments()
         if (state == ComposingState.CONVERTING) commitCurrent()
 
         when (text) {
@@ -496,7 +543,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
 
         candidates = emptyList()
         selectedIndex = 0
-        livePreview = null
+        clearLivePreview()
         state = if (reading.isEmpty()) ComposingState.IDLE else ComposingState.COMPOSING
         render()
         scheduleLiveConversion()
@@ -523,7 +570,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
      * [AlphabetInputController] が判断する。
      */
     private fun commitDirectText(text: String) {
-        if (segMode) exitSegmentMode()
+        if (segMode) commitSegments()
         if (state != ComposingState.IDLE || reading.isNotEmpty()) commitCurrent()
         if (alphabetController.onDirectText(text, currentAlphabetSettings())) {
             refreshKeyboardLayout()
@@ -553,7 +600,9 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
 
     /**
      * ライブ変換。読みは保持したまま、表示だけ変換結果に差し替える。
-     * 明示的な「変換」と違い候補ストリップは出さず、確定もしない。
+     *
+     * `engine.segments()` の結果を保持しておくことで、変換キーを押さなくても
+     * テキスト欄の文字を直接タップした瞬間に 0ms で文節訂正へ入れる。
      */
     private fun startLiveConversion(target: String) {
         if (state != ComposingState.COMPOSING) return
@@ -564,21 +613,48 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         val contextBefore = contextBeforeCursor()
 
         executor.execute {
-            val result = try {
-                engine.convert(target, contextBefore)
+            val segs = try {
+                engine.segments(target, contextBefore)
             } catch (e: Exception) {
-                android.util.Log.e("NayutaIme", "live convert failed: $target", e)
+                android.util.Log.e("NayutaIme", "live segments failed: $target", e)
                 emptyList()
+            }
+            val preview = if (segs.isNotEmpty()) {
+                segs.joinToString("") { sg ->
+                    sg.candidates.firstOrNull() ?: target.substring(
+                        sg.start.coerceIn(0, target.length),
+                        sg.end.coerceIn(0, target.length),
+                    )
+                }.ifEmpty { target }
+            } else {
+                val fallback = try {
+                    engine.convert(target, contextBefore)
+                } catch (e: Exception) {
+                    android.util.Log.e("NayutaIme", "live convert failed: $target", e)
+                    emptyList()
+                }
+                fallback.firstOrNull() ?: target
             }
             uiHandler.post {
                 if (generation != convertGeneration) return@post
                 if (reading.toString() != target) return@post
                 if (state != ComposingState.COMPOSING) return@post
                 if (cursor != reading.length) return@post
-                livePreview = result.firstOrNull() ?: target
+                livePreview = preview
+                liveSegments = segs
+                liveSegmentsReading = target
+                liveSegmentsContext = contextBefore
                 render(candidatesChanged = false)
             }
         }
+    }
+
+    private fun clearLivePreview() {
+        livePreview = null
+        liveSegments = emptyList()
+        liveSegmentsReading = ""
+        liveSegmentsContext = ""
+        awaitingLiveSelectionEcho = false
     }
 
     override fun onDelete() {
@@ -596,7 +672,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
                 // 変換中に削除 → 読みの編集に戻る
                 candidates = emptyList()
                 selectedIndex = 0
-                livePreview = null
+                clearLivePreview()
                 state = if (reading.isEmpty()) ComposingState.IDLE else ComposingState.COMPOSING
                 render()
                 scheduleLiveConversion()
@@ -607,7 +683,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
                     reading.deleteCharAt(cursor - 1)
                     cursor--
                 }
-                livePreview = null
+                clearLivePreview()
                 if (reading.isEmpty()) {
                     cursor = 0
                     candidates = emptyList()
@@ -700,7 +776,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
                 // 候補を確定せず、読みの編集に戻してカーソルを動かす（#5）
                 candidates = emptyList()
                 selectedIndex = 0
-                livePreview = null
+                clearLivePreview()
                 state = if (reading.isEmpty()) ComposingState.IDLE else ComposingState.COMPOSING
                 if (state == ComposingState.COMPOSING) {
                     handleComposingMove(direction, forceRender = true)
@@ -761,7 +837,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         if (!moved && !forceRender) return
         // 読みの途中ではライブ変換のプレビューを出さない
         cancelLiveConversion()
-        livePreview = null
+        clearLivePreview()
         render()
     }
 
@@ -789,7 +865,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
      */
     override fun onEnter() {
         if (segMode) {
-            confirmSegment()
+            commitSegments()
             return
         }
         val ic = currentInputConnection ?: return
@@ -835,14 +911,26 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
     // 単語ごとの変換モード
     // ------------------------------------------------------------------
 
-    /** 保留中の読みを単語に区切り、先頭の語を選択状態にする。 */
+    /** 保留中の読みを単語に区切り、編集対象を選択状態にする。 */
     private fun startSegmentMode() {
         val target = reading.toString()
         android.util.Log.d("NayutaSeg", "start target=$target state=$state")
         if (target.isEmpty()) return
+        cancelLiveConversion()
+
+        // ライブ変換で同じ読みの文節がすでに手元にあれば 0ms でそのまま入る
+        if (livePreview != null && liveSegments.isNotEmpty() && liveSegmentsReading == target) {
+            enterSegmentModeFromSegments(
+                target = target,
+                ctx = liveSegmentsContext,
+                segs = liveSegments,
+                focusIndex = null,
+            )
+            return
+        }
+
         val engine = converter ?: return
         val executor = convertExecutor ?: return
-        cancelLiveConversion()
         val gen = ++segGeneration
         val ctx = contextBeforeCursor()
 
@@ -855,41 +943,62 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
             uiHandler.post {
                 if (gen != segGeneration) return@post
                 if (reading.toString() != target) return@post
-
-                segBounds.clear()
-                segBounds.add(0)
-                for (sg in segs) {
-                    if (sg.start == segBounds.last() && sg.end > sg.start) segBounds.add(sg.end)
-                }
-                if (segBounds.last() != target.length) segBounds.add(target.length)
-                android.util.Log.d("NayutaSeg", "segs=${segs.size} bounds=$segBounds")
-                if (segBounds.size < 2) return@post
-
-                segReading = target
-                segCands.clear(); segSel.clear(); segTouched.clear()
-                segAmbiguous.clear(); segAmbiguityScores.clear()
-                for (i in 0 until segBounds.size - 1) {
-                    // 変換器が返した候補をそのまま使う（0 番目 = ライブ変換の採用表記）。
-                    // ここで candidatesOf() に上書きすると、押した瞬間に文が崩れる。
-                    val sg = segs.getOrNull(i)
-                        ?.takeIf { it.start == segBounds[i] && it.end == segBounds[i + 1] }
-                    val fromSeg = sg?.candidates.orEmpty()
-                    segCands.add(if (fromSeg.isNotEmpty()) fromSeg else candidatesOf(target, i))
-                    segSel.add(0)
-                    segTouched.add(false)
-                    segAmbiguous.add(sg?.ambiguous == true)
-                    segAmbiguityScores.add(sg?.ambiguityScore ?: Float.NEGATIVE_INFINITY)
-                }
-                segActive = initialSegmentIndex(
-                    segAmbiguous,
-                    segAmbiguityScores,
-                    NayutaSettings.ambiguousFocusBetaEnabled,
+                enterSegmentModeFromSegments(
+                    target = target,
+                    ctx = ctx,
+                    segs = segs,
+                    focusIndex = null,
                 )
-                segMode = true
-                livePreview = null
-                renderSegmentMode()
             }
         }
+    }
+
+    /**
+     * 取得済みの [segs] から単語ごとの変換モードへ入る共通処理。
+     *
+     * [focusIndex] が指定されていればその文節へ直接フォーカスし（テキスト欄タップ時）、
+     * `null` なら設定に応じた既定位置（先頭または最初の曖昧語）に置く。
+     */
+    private fun enterSegmentModeFromSegments(
+        target: String,
+        ctx: String,
+        segs: List<Segment>,
+        focusIndex: Int?,
+    ) {
+        segBounds.clear()
+        segBounds.add(0)
+        for (sg in segs) {
+            if (sg.start == segBounds.last() && sg.end > sg.start) segBounds.add(sg.end)
+        }
+        if (segBounds.last() != target.length) segBounds.add(target.length)
+        android.util.Log.d("NayutaSeg", "enter segs=${segs.size} bounds=$segBounds focus=$focusIndex")
+        if (segBounds.size < 2) return
+
+        segReading = target
+        segBaseContext = ctx
+        segResplitTailIndex = -1
+        segCands.clear(); segSel.clear(); segTouched.clear()
+        segAmbiguous.clear(); segAmbiguityScores.clear()
+        for (i in 0 until segBounds.size - 1) {
+            // 変換器が返した候補をそのまま使う（0 番目 = ライブ変換の採用表記）。
+            // ここで candidatesOf() に上書きすると、押した瞬間に文が崩れる。
+            val sg = segs.getOrNull(i)
+                ?.takeIf { it.start == segBounds[i] && it.end == segBounds[i + 1] }
+            val fromSeg = sg?.candidates.orEmpty()
+            segCands.add(if (fromSeg.isNotEmpty()) fromSeg else candidatesOf(target, i))
+            segSel.add(0)
+            segTouched.add(false)
+            segAmbiguous.add(sg?.ambiguous == true)
+            segAmbiguityScores.add(sg?.ambiguityScore ?: Float.NEGATIVE_INFINITY)
+        }
+        segActive = focusIndex?.coerceIn(0, segCands.lastIndex) ?: initialSegmentIndex(
+            segAmbiguous,
+            segAmbiguityScores,
+            NayutaSettings.ambiguousFocusBetaEnabled,
+        )
+        segMode = true
+        clearLivePreview()
+        renderSegmentMode()
     }
 
     private fun candidatesOf(target: String, i: Int): List<String> {
@@ -898,31 +1007,159 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         return if (c.isEmpty()) listOf(part) else c
     }
 
-    /** 選択中の語だけ下線＋薄い背景でハイライトしてアプリ側に出す。 */
+    private fun currentSegmentSurface(i: Int): String {
+        if (i !in segCands.indices) return ""
+        return segCands[i].getOrNull(segSel[i])
+            ?: segReading.substring(segBounds[i], segBounds[i + 1])
+    }
+
+    private fun currentSegmentSurfaces(): List<String> =
+        segCands.indices.map { currentSegmentSurface(it) }
+
+    /** 編集対象の文節を指定インデックスへ切り替える（テキスト欄タップ用）。 */
+    private fun focusSegment(index: Int) {
+        if (!segMode || segCands.isEmpty()) return
+        val target = index.coerceIn(0, segCands.size - 1)
+        if (target == segActive) return
+        segActive = target
+        renderSegmentMode()
+    }
+
+    /**
+     * ライブ変換プレビュー表示中にテキスト欄を直接タップしたとき、
+     * 「変換」キーを押さずにタップした文節の訂正モードへ即座に入る。
+     */
+    private fun handleLiveSelectionTap(
+        oldSelStart: Int,
+        oldSelEnd: Int,
+        newSelStart: Int,
+        newSelEnd: Int,
+        candidatesStart: Int,
+        candidatesEnd: Int,
+    ) {
+        val targetReading = reading.toString()
+        val preview = livePreview ?: return
+        if (liveSegments.isEmpty() || liveSegmentsReading != targetReading) return
+        if (candidatesStart < 0 || candidatesEnd <= candidatesStart) return
+
+        val rel = newSelStart - candidatesStart
+        android.util.Log.d(
+            "NayutaSeg",
+            "liveTap old=$oldSelStart..$oldSelEnd new=$newSelStart..$newSelEnd " +
+                "cand=$candidatesStart..$candidatesEnd rel=$rel echo=$awaitingLiveSelectionEcho",
+        )
+        if (awaitingLiveSelectionEcho && rel == preview.length && newSelStart == newSelEnd) {
+            awaitingLiveSelectionEcho = false
+            return
+        }
+        awaitingLiveSelectionEcho = false
+
+        if (oldSelStart == newSelStart && oldSelEnd == newSelEnd) return
+        if (newSelStart !in candidatesStart..candidatesEnd) return
+
+        val liveSurfaces = liveSegments.map { sg ->
+            sg.candidates.firstOrNull() ?: targetReading.substring(
+                sg.start.coerceIn(0, targetReading.length),
+                sg.end.coerceIn(0, targetReading.length),
+            )
+        }
+        val targetIdx = segmentIndexForSurfaceOffset(
+            surfaces = liveSurfaces,
+            offset = rel,
+            includeTrailingEnd = true,
+        ) ?: return
+        enterSegmentModeFromSegments(
+            target = targetReading,
+            ctx = liveSegmentsContext,
+            segs = liveSegments,
+            focusIndex = targetIdx,
+        )
+    }
+
+    /**
+     * テキスト欄を直接タップしたときの選択変化から、未確定テキスト内の該当文節へ移動する。
+     */
+    private fun handleSegmentSelectionTap(
+        oldSelStart: Int,
+        oldSelEnd: Int,
+        newSelStart: Int,
+        newSelEnd: Int,
+        candidatesStart: Int,
+        candidatesEnd: Int,
+    ) {
+        if (candidatesStart < 0 || candidatesEnd <= candidatesStart) return
+        val surfaces = currentSegmentSurfaces()
+        val totalLen = surfaces.sumOf { it.length }
+        if (totalLen <= 0) return
+
+        val rel = newSelStart - candidatesStart
+        android.util.Log.d(
+            "NayutaSeg",
+            "segTap old=$oldSelStart..$oldSelEnd new=$newSelStart..$newSelEnd " +
+                "cand=$candidatesStart..$candidatesEnd rel=$rel echo=$awaitingSegmentSelectionEcho",
+        )
+        if (awaitingSegmentSelectionEcho && rel == totalLen && newSelStart == newSelEnd) {
+            awaitingSegmentSelectionEcho = false
+            return
+        }
+        awaitingSegmentSelectionEcho = false
+
+        if (oldSelStart == newSelStart && oldSelEnd == newSelEnd) return
+        if (newSelStart !in candidatesStart..candidatesEnd) return
+
+        val target = segmentIndexForSurfaceOffset(
+            surfaces = surfaces,
+            offset = rel,
+            includeTrailingEnd = true,
+        ) ?: return
+        if (target != segActive) {
+            focusSegment(target)
+        }
+    }
+
+    /** 選択中の語を青ハイライト＋下線、曖昧な他文節を薄いオレンジでハイライトして出力する。 */
     private fun renderSegmentMode() {
         val ic = currentInputConnection ?: return
         if (!segMode || segCands.isEmpty()) return
         val sb = SpannableStringBuilder()
         for (i in segCands.indices) {
-            val surface = segCands[i].getOrNull(segSel[i])
-                ?: segReading.substring(segBounds[i], segBounds[i + 1])
+            val surface = currentSegmentSurface(i)
+            val ambiguous = segAmbiguous.getOrElse(i) { false }
             val start = sb.length
             sb.append(surface)
-            if (i == segActive && sb.length > start) {
-                sb.setSpan(
-                    BackgroundColorSpan(0x330B57D0),
-                    start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
-                )
-                sb.setSpan(UnderlineSpan(), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            if (sb.length > start) {
+                when {
+                    i == segActive -> {
+                        sb.setSpan(
+                            BackgroundColorSpan(0x330B57D0),
+                            start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                        )
+                        sb.setSpan(UnderlineSpan(), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    }
+
+                    ambiguous -> {
+                        sb.setSpan(
+                            BackgroundColorSpan(0x26D96500),
+                            start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                        )
+                    }
+                }
             }
         }
+        awaitingSegmentSelectionEcho = true
         ic.setComposingText(sb, 1)
         val cur = segCands[segActive]
         candidateView?.submit(cur, segSel[segActive].coerceIn(0, cur.size - 1))
         updateTopBar()
     }
 
-    /** 選択中の語の長さ（区切り）を 1 文字単位で変える。 */
+    /**
+     * 選択中の語の長さ（区切り）を 1 文字単位で変える。
+     *
+     * 区切りを変えた直後は `i` と直後を即座に仮反映して体感を保ちつつ、
+     * バックグラウンドで `i + 1` 以降の残りの読みを文脈付きで再変換（末尾リスプリット）し、
+     * 後ろの文字が連鎖して崩れるのを防ぐ。
+     */
     private fun adjustSegmentBoundary(left: Boolean) {
         android.util.Log.d("NayutaSeg", "adjust left=$left segMode=$segMode active=$segActive")
         if (!segMode || segCands.isEmpty()) return
@@ -943,28 +1180,114 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
                 if (i + 1 < segCands.size) refreshSegment(i + 1)
                 segTouched[i] = true
                 renderSegmentMode()
+                resplitSuffixAfter(i)
             } else if (i > 0) {
-                segActive = i - 1
-                renderSegmentMode()
+                focusSegment(i - 1)
             }
         } else {
             if (segBounds[i + 1] < segReading.length) {
                 segBounds[i + 1] += 1
+                // 飲み込まれた後続の空文節を先に詰める
+                while (i + 1 < segCands.size && segBounds[i + 2] <= segBounds[i + 1]) {
+                    removeSegmentAt(i + 1)
+                }
                 refreshSegment(i)
                 if (i + 1 < segCands.size) refreshSegment(i + 1)
                 segTouched[i] = true
-                // 次の語が空になったら詰める
-                if (i + 1 < segCands.size && segBounds[i + 2] == segBounds[i + 1]) {
-                    segBounds.removeAt(i + 1)
-                    segCands.removeAt(i + 1)
-                    segSel.removeAt(i + 1)
-                    segTouched.removeAt(i + 1)
-                    segAmbiguous.removeAt(i + 1)
-                    segAmbiguityScores.removeAt(i + 1)
-                }
                 renderSegmentMode()
+                resplitSuffixAfter(i)
             } else if (i < segCands.size - 1) {
-                segActive = i + 1
+                focusSegment(i + 1)
+            }
+        }
+    }
+
+    private fun removeSegmentAt(index: Int) {
+        if (index !in segCands.indices) return
+        segBounds.removeAt(index)
+        segCands.removeAt(index)
+        segSel.removeAt(index)
+        segTouched.removeAt(index)
+        segAmbiguous.removeAt(index)
+        segAmbiguityScores.removeAt(index)
+    }
+
+    /**
+     * [prefixIndex] までの文節を固定したまま、その後ろの読みを文脈付きで再変換する。
+     *
+     * 区切り調整を連打しても [segGeneration] で古い結果を捨てるため、
+     * 最後の区切り位置に対する結果だけが反映される。
+     */
+    private fun resplitSuffixAfter(prefixIndex: Int) {
+        if (!segMode || prefixIndex !in segCands.indices) return
+        val tailStart = segBounds.getOrNull(prefixIndex + 1) ?: return
+        val targetReading = segReading
+        if (tailStart >= targetReading.length) {
+            segGeneration++
+            segResplitTailIndex = -1
+            return
+        }
+        val engine = converter ?: return
+        val executor = convertExecutor ?: return
+        val gen = ++segGeneration
+        segResplitTailIndex = prefixIndex + 1
+
+        val suffixReading = targetReading.substring(tailStart)
+        val prefixSurfaces = (0..prefixIndex).map { currentSegmentSurface(it) }
+        val prefixContext = buildPrefixContext(
+            baseContext = segBaseContext,
+            prefixSurfaces = prefixSurfaces,
+            maxLength = CONTEXT_MAX_LENGTH,
+        )
+
+        executor.execute {
+            val tailSegs = try {
+                engine.segments(suffixReading, prefixContext)
+            } catch (e: Exception) {
+                android.util.Log.e("NayutaSeg", "resplit suffix failed: $suffixReading", e)
+                emptyList()
+            }
+            uiHandler.post {
+                if (gen != segGeneration) return@post
+                if (!segMode || segReading != targetReading) return@post
+                if (prefixIndex !in segCands.indices) return@post
+                if (segBounds.getOrNull(prefixIndex + 1) != tailStart) return@post
+
+                val entries = normalizeTailSegments(
+                    fullReading = targetReading,
+                    tailStart = tailStart,
+                    tailSegments = tailSegs,
+                    fallbackCandidates = { part ->
+                        val c = converter?.candidatesFor(part).orEmpty()
+                        if (c.isEmpty()) listOf(part) else c
+                    },
+                )
+                if (entries.isEmpty()) {
+                    segResplitTailIndex = -1
+                    return@post
+                }
+
+                val tailIndex = prefixIndex + 1
+                while (segCands.size > tailIndex) {
+                    segCands.removeAt(segCands.lastIndex)
+                    segSel.removeAt(segSel.lastIndex)
+                    segTouched.removeAt(segTouched.lastIndex)
+                    segAmbiguous.removeAt(segAmbiguous.lastIndex)
+                    segAmbiguityScores.removeAt(segAmbiguityScores.lastIndex)
+                }
+                while (segBounds.size > tailIndex + 1) {
+                    segBounds.removeAt(segBounds.lastIndex)
+                }
+                for (entry in entries) {
+                    segBounds.add(entry.end)
+                    segCands.add(entry.candidates)
+                    segSel.add(entry.selected)
+                    segTouched.add(entry.touched)
+                    segAmbiguous.add(entry.ambiguous)
+                    segAmbiguityScores.add(entry.ambiguityScore)
+                }
+                segResplitTailIndex = -1
+                segActive = segActive.coerceIn(0, segCands.lastIndex)
                 renderSegmentMode()
             }
         }
@@ -974,8 +1297,13 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         if (segCands.isEmpty()) return
         val cur = segCands[segActive]
         if (cur.size > 1) {
+            if (segResplitTailIndex in 0..segActive) {
+                segGeneration++
+                segResplitTailIndex = -1
+            }
             segSel[segActive] = (segSel[segActive] + 1) % cur.size
             segTouched[segActive] = true
+            setSegmentAmbiguity(segActive, false, Float.NEGATIVE_INFINITY)
         }
         renderSegmentMode()
     }
@@ -997,31 +1325,10 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         segAmbiguityScores[i] = score
     }
 
-    /**
-     * 確定して次の語へ。最後の語なら全体を確定する。
-     *
-     * ベータ機能（曖昧な語だけ巡回）がオンのときは、自信のある語を飛ばして
-     * 次の曖昧な語へ進み、もう後ろに曖昧な語が無ければそのまま全文確定する。
-     */
-    private fun confirmSegment() {
-        if (!segMode || segCands.isEmpty()) return
-        val next = nextSegmentIndex(
-            segActive,
-            segAmbiguous,
-            NayutaSettings.ambiguousFocusBetaEnabled,
-        )
-        if (next != null) {
-            segActive = next.coerceIn(0, segCands.size - 1)
-            renderSegmentMode()
-        } else {
-            commitSegments()
-        }
-    }
-
     private fun commitSegments() {
         val ic = currentInputConnection
-        // 確定すると文脈が変わるので、確定前の文脈を控えておく
-        val ctx = contextBeforeCursor()
+        // 変換開始前に控えた確定済み文脈をオンライン学習へ渡す
+        val ctx = segBaseContext
         val snapshot = segCands.indices.map { i ->
             Triple(
                 segReading.substring(segBounds[i], segBounds[i + 1]),
@@ -1065,6 +1372,9 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
 
     private fun exitSegmentMode() {
         segMode = false
+        segBaseContext = ""
+        segResplitTailIndex = -1
+        awaitingSegmentSelectionEcho = false
         segCands.clear(); segBounds.clear(); segSel.clear(); segTouched.clear()
         segAmbiguous.clear(); segAmbiguityScores.clear()
         segActive = 0
@@ -1203,7 +1513,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
      */
     private fun startConversion() {
         cancelLiveConversion()
-        livePreview = null
+        clearLivePreview()
         val target = reading.toString()
         if (target.isEmpty()) return
 
@@ -1246,14 +1556,19 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
             updateEnglishPredictions()
             return
         }
-        // 単語モード: 候補をタップしたら、その語を選んで次の語へ進む
+        // 単語モード: 候補をタップしたらその語の表記だけ差し替え、勝手に全文確定はしない
         if (segMode) {
             if (segCands.isEmpty()) return
             val cur = segCands[segActive]
             if (cur.isEmpty()) return
+            if (segResplitTailIndex in 0..segActive) {
+                segGeneration++
+                segResplitTailIndex = -1
+            }
             segSel[segActive] = index.coerceIn(0, cur.size - 1)
             segTouched[segActive] = true
-            confirmSegment()
+            setSegmentAmbiguity(segActive, false, Float.NEGATIVE_INFINITY)
+            renderSegmentMode()
             return
         }
         if (state != ComposingState.CONVERTING) return
@@ -1264,6 +1579,10 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
 
     /** 選択中の候補（未変換なら読み）を確定する。 */
     private fun commitCurrent() {
+        if (segMode) {
+            commitSegments()
+            return
+        }
         val ic = currentInputConnection
         val text = candidates.getOrNull(selectedIndex) ?: livePreview ?: reading.toString()
         if (ic != null && text.isNotEmpty()) {
@@ -1304,6 +1623,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
 
             ComposingState.COMPOSING -> {
                 val text = livePreview ?: reading.toString()
+                if (livePreview != null) awaitingLiveSelectionEcho = true
                 ic?.setComposingText(text, 1)
                 // 読みの途中にカーソルがあるときは、その位置に戻す
                 if (livePreview == null) placeComposingCursor(ic, text.length, cursor)
@@ -1343,7 +1663,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         segGeneration++
         exitSegmentMode()
         cancelLiveConversion()
-        livePreview = null
+        clearLivePreview()
         reading.setLength(0)
         cursor = 0
         candidates = emptyList()
@@ -1495,6 +1815,11 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
 
     /** 直前の 1 文字を [transform] で置き換える。変化しなければ何もしない。 */
     private fun transformPrevious(transform: (Char) -> Char?) {
+        if (segMode) {
+            commitSegments()
+            transformCommitted(transform)
+            return
+        }
         when (state) {
             ComposingState.COMPOSING -> {
                 if (reading.isEmpty() || cursor == 0) return
@@ -1503,7 +1828,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
                 reading.setCharAt(index, next)
                 candidates = emptyList()
                 selectedIndex = 0
-                livePreview = null
+                clearLivePreview()
                 render()
                 scheduleLiveConversion()
             }
@@ -1575,6 +1900,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         "reading" to reading.toString(),
         "cursor" to cursor,
         "livePreview" to livePreview,
+        "liveSegmentCount" to liveSegments.size,
         "candidates" to candidates,
         "selected" to selectedIndex,
         "mode" to mode.name,
@@ -1585,6 +1911,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
             "active" to segMode,
             "reading" to segReading,
             "bounds" to segBounds.toList(),
+            "surfaces" to currentSegmentSurfaces(),
             "candidates" to segCands.map { it.toList() },
             "selected" to segSel.toList(),
             "touched" to segTouched.toList(),
@@ -1592,6 +1919,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
             "ambiguityScores" to segAmbiguityScores.toList(),
             "beta" to NayutaSettings.ambiguousFocusBetaEnabled,
             "index" to segActive,
+            "resplitting" to (segResplitTailIndex >= 0),
         ),
         "editor" to debugEditorState(),
     )
@@ -1618,6 +1946,46 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
     }
 
     internal fun debugSelectCandidate(index: Int) = selectCandidate(index)
+
+    internal fun debugFocusSegment(index: Int) = focusSegment(index)
+
+    internal fun debugCommitSegments() = commitSegments()
+
+    /**
+     * 未確定テキスト内の相対オフセットをタップした動きを再現する（デバッグ・テスト用）。
+     *
+     * ライブ変換プレビュー中でも、すでに単語モードに入っていても、
+     * 実際の `onUpdateSelection` と同じ判定経路を通して該当文節へ入る。
+     */
+    internal fun debugTapComposingOffset(offset: Int) {
+        val ic = currentInputConnection ?: return
+        val text = if (segMode) {
+            currentSegmentSurfaces().joinToString("")
+        } else {
+            livePreview ?: return
+        }
+        val len = text.length
+        if (len <= 0) return
+        val safeOffset = offset.coerceIn(0, len)
+        val extracted = ic.getExtractedText(ExtractedTextRequest(), 0)
+        val candEnd = if (extracted != null) {
+            extracted.startOffset + extracted.selectionEnd
+        } else {
+            len
+        }
+        val candStart = (candEnd - len).coerceAtLeast(0)
+        val absPos = candStart + safeOffset
+        awaitingLiveSelectionEcho = false
+        awaitingSegmentSelectionEcho = false
+        onUpdateSelection(
+            oldSelStart = candEnd,
+            oldSelEnd = candEnd,
+            newSelStart = absPos,
+            newSelEnd = absPos,
+            candidatesStart = candStart,
+            candidatesEnd = candEnd,
+        )
+    }
 
     internal fun debugCommit() = commitCurrent()
 
