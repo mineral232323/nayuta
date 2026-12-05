@@ -2048,7 +2048,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         } catch (e: Exception) {
             0
         }
-        // 入力欄の端までをまとめて消す（カーソル位置より前後を十分大きく指定する）
+        // 入力欄の端までをまとめて消す（カーソルの前後に十分大きな長さを指定する）
         ic.deleteSurroundingText(len + 256, len + 256)
     }
 
