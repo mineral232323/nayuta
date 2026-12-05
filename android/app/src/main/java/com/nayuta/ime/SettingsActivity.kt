@@ -521,7 +521,7 @@ class SettingsActivity : AppCompatActivity() {
                 addView(ui.divider())
                 addView(
                     ui.switchRow(
-                        "変換時に曖昧な語へ自動でフォーカス（ベータ）",
+                        "変換時に曖昧な語へ自動でフォーカス",
                         NayutaSettings.ambiguousFocusBetaEnabled,
                     ) { on -> NayutaSettings.ambiguousFocusBetaEnabled = on },
                 )
