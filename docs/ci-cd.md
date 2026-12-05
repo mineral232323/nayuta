@@ -77,6 +77,13 @@ Required reviewers が設定済みで、**承認されるまでジョブは開�
 2. master にマージする（PR 経由でも直接 push でもよい）
 3. master push で `release.yml` が走り、`v0.2.6-pre` の pre-release が自動作成され `nayuta-v0.2.6-release.apk` が添付される
 
+> **番号を上げ忘れると配布物が届かない**
+>
+> `release.yml` は同じ `versionName` なら既存タグの APK を `--clobber` で差し替えるだけなので、
+> 番号を上げないまま修正をマージしても、既にその版を入れている端末からは「最新です」に見える。
+> 端末側は APK の SHA-256 でも比較する（[in-app-update.md](in-app-update.md) の 1.1 節）が、
+> 一度その仕組みの入った版を入れていないと働かないため、**修正を配るときは必ず番号も上げる**。
+
 ## ローカル手順との対応
 
 | CI のステップ | ローカルで同じことをするには |
