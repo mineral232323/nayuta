@@ -378,22 +378,39 @@ class DebugApi(private val context: Context) {
     }
 
     private fun segment(args: Json.Obj): Json.Obj {
+        val service = service()
+        val tapOffset = args.int("tap_offset")
+        if (tapOffset != null) {
+            MainThread.run { service.debugTapComposingOffset(tapOffset) }
+            return json("action" to json("tap_offset" to tapOffset), "state" to stateJson())
+        }
         val state = stateJson()
         if (state.at("ime.segment.active")?.asBool() != true) {
             throw DebugToolException(
                 "単語ごとの変換モードではありません",
                 code = "not_segment_mode",
-                hint = "先に変換キー（press CONVERT / flick 変換）を押してください",
+                hint = "先に変換キー（press CONVERT / flick 変換）を押すか tap_offset を使ってください",
             )
         }
+        val index = args.int("index")
+        if (index != null) {
+            MainThread.run { service.debugFocusSegment(index) }
+            return json("action" to json("segment_index" to index), "state" to stateJson())
+        }
+        val action = args.string("action")?.lowercase()
+        if (action == "commit") {
+            MainThread.run { service.debugCommitSegments() }
+            return json("action" to json("segment_action" to "commit"), "state" to stateJson())
+        }
         val direction = args.string("direction")?.lowercase()
-            ?: throw DebugToolException("direction がありません", code = "bad_argument")
+            ?: throw DebugToolException("direction / index / tap_offset / action のいずれかが必要です", code = "bad_argument")
         val flick = when (direction) {
             "left", "◀" -> FlickDirection.LEFT
             "right", "▶" -> FlickDirection.RIGHT
-            else -> throw DebugToolException("direction は left / right", code = "bad_argument")
+            "up", "▲" -> FlickDirection.UP
+            "down", "▼" -> FlickDirection.DOWN
+            else -> throw DebugToolException("direction は left / right / up / down", code = "bad_argument")
         }
-        val service = service()
         MainThread.run { service.onCursorMove(flick) }
         return json("action" to json("segment" to direction), "state" to stateJson())
     }
@@ -459,6 +476,9 @@ class DebugApi(private val context: Context) {
                 "english" -> NayutaSettings.englishEnabled = value.asBool()
                     ?: throw DebugToolException("english は真偽値", code = "bad_argument")
 
+                "ambiguous_focus_beta" ->
+                    NayutaSettings.ambiguousFocusBetaEnabled = boolSetting(key, value)
+
                 "key_height" -> NayutaSettings.keyHeightIndex = value.asInt()
                     ?: throw DebugToolException("key_height は数値", code = "bad_argument")
 
@@ -508,6 +528,10 @@ class DebugApi(private val context: Context) {
                 "alphabet_layout" -> NayutaSettings.alphabetLayoutMode = value.asInt()
                     ?: throw DebugToolException("alphabet_layout は数値", code = "bad_argument")
 
+                // 初回起動チュートリアルの完了フラグ（UI テストで出し分けるため）。
+                "onboarding_completed" ->
+                    NayutaSettings.onboardingCompleted = boolSetting(key, value)
+
                 else -> throw DebugToolException("unknown setting: $key", code = "bad_argument")
             }
         }
@@ -520,6 +544,7 @@ class DebugApi(private val context: Context) {
     private fun settingsJson(): Json.Obj = json(
         "live_delay_ms" to NayutaSettings.liveDelayMs,
         "english" to NayutaSettings.englishEnabled,
+        "ambiguous_focus_beta" to NayutaSettings.ambiguousFocusBetaEnabled,
         "key_height" to NayutaSettings.keyHeightIndex,
         "vibrate" to NayutaSettings.vibrate,
         "theme" to NayutaSettings.themeMode,
@@ -535,6 +560,7 @@ class DebugApi(private val context: Context) {
         "alphabet_toolbar" to NayutaSettings.alphabetToolbarEnabled,
         "auto_switch_input_type" to NayutaSettings.autoSwitchInputTypeEnabled,
         "alphabet_layout" to NayutaSettings.alphabetLayoutMode,
+        "onboarding_completed" to NayutaSettings.onboardingCompleted,
     )
 
     private fun wait(args: Json.Obj): Json.Obj {

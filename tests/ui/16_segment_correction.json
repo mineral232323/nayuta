@@ -1,0 +1,30 @@
+{
+  "name": "誤変換訂正（ライブ変換タップ訂正・勝手に確定しない・区切り再変換）",
+  "description": "変換を押す前のライブ変換プレビューを直接タップして訂正モードへ入れ、候補選択後も全文確定されず、別文節タップ・区切り変更後の末尾再変換・明示確定が通ること。",
+  "steps": [
+    {"set": {"live_delay_ms": 300, "ambiguous_focus_beta": true}},
+    {"clear": true},
+    {"press": "KANA_TOGGLE"},
+    {"set_reading": "あしたのてんきははれです"},
+    {"wait": {"until": {"live": {"not": null}, "ime.liveSegmentCount": {"gte": 3}}, "timeout_ms": 30000}},
+
+    {"segment": {"tap_offset": 0}},
+    {"expect": {"segment_active": true, "segment_index": 0, "segment_count": {"gte": 3}}},
+
+    {"select": 0},
+    {"expect": {"segment_active": true, "state": "COMPOSING"}},
+
+    {"segment": {"tap_offset": 8}},
+    {"expect": {"segment_active": true, "segment_index": {"gte": 1}}},
+
+    {"segment": {"index": 0}},
+    {"segment": {"direction": "right"}},
+    {"wait": {"until": {"segment_active": true, "segment_resplitting": false}, "timeout_ms": 15000}},
+    {"expect": {"segment_active": true, "segment_count": {"gte": 1}}},
+
+    {"press": "ENTER"},
+    {"expect": {"segment_active": false, "state": "IDLE"}},
+
+    {"set": {"live_delay_ms": 500, "ambiguous_focus_beta": false}}
+  ]
+}
