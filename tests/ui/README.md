@@ -47,7 +47,7 @@ JSON 1 ファイル = 1 ケース。実機のキーボードを**本物のタッ
 | `candidates` / `candidate0` / `candidate_count` / `selected` | 変換候補 |
 | `cursor` | 読みの中のカーソル位置 |
 | `segment_count` / `segment_active` | 単語ごとの変換 |
-| `editor_text` / `editor_contains` | アプリ側の入力欄 |
+| `editor_text` / `editor_contains` / `editor_not_contains` | アプリ側の入力欄 |
 
 比較演算子も使える: `{"reading_length": {"gt": 0, "lt": 10}}`、
 `{"state": {"not": "IDLE"}}`、`{"editor_text": {"contains": "こんにちは"}}`。
@@ -56,5 +56,6 @@ JSON 1 ファイル = 1 ケース。実機のキーボードを**本物のタッ
 
 - ケースは端末の設定を変更する（`live_delay_ms` など）。デバッグ用端末で実行する。
 - `editor_text` はアプリの入力欄の内容なので、ケースをまたぐと蓄積する。
-  基本は `reading` を見て、エディタは `editor_contains` で確認する。
+  基本は `reading` を見て、エディタは `editor_contains` / `editor_not_contains` で確認する。
+  消えたことを見たいとき（例: 最後の 1 文字の削除）は `editor_not_contains` を使う。
 - 変換候補の中身は辞書・モデルに依存する。個数や「空でない」で見るのが安全。
