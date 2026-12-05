@@ -102,8 +102,10 @@ object SettingsNavigation {
 
     /** 例: 「QWERTY ・ 予測候補オン」 */
     fun alphabetSummary(alphabetLayoutMode: Int, englishPrediction: Boolean): String =
-        "${ALPHABET_LAYOUT_LABELS[if (alphabetLayoutMode == 0) 0 else 1]} ・ " +
-            "予測候補${onOff(englishPrediction)}"
+        "${ALPHABET_LAYOUT_LABELS[alphabetLayoutMode.coerceIn(
+            0,
+            ALPHABET_LAYOUT_LABELS.size - 1,
+        )]} ・ 予測候補${onOff(englishPrediction)}"
 
     /** 例: 「ユーザー辞書 12 語 ・ 学習 34 回」 */
     fun dataSummary(userDictSize: Int, learnerUpdates: Int): String =
@@ -157,8 +159,8 @@ object SettingsNavigation {
     /** 外観。 */
     val THEME_LABELS = listOf("システム", "ライト", "ダーク")
 
-    /** 英字キーボードの配列。 */
-    val ALPHABET_LAYOUT_LABELS = listOf("QWERTY", "12キー")
+    /** 英字キーボードの配列（保存値の並び。0=QWERTY / 1=12キー / 2=Dvorak）。 */
+    val ALPHABET_LAYOUT_LABELS = listOf("QWERTY", "12キー", "Dvorak")
 
     /** ライブ変換の待ち時間（0 はオフ）。 */
     private fun liveDelayLabel(ms: Int): String = when (ms) {

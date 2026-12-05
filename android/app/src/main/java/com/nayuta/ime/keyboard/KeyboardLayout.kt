@@ -18,6 +18,20 @@ enum class FlickDirection {
     DOWN,
 }
 
+/**
+ * 英字キーボードの配列。
+ *
+ * - [QWERTY]: 一般的な QWERTY（既定）
+ * - [DVORAK]: ホームポジション重視の Dvorak。QWERTY と同じ 4 段＋数字行の形で、
+ *   英字の並びだけを差し替える
+ * - [TWELVE_KEY]: 片手打ち向けの 12 キーフリック英字
+ */
+enum class AlphabetArrangement {
+    QWERTY,
+    DVORAK,
+    TWELVE_KEY,
+}
+
 /** キーボードの入力方式。 */
 enum class InputBehavior {
     /** 12 キーフリック入力（かな・数字テンキー・英字 12 キー）。 */

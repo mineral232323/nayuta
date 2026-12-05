@@ -26,6 +26,7 @@ import com.nayuta.ime.converter.dict.initialSegmentIndex
 import com.nayuta.ime.converter.dict.normalizeTailSegments
 import com.nayuta.ime.converter.dict.segmentIndexForSurfaceOffset
 import com.nayuta.ime.converter.english.EnglishWordPredictor
+import com.nayuta.ime.keyboard.AlphabetArrangement
 import com.nayuta.ime.keyboard.AlphabetInputController
 import com.nayuta.ime.keyboard.AlphabetSettingsSnapshot
 import com.nayuta.ime.keyboard.AlphabetToolbarView
@@ -673,7 +674,11 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
                 candidates = emptyList()
                 selectedIndex = 0
                 clearLivePreview()
-                state = if (reading.isEmpty()) ComposingState.IDLE else ComposingState.COMPOSING
+                if (reading.isEmpty()) {
+                    endComposingWithEmpty()
+                    return
+                }
+                state = ComposingState.COMPOSING
                 render()
                 scheduleLiveConversion()
             }
@@ -685,11 +690,8 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
                 }
                 clearLivePreview()
                 if (reading.isEmpty()) {
-                    cursor = 0
-                    candidates = emptyList()
-                    selectedIndex = 0
-                    state = ComposingState.IDLE
-                    cancelLiveConversion()
+                    endComposingWithEmpty()
+                    return
                 }
                 render()
                 scheduleLiveConversion()
@@ -1383,16 +1385,23 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
     /**
      * 現在のモードに応じたレイアウト。
      *
-     * 英字・記号は Shift 状態・数字行・入力欄の用途・12 キー設定を反映する
-     * （かな・数字テンキーは従来のフリック配列のまま）。
+     * 英字・記号は Shift 状態・数字行・入力欄の用途・英字配列の設定（QWERTY / Dvorak /
+     * 12 キーフリック）を反映する（かな・数字テンキーは従来のフリック配列のまま）。
      */
     private fun layoutFor(mode: KeyboardMode): KeyboardLayout = KeyboardLayouts.forMode(
         mode = mode,
         shiftState = alphabetController.shiftState,
         numberRow = NayutaSettings.numberRowEnabled,
         editorContext = alphabetController.editorContext,
-        use12KeyAlphabet = NayutaSettings.alphabetLayoutMode == 1,
+        arrangement = alphabetArrangement(),
     )
+
+    /** 設定値から英字配列を決める。 */
+    private fun alphabetArrangement(): AlphabetArrangement = when (NayutaSettings.alphabetLayoutMode) {
+        NayutaSettings.ALPHABET_LAYOUT_TWELVE_KEY -> AlphabetArrangement.TWELVE_KEY
+        NayutaSettings.ALPHABET_LAYOUT_DVORAK -> AlphabetArrangement.DVORAK
+        else -> AlphabetArrangement.QWERTY
+    }
 
     /** 現在のモード・Shift 状態でキーボードを作り直す。 */
     private fun refreshKeyboardLayout() {
@@ -1656,6 +1665,34 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         val absolute = (start + pos).coerceIn(start, start + textLength)
         ic.setSelection(absolute, absolute)
         android.util.Log.d("NayutaCursor", "len=$textLength pos=$pos start=$start abs=$absolute")
+    }
+
+    /**
+     * 未確定テキストをエディタから取り除く（確定させずに消す）。
+     *
+     * `finishComposingText()` だけでは未確定だった文字が「確定」として残るため、
+     * 空の未確定テキストを書いてから終了する。1 文字だけ入力して ⌫ を押すと
+     * 「確定 → もう一度押して削除」の 2 段階になっていた不具合（issue #28）の修正。
+     */
+    private fun clearComposingText() {
+        val ic = currentInputConnection ?: return
+        ic.setComposingText("", 1)
+        ic.finishComposingText()
+    }
+
+    /**
+     * 読みが空になったときの後始末。状態を IDLE に戻し、エディタ側にも
+     * 未確定文字を残さない（[clearComposingText]）。
+     */
+    private fun endComposingWithEmpty() {
+        cursor = 0
+        candidates = emptyList()
+        selectedIndex = 0
+        state = ComposingState.IDLE
+        cancelLiveConversion()
+        clearComposingText()
+        candidateView?.clear()
+        updateTopBar()
     }
 
     private fun resetComposing(finishComposing: Boolean) {
@@ -1996,11 +2033,28 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
      * 使えない。空の composing text を書いてから finish することで、エディタ側にも
      * 読みを残さずに消す。
      */
-    internal fun debugClear() {
-        val ic = currentInputConnection
+    /**
+     * エディタの全テキストを消す（デバッグ・テスト用）。
+     *
+     * `debugClear` は未確定の読みだけを捨てるため、ケースをまたいだ入力欄の
+     * 残りは消えない。「消えたこと」を検証するケースが前のケースの文字を
+     * 拾って誤判定しないよう、こちらで入力欄そのものを空にする。
+     */
+    internal fun debugClearEditor() {
+        val ic = currentInputConnection ?: return
         resetComposing(finishComposing = false)
-        ic?.setComposingText("", 1)
-        ic?.finishComposingText()
+        val len = try {
+            ic.getExtractedText(android.view.inputmethod.ExtractedTextRequest(), 0)?.text?.length ?: 0
+        } catch (e: Exception) {
+            0
+        }
+        // 入力欄の端までをまとめて消す（カーソルの前後に十分大きな長さを指定する）
+        ic.deleteSurroundingText(len + 256, len + 256)
+    }
+
+    internal fun debugClear() {
+        resetComposing(finishComposing = false)
+        clearComposingText()
     }
 
     /** 候補ストリップを出す変換（通常の「変換」キーは単語モードに入るため別）。 */

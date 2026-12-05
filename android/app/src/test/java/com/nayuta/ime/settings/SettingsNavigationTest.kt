@@ -158,6 +158,15 @@ class SettingsNavigationTest {
             "12キー ・ 予測候補オフ",
             SettingsNavigation.alphabetSummary(alphabetLayoutMode = 1, englishPrediction = false),
         )
+        assertEquals(
+            "Dvorak ・ 予測候補オン",
+            SettingsNavigation.alphabetSummary(alphabetLayoutMode = 2, englishPrediction = true),
+        )
+        // 範囲外は端に丸める（保存値が壊れていても落ちない）
+        assertEquals(
+            "Dvorak ・ 予測候補オン",
+            SettingsNavigation.alphabetSummary(alphabetLayoutMode = 9, englishPrediction = true),
+        )
     }
 
     @Test

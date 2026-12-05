@@ -5,6 +5,7 @@
     {
       "set": {
         "live_delay_ms": 0,
+        "alphabet_layout": 0,
         "auto_capitalize": false,
         "double_space_period": true,
         "space_swipe_cursor": true,

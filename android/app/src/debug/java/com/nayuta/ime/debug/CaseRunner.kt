@@ -135,6 +135,7 @@ class CaseRunner(private val execute: (String, Json.Obj) -> Json.Obj) {
         if (step.bool("reset") == true) return Action("clear", json())
         if (step.bool("commit") == true) return Action("commit", json())
         if (step.bool("clear") == true) return Action("clear", json())
+        if (step.bool("clear_editor") == true) return Action("clear_editor", json())
         if (step.bool("open_editor") == true) return Action("open_editor", json())
         return null
     }
@@ -171,10 +172,15 @@ class CaseRunner(private val execute: (String, Json.Obj) -> Json.Obj) {
         fun evaluate(expect: Json.Obj, state: Json.Obj): List<Failure> {
             val failures = ArrayList<Failure>()
             for ((field, expected) in expect.fields) {
-                if (field == "editor_contains") {
+                if (field == "editor_contains" || field == "editor_not_contains") {
                     val actualText = actualValue("editor_text", state)?.asString() ?: ""
                     val want = expected.asString() ?: ""
-                    if (!actualText.contains(want)) {
+                    val ok = if (field == "editor_contains") {
+                        actualText.contains(want)
+                    } else {
+                        !actualText.contains(want)
+                    }
+                    if (!ok) {
                         failures += Failure(0, "", field, expected, Json.Str(actualText))
                     }
                     continue

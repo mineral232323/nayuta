@@ -98,6 +98,45 @@ class CaseRunnerTest {
     }
 
     @Test
+    fun `editor_not_contains は消えたことを検証する`() {
+        val state = json(
+            "ime" to json("editor" to json("text" to "こんにちは")),
+        )
+        val runner = CaseRunner { _, _ -> json("state" to state) }
+        val pass = runner.run(
+            JsonParser.parse(
+                """{"steps":[{"wait":0},{"expect":{"editor_not_contains":"さようなら"}}]}""",
+            ) as Json.Obj,
+        )
+        assertTrue(pass.encode(), pass.bool("passed")!!)
+
+        val fail = runner.run(
+            JsonParser.parse(
+                """{"steps":[{"wait":0},{"expect":{"editor_not_contains":"んに"}}]}""",
+            ) as Json.Obj,
+        )
+        assertFalse(fail.bool("passed")!!)
+        assertEquals("editor_not_contains", fail.arr("failures")!!.items.single().string("field"))
+    }
+
+    @Test
+    fun `clear_editor は入力欄を消すツールを呼ぶ`() {
+        val calls = mutableListOf<String>()
+        val runner = CaseRunner { tool, _ ->
+            calls += tool
+            json("state" to emptyState())
+        }
+        val case = JsonParser.parse(
+            """{"steps":[{"clear_editor":true},{"clear":true}]}""",
+        ) as Json.Obj
+
+        val result = runner.run(case)
+        assertTrue(result.encode(), result.bool("passed")!!)
+        // `clear`（未確定の破棄）とは別のツールで、入力欄そのものを消す
+        assertEquals(listOf("clear_editor", "clear"), calls)
+    }
+
+    @Test
     fun `tool error stops the case`() {
         var calls = 0
         val runner = CaseRunner { _, _ ->

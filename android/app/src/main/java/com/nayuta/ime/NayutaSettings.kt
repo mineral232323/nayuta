@@ -59,7 +59,36 @@ object NayutaSettings {
     const val DEFAULT_ENGLISH_PREDICTION = true
     const val DEFAULT_ALPHABET_TOOLBAR = true
     const val DEFAULT_AUTO_SWITCH_INPUT_TYPE = true
-    const val DEFAULT_ALPHABET_LAYOUT = 0 // 0=QWERTY / 1=12 キーフリック英字
+    const val DEFAULT_ALPHABET_LAYOUT = 0 // 0=QWERTY / 1=12 キーフリック英字 / 2=Dvorak
+
+    /** 英字キーボードの配列の保存値（[alphabetLayoutMode] に入る値）。 */
+    const val ALPHABET_LAYOUT_QWERTY = 0
+    const val ALPHABET_LAYOUT_TWELVE_KEY = 1
+    const val ALPHABET_LAYOUT_DVORAK = 2
+
+    private const val ALPHABET_LAYOUT_MAX = ALPHABET_LAYOUT_DVORAK
+
+    /**
+     * 英字キーボード配列の設定画面での並び（保存値ではなく表示順）。
+     *
+     * 保存値は [alphabetLayoutMode]（[ALPHABET_LAYOUT_QWERTY] 等）。
+     */
+    val ALPHABET_LAYOUT_LABELS = listOf("QWERTY", "Dvorak", "12キーフリック")
+
+    /** 設定画面の並び順 → 保存値。設定画面と保存値の対応を 1 箇所に持つ。 */
+    private val ALPHABET_LAYOUT_ORDER = intArrayOf(
+        ALPHABET_LAYOUT_QWERTY,
+        ALPHABET_LAYOUT_DVORAK,
+        ALPHABET_LAYOUT_TWELVE_KEY,
+    )
+
+    /** 保存値 → 設定画面の並び順。 */
+    fun alphabetLayoutIndex(mode: Int): Int =
+        ALPHABET_LAYOUT_ORDER.indexOf(mode).let { if (it < 0) 0 else it }
+
+    /** 設定画面の並び順 → 保存値。 */
+    fun alphabetLayoutModeOf(index: Int): Int =
+        ALPHABET_LAYOUT_ORDER.getOrElse(index) { ALPHABET_LAYOUT_QWERTY }
 
     /** ライブ変換の待ち時間の選択肢（0 はオフ）。 */
     val LIVE_DELAY_OPTIONS = intArrayOf(0, 300, 500, 800, 1000)
@@ -228,9 +257,11 @@ object NayutaSettings {
             ?: DEFAULT_AUTO_SWITCH_INPUT_TYPE
         set(value) = p()?.edit()?.putBoolean(KEY_AUTO_SWITCH_INPUT_TYPE, value)?.apply() ?: Unit
 
-    /** 英字キーボードの配列（0=QWERTY / 1=12 キーフリック英字）。 */
+    /** 英字キーボードの配列（0=QWERTY / 1=12 キーフリック英字 / 2=Dvorak）。 */
     var alphabetLayoutMode: Int
         get() = (p()?.getInt(KEY_ALPHABET_LAYOUT, DEFAULT_ALPHABET_LAYOUT)
-            ?: DEFAULT_ALPHABET_LAYOUT).coerceIn(0, 1)
-        set(value) = p()?.edit()?.putInt(KEY_ALPHABET_LAYOUT, value.coerceIn(0, 1))?.apply() ?: Unit
+            ?: DEFAULT_ALPHABET_LAYOUT).coerceIn(0, ALPHABET_LAYOUT_MAX)
+        set(value) = p()?.edit()
+            ?.putInt(KEY_ALPHABET_LAYOUT, value.coerceIn(0, ALPHABET_LAYOUT_MAX))
+            ?.apply() ?: Unit
 }

@@ -361,7 +361,7 @@ data class EditorContext(
 | `KEY_ENGLISH_PREDICTION` | `"english_prediction"` | `englishPredictionEnabled` | Boolean | `true` | 英字モードの単語予測・スペル補完 |
 | `KEY_ALPHABET_TOOLBAR` | `"alphabet_toolbar"` | `alphabetToolbarEnabled` | Boolean | `true` | 英字モードの上部クイックバー表示 |
 | `KEY_AUTO_SWITCH_INPUT_TYPE` | `"auto_switch_input_type"` | `autoSwitchInputTypeEnabled` | Boolean | `true` | 入力欄（パスワード/URL/メール/数値）に応じた自動モード切替 |
-| `KEY_ALPHABET_LAYOUT` | `"alphabet_layout"` | `alphabetLayoutMode` | Int | `0` | 英字キーボード配列（`0=QWERTY`, `1=12キーフリック`） |
+| `KEY_ALPHABET_LAYOUT` | `"alphabet_layout"` | `alphabetLayoutMode` | Int | `0` | 英字キーボード配列（`0=QWERTY`, `1=12キーフリック`, `2=Dvorak`） |
 
 `NayutaImeService.prefListener` でも、表示切替が必要なキー（`KEY_ALPHABET_TOOLBAR`, `KEY_ALPHABET_LAYOUT`）はレイアウト再構築、ロジック参照のみのキーは `Unit` で即時反映されるようにする。
 

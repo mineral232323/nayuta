@@ -1,0 +1,17 @@
+{
+  "name": "1 文字だけの削除（issue #28）",
+  "description": "1 文字入力して ⌫ を 1 回押すと、確定を挟まずにエディタからも消えること。",
+  "steps": [
+    {"set": {"live_delay_ms": 0}},
+    {"clear_editor": true},
+    {"press": "KANA_TOGGLE"},
+    {"type": "あ"},
+    {"expect": {"state": "COMPOSING", "reading": "あ"}},
+    {"press": "DELETE"},
+    {"expect": {"state": "IDLE", "reading": "", "editor_not_contains": "あ"}},
+    {"type": "い"},
+    {"expect": {"state": "COMPOSING", "reading": "い"}},
+    {"press": "DELETE"},
+    {"expect": {"state": "IDLE", "reading": "", "editor_not_contains": "い"}}
+  ]
+}

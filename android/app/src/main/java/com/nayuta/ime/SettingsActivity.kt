@@ -590,9 +590,11 @@ class SettingsActivity : AppCompatActivity() {
                 addView(
                     ui.dropdown(
                         "英字キーボードの配列",
-                        listOf("QWERTY", "12キーフリック"),
-                        NayutaSettings.alphabetLayoutMode,
-                    ) { i -> NayutaSettings.alphabetLayoutMode = i },
+                        NayutaSettings.ALPHABET_LAYOUT_LABELS,
+                        NayutaSettings.alphabetLayoutIndex(NayutaSettings.alphabetLayoutMode),
+                    ) { i ->
+                        NayutaSettings.alphabetLayoutMode = NayutaSettings.alphabetLayoutModeOf(i)
+                    },
                 )
                 addView(ui.divider())
                 addView(

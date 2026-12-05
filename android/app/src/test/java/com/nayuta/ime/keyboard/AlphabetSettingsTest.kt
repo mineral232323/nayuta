@@ -25,7 +25,7 @@ import org.robolectric.annotation.Config
  *
  * - Wave 0 で追加した 8 個の設定キーの既定値と読み書き
  * - [KeyboardDriver.swipe] / [KeyboardDriver.rollover] が合成する `MotionEvent` の形
- * - `tests/ui/11〜14` の JSON が [CaseRunner] で解釈できるステップ構造であること
+ * - `tests/ui/11〜14` / `17` / `18` の JSON が [CaseRunner] で解釈できるステップ構造であること
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -92,15 +92,38 @@ class AlphabetSettingsTest {
     }
 
     @Test
-    fun `英字配列の設定は 0 と 1 の範囲で読み書きできる`() {
-        NayutaSettings.alphabetLayoutMode = 1
-        assertEquals(1, NayutaSettings.alphabetLayoutMode)
+    fun `英字配列の設定は 0 から 2 の範囲で読み書きできる`() {
+        for (mode in listOf(0, 1, 2)) {
+            NayutaSettings.alphabetLayoutMode = mode
+            assertEquals(mode, NayutaSettings.alphabetLayoutMode)
+        }
 
         // 範囲外は丸める（設定画面のプルダウンから外れた値で落ちないように）
         NayutaSettings.alphabetLayoutMode = 5
-        assertEquals(1, NayutaSettings.alphabetLayoutMode)
+        assertEquals(
+            NayutaSettings.ALPHABET_LAYOUT_DVORAK,
+            NayutaSettings.alphabetLayoutMode,
+        )
         NayutaSettings.alphabetLayoutMode = -3
         assertEquals(0, NayutaSettings.alphabetLayoutMode)
+    }
+
+    @Test
+    fun `英字配列の設定画面の並びと保存値が対応する`() {
+        assertEquals(3, NayutaSettings.ALPHABET_LAYOUT_LABELS.size)
+        assertEquals("QWERTY", NayutaSettings.ALPHABET_LAYOUT_LABELS[0])
+        assertEquals("12キーフリック", NayutaSettings.ALPHABET_LAYOUT_LABELS[2])
+
+        for (index in NayutaSettings.ALPHABET_LAYOUT_LABELS.indices) {
+            val mode = NayutaSettings.alphabetLayoutModeOf(index)
+            assertEquals("index $index の往復", index, NayutaSettings.alphabetLayoutIndex(mode))
+        }
+        // 保存値（0/1/2）と画面の並び（QWERTY/Dvorak/12キー）は一致しない
+        assertEquals(
+            NayutaSettings.ALPHABET_LAYOUT_TWELVE_KEY,
+            NayutaSettings.alphabetLayoutModeOf(2),
+        )
+        assertEquals(2, NayutaSettings.alphabetLayoutIndex(NayutaSettings.ALPHABET_LAYOUT_TWELVE_KEY))
     }
 
     // ------------------------------------------------------------------
@@ -244,6 +267,8 @@ class AlphabetSettingsTest {
         "12_alphabet_shift_capslock.json",
         "13_alphabet_symbols_pages.json",
         "14_alphabet_double_space_and_gestures.json",
+        "17_last_char_delete.json",
+        "18_dvorak_layout.json",
     )
 
     /** `tests/ui` をリポジトリ内から探す（Gradle の作業ディレクトリに依存しない）。 */
@@ -258,7 +283,7 @@ class AlphabetSettingsTest {
     }
 
     @Test
-    fun `ui ケース 11 から 14 は有効な json`() {
+    fun `ui ケース 11 から 14 と 17 18 は有効な json`() {
         for (name in cases) {
             val file = caseFile(name)
             assertTrue("$name が空です", file.readText().isNotBlank())
@@ -272,7 +297,7 @@ class AlphabetSettingsTest {
     }
 
     @Test
-    fun `ui ケース 11 から 14 のステップは case runner が解釈できる`() {
+    fun `ui ケース 11 から 14 と 17 18 のステップは case runner が解釈できる`() {
         for (name in cases) {
             val case = JsonParser.parse(caseFile(name).readText()) as Json.Obj
 
