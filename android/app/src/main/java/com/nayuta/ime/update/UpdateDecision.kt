@@ -13,19 +13,6 @@ package com.nayuta.ime.update
 object UpdateDecision {
 
     /**
-     * `NayutaSettings.lastNotifiedTag` に保存する値。
-     *
-     * 同じタグでもビルドが変われば通知し直せるよう、ハッシュを後ろに付ける。
-     * ハッシュが不明ならタグだけ。
-     */
-    fun notifyKey(release: ReleaseInfo): String =
-        if (release.apkSha256.isBlank()) {
-            release.tagName
-        } else {
-            "${release.tagName}@${release.apkSha256}"
-        }
-
-    /**
      * [release] を受け取るべきか。
      *
      * @param currentVersionName 端末に入っているバージョン名（例 `0.2.18`）

@@ -65,16 +65,8 @@ object SettingsNavigation {
     fun screenAt(name: String?): SettingsScreen =
         SettingsScreen.entries.firstOrNull { it.name == name } ?: SettingsScreen.HOME
 
-    /**
-     * 起動直後に表示する画面を決める。
-     *
-     * アップデート通知からの起動は、回転復元より優先してアップデート詳細を開く
-     * （通知タップの意図は「更新内容を見せたい」なので）。
-     */
-    fun initialScreen(openUpdateIntent: Boolean, savedScreenName: String?): SettingsScreen = when {
-        openUpdateIntent -> SettingsScreen.UPDATE
-        else -> screenAt(savedScreenName)
-    }
+    /** 起動直後に表示する画面を決める（回転復元があればそれを優先する）。 */
+    fun initialScreen(savedScreenName: String?): SettingsScreen = screenAt(savedScreenName)
 
     // ------------------------------------------------------------------
     // トップ画面のサマリ（現在の設定値を 1 行で表す）
@@ -119,25 +111,17 @@ object SettingsNavigation {
             is UpdateManager.UpdateState.Checking -> "$current ・ 確認中…"
             is UpdateManager.UpdateState.UpToDate -> "$current ・ 最新です"
             is UpdateManager.UpdateState.Available -> "${state.release.tagName} が利用可能"
-            is UpdateManager.UpdateState.Downloading ->
-                "${state.release.tagName} をダウンロード中…"
-            is UpdateManager.UpdateState.Verifying -> "${state.release.tagName} を検証中…"
-            is UpdateManager.UpdateState.ReadyToInstall ->
-                "${state.release.tagName} の準備ができました"
             is UpdateManager.UpdateState.Error -> "$current ・ 更新確認に失敗"
         }
     }
 
     /**
      * トップ画面のアップデート案内バナーの文言。
-     * バナーを出すべき状態（入手可能・ダウンロード中・インストール準備完了）だけ
-     * 非 null を返し、それ以外は null（バナーは非表示）。
+     * 新しいバージョンがあるときだけ非 null を返し、それ以外は null（バナーは非表示）。
      */
     fun updateBannerText(state: UpdateManager.UpdateState): String? = when (state) {
         is UpdateManager.UpdateState.Available ->
             "新しいバージョン ${state.release.tagName} が利用可能です"
-        is UpdateManager.UpdateState.Downloading -> "ダウンロード中…"
-        is UpdateManager.UpdateState.ReadyToInstall -> "インストールの準備ができました"
         else -> null
     }
 

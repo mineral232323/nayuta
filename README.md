@@ -23,7 +23,7 @@
 
 ### 3. アップデート方法
 
-新しいバージョンが公開されるとアプリから通知を受け取れ、アプリ内から直接ダウンロード・署名検証・アップデートが可能です（手動でReleasesから上書きインストールすることもできます）。
+新しいバージョンが公開されると、設定画面を開いたときに更新があることが分かります。「GitHub Releases を開く」からAPKをダウンロードし、画面の案内に従って上書きインストールしてください（アプリ内での自動ダウンロード・インストールは行いません）。
 
 ---
 
@@ -98,7 +98,7 @@ cd android && ./gradlew assembleDebug
 
 - **英字入力・UX仕様**: [docs/alphabet-ux/00-overview.md](https://www.google.com/search?q=docs/alphabet-ux/00-overview.md&authuser=1)
 
-- **テスト・CI/CD・アプリ内更新**: [tests/ui/README.md](https://www.google.com/search?q=tests/ui/README.md&authuser=1) / [docs/ci-cd.md](https://www.google.com/search?q=docs/ci-cd.md&authuser=1) / [docs/in-app-update.md](https://www.google.com/search?q=docs/in-app-update.md&authuser=1)
+- **テスト・CI/CD・更新確認**: [tests/ui/README.md](https://www.google.com/search?q=tests/ui/README.md&authuser=1) / [docs/ci-cd.md](https://www.google.com/search?q=docs/ci-cd.md&authuser=1) / [docs/in-app-update.md](https://www.google.com/search?q=docs/in-app-update.md&authuser=1)
 
 - **AIエージェント向けガイド**: [AGENTS.md](AGENTS.md)
 

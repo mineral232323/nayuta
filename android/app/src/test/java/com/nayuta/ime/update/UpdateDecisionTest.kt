@@ -1,6 +1,5 @@
 package com.nayuta.ime.update
 
-import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -97,15 +96,5 @@ class UpdateDecisionTest {
                 release(sha256 = "b".repeat(64)),
             ),
         )
-    }
-
-    @Test
-    fun `通知の重複抑止キーはハッシュを含む`() {
-        assertEquals(
-            "v0.2.18-pre@${"a".repeat(64)}",
-            UpdateDecision.notifyKey(release(sha256 = "a".repeat(64))),
-        )
-        // ハッシュが無いリリースは従来どおりタグだけ。
-        assertEquals("v0.2.18-pre", UpdateDecision.notifyKey(release(sha256 = "")))
     }
 }

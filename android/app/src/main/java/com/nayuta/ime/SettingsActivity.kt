@@ -1,10 +1,7 @@
 package com.nayuta.ime
 
-import android.Manifest
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.net.Uri
-import android.os.Build
 import android.os.Bundle
 import android.view.View
 import android.view.ViewGroup
@@ -21,19 +18,15 @@ import com.google.android.material.button.MaterialButton
 import com.google.android.material.card.MaterialCardView
 import com.google.android.material.color.MaterialColors
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
-import com.google.android.material.progressindicator.LinearProgressIndicator
 import com.nayuta.ime.converter.dict.UserDictionary
 import com.nayuta.ime.onboarding.OnboardingActivity
 import com.nayuta.ime.onboarding.OnboardingLogic
 import com.nayuta.ime.settings.SettingsNavigation
 import com.nayuta.ime.settings.SettingsScreen
 import com.nayuta.ime.settings.SettingsUiFactory
-import com.nayuta.ime.update.ApkInstaller
 import com.nayuta.ime.update.ReleaseInfo
-import com.nayuta.ime.update.UpdateManager
-import com.nayuta.ime.update.UpdateNotifier
-import com.nayuta.ime.update.UpdateScheduler
 import com.nayuta.ime.update.UpdateDecision
+import com.nayuta.ime.update.UpdateManager
 import com.nayuta.ime.update.UpdateUrls
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -68,11 +61,8 @@ class SettingsActivity : AppCompatActivity() {
     private var onlineStatus: TextView? = null
     private var updateStatus: TextView? = null
     private var updateNotes: TextView? = null
-    private var updateProgress: LinearProgressIndicator? = null
     private var updateCheckButton: MaterialButton? = null
-    private var updateActionButton: MaterialButton? = null
-    private var updateGithubButton: MaterialButton? = null
-    private var updateRecheckButton: MaterialButton? = null
+    private var updateReleasesButton: MaterialButton? = null
     private var homeUpdateBanner: MaterialCardView? = null
     private var homeUpdateBannerText: TextView? = null
 
@@ -81,52 +71,10 @@ class SettingsActivity : AppCompatActivity() {
 
     private val density get() = resources.displayMetrics.density
 
-    /** 提供元不明アプリの許可画面から戻ったあとの動作。 */
-    private enum class PendingUpdateAction { DOWNLOAD, INSTALL }
-
-    private var pendingAction: PendingUpdateAction? = null
-    private var pendingRelease: ReleaseInfo? = null
-
     /** 状態が変わったら表示中の画面を描き直す（トップならバナーとサマリ）。 */
     private val updateListener: (UpdateManager.UpdateState) -> Unit = { state ->
         renderUpdate(state)
     }
-
-    /** Android 13+ の通知権限。拒否されてもアプリ内更新は使える。 */
-    private val notificationPermissionLauncher =
-        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-            UpdateScheduler.sync(applicationContext)
-            if (!granted) {
-                toast("通知権限がオフのため、アップデート通知は表示されません")
-            }
-        }
-
-    /** 提供元不明アプリの許可画面から戻ったら、元の操作を続ける。 */
-    private val unknownSourcesLauncher =
-        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
-            val action = pendingAction
-            val release = pendingRelease
-            pendingAction = null
-            pendingRelease = null
-            if (!ApkInstaller.canRequestPackageInstalls(this)) {
-                toast("提供元不明のアプリのインストールが許可されていません")
-                return@registerForActivityResult
-            }
-            when (action) {
-                PendingUpdateAction.DOWNLOAD -> release?.let {
-                    UpdateManager.startDownload(applicationContext, it)
-                }
-
-                PendingUpdateAction.INSTALL -> {
-                    val state = UpdateManager.state()
-                    if (state is UpdateManager.UpdateState.ReadyToInstall) {
-                        launchInstall(state)
-                    }
-                }
-
-                null -> Unit
-            }
-        }
 
     /** 端末内学習データ（重み w）をユーザー指定の場所へ JSON で書き出す。 */
     private val exportLearnerLauncher =
@@ -200,9 +148,8 @@ class SettingsActivity : AppCompatActivity() {
 
         ui = SettingsUiFactory(this)
 
-        // 通知ディープリンク > 回転復元 > 既定（トップ）の優先順で初期画面を決める。
+        // 回転復元があればその画面、無ければトップから始める。
         currentScreen = SettingsNavigation.initialScreen(
-            openUpdateIntent = intent?.getBooleanExtra(UpdateNotifier.EXTRA_OPEN_UPDATE, false) == true,
             savedScreenName = savedInstanceState?.getString(SettingsNavigation.STATE_SCREEN),
         )
 
@@ -238,13 +185,6 @@ class SettingsActivity : AppCompatActivity() {
         onBackPressedDispatcher.addCallback(this, backCallback)
 
         renderScreen()
-        handleUpdateIntent(intent)
-    }
-
-    override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent)
-        setIntent(intent)
-        handleUpdateIntent(intent)
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -266,15 +206,11 @@ class SettingsActivity : AppCompatActivity() {
         super.onResume()
         refreshUserDict()
         refreshOnline()
-        UpdateScheduler.sync(applicationContext)
-        UpdateManager.cleanupIfUpdated(applicationContext)
         renderUpdate(UpdateManager.state())
         // トップ画面に戻ったとき・復帰したときにサマリを最新化する。
         refreshHome()
-        // 6 時間のクールダウン付きの自動確認（失敗しても画面は落とさない）。
-        if (NayutaSettings.autoUpdateCheckEnabled) {
-            UpdateManager.checkNow(applicationContext, force = false)
-        }
+        // 設定画面を開いたときの更新確認。6 時間のクールダウン付き（失敗しても画面は落とさない）。
+        UpdateManager.checkNow(applicationContext, force = false)
     }
 
     // ------------------------------------------------------------------
@@ -314,11 +250,8 @@ class SettingsActivity : AppCompatActivity() {
         onlineStatus = null
         updateStatus = null
         updateNotes = null
-        updateProgress = null
         updateCheckButton = null
-        updateActionButton = null
-        updateGithubButton = null
-        updateRecheckButton = null
+        updateReleasesButton = null
         homeUpdateBanner = null
         homeUpdateBannerText = null
         homeSummaries.clear()
@@ -774,73 +707,39 @@ class SettingsActivity : AppCompatActivity() {
                 updateNotes = notes
                 addView(notes)
 
-                val progress = LinearProgressIndicator(this@SettingsActivity).apply {
-                    visibility = View.GONE
-                    trackThickness = dp(4)
-                    isIndeterminate = false
-                }
-                updateProgress = progress
-                addView(
-                    progress,
-                    LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ).apply { topMargin = dp(4); bottomMargin = dp(8) },
-                )
-
-                // 状態に応じて「確認」「更新 / キャンセル / インストール」を入れ替える。
                 val checkButton = ui.outlinedButton("アップデートを確認") {
                     UpdateManager.checkNow(applicationContext, force = true)
                 }
                 updateCheckButton = checkButton
                 addView(checkButton, ui.buttonParams())
 
-                val actionButton = ui.filledButton("アップデート") { onUpdateActionClick() }
-                updateActionButton = actionButton
-                addView(actionButton, ui.buttonParams())
-
-                val githubButton = ui.outlinedButton("GitHub で詳細を見る") { openReleasePage() }
-                updateGithubButton = githubButton
-                addView(githubButton, ui.buttonParams())
-
-                val recheckButton = ui.outlinedButton("再確認") {
-                    UpdateManager.checkNow(applicationContext, force = true)
+                // 更新版はブラウザで Releases を開いて入手してもらう。
+                // アプリは APK の取得・インストール起動をしない（docs/in-app-update.md）。
+                val releasesButton = ui.filledButton("GitHub Releases を開く") {
+                    openReleasePage()
                 }
-                updateRecheckButton = recheckButton
-                addView(recheckButton, ui.buttonParams())
+                updateReleasesButton = releasesButton
+                addView(releasesButton, ui.buttonParams())
 
                 addView(ui.divider())
                 addView(
-                    ui.switchRow(
-                        "アップデートを自動確認して通知",
-                        NayutaSettings.autoUpdateCheckEnabled,
-                    ) { enabled -> onAutoUpdateCheckChanged(enabled) },
+                    ui.caption(
+                        "更新版は Releases ページからダウンロードし、画面の案内に従って" +
+                            "インストールしてください。",
+                    ),
                 )
             },
         )
         renderUpdateSection(UpdateManager.state())
     }
 
-    /** 自動確認の切り替え。オンにするときは Android 13+ の通知権限も確認する。 */
-    private fun onAutoUpdateCheckChanged(enabled: Boolean) {
-        NayutaSettings.autoUpdateCheckEnabled = enabled
-        if (enabled &&
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-        } else {
-            UpdateScheduler.sync(applicationContext)
-        }
-    }
-
     /** リリースページ（GitHub）を外部ブラウザで開く。許可された URL のみ。 */
     private fun openReleasePage() {
-        val release = releaseOf(UpdateManager.state()) ?: return
-        if (UpdateUrls.isAllowedReleasePageUrl(release.htmlUrl)) {
-            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(release.htmlUrl)))
-        }
+        val url = releaseOf(UpdateManager.state())
+            ?.htmlUrl
+            ?.takeIf { UpdateUrls.isAllowedReleasePageUrl(it) }
+            ?: UpdateUrls.RELEASES_PAGE_URL
+        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
     }
 
     // ------------------------------------------------------------------
@@ -870,8 +769,8 @@ class SettingsActivity : AppCompatActivity() {
                 addView(ui.caption("バージョン ${versionName()}"))
                 addView(
                     ui.caption(
-                        "入力内容は端末外に送信しません。" +
-                            "通信はアップデート確認と更新 APK の取得のみに使います。",
+                        "入力内容は端末外に送信しません。通信はアップデートの確認" +
+                            "（GitHub Releases の問い合わせ）だけに使います。",
                     ),
                 )
             },
@@ -885,29 +784,15 @@ class SettingsActivity : AppCompatActivity() {
     /**
      * チュートリアルへ転送すべきか。
      *
-     * アップデート通知からの起動（設定を見せたい）と、チュートリアルから
-     * 戻ってきた起動（転送ループになる）は除外する。
+     * チュートリアルから戻ってきた起動（転送ループになる）は除外する。
      */
     private fun shouldLaunchOnboarding(): Boolean {
-        val fromUpdateIntent =
-            intent?.getBooleanExtra(UpdateNotifier.EXTRA_OPEN_UPDATE, false) == true
         val fromOnboarding =
             intent?.getBooleanExtra(OnboardingActivity.EXTRA_FROM_ONBOARDING, false) == true
         return OnboardingLogic.shouldLaunchOnboarding(
             completed = NayutaSettings.onboardingCompleted,
-            isUpdateNotificationIntent = fromUpdateIntent,
             fromOnboarding = fromOnboarding,
         )
-    }
-
-    /** 通知タップで起動されたら、アップデート画面を開いて再確認する。 */
-    private fun handleUpdateIntent(intent: Intent?) {
-        if (intent?.getBooleanExtra(UpdateNotifier.EXTRA_OPEN_UPDATE, false) != true) return
-        intent.removeExtra(UpdateNotifier.EXTRA_OPEN_UPDATE)
-        if (currentScreen != SettingsScreen.UPDATE) {
-            navigateTo(SettingsScreen.UPDATE)
-        }
-        UpdateManager.checkNow(applicationContext, force = true)
     }
 
     /** 学習ステータス（学習回数と重みの大きさ）を表示中の画面に反映する。 */
@@ -950,63 +835,6 @@ class SettingsActivity : AppCompatActivity() {
         android.widget.Toast.makeText(this, message, android.widget.Toast.LENGTH_LONG).show()
     }
 
-    // ------------------------------------------------------------------
-    // アップデートの操作
-    // ------------------------------------------------------------------
-
-    private fun onUpdateActionClick() {
-        when (val state = UpdateManager.state()) {
-            is UpdateManager.UpdateState.Available -> beginDownload(state.release)
-            is UpdateManager.UpdateState.Error -> state.release?.let { beginDownload(it) }
-            is UpdateManager.UpdateState.Downloading -> UpdateManager.cancelDownload()
-            is UpdateManager.UpdateState.ReadyToInstall -> openInstallScreen(state)
-            else -> Unit
-        }
-    }
-
-    private fun beginDownload(release: ReleaseInfo) {
-        if (!ensureInstallPermission(PendingUpdateAction.DOWNLOAD, release)) return
-        UpdateManager.startDownload(applicationContext, release)
-    }
-
-    private fun openInstallScreen(state: UpdateManager.UpdateState.ReadyToInstall) {
-        if (!ensureInstallPermission(PendingUpdateAction.INSTALL, state.release)) return
-        launchInstall(state)
-    }
-
-    private fun launchInstall(state: UpdateManager.UpdateState.ReadyToInstall) {
-        try {
-            ApkInstaller.launchInstall(this, state.apkFile)
-        } catch (e: Exception) {
-            toast("インストール画面を開けませんでした: ${e.message}")
-        }
-    }
-
-    /**
-     * 提供元不明アプリの許可を確認し、未許可なら理由を出して許可画面へ送る。
-     * 戻ったときの続きは [unknownSourcesLauncher] が行う。
-     */
-    private fun ensureInstallPermission(
-        action: PendingUpdateAction,
-        release: ReleaseInfo?,
-    ): Boolean {
-        if (ApkInstaller.canRequestPackageInstalls(this)) return true
-        pendingAction = action
-        pendingRelease = release
-        MaterialAlertDialogBuilder(this)
-            .setTitle("提供元不明のアプリの許可")
-            .setMessage(
-                "ダウンロードした更新 APK をインストールするには、Nayuta に" +
-                    "「提供元不明のアプリ」のインストールを許可する必要があります。",
-            )
-            .setPositiveButton("許可画面を開く") { _, _ ->
-                unknownSourcesLauncher.launch(ApkInstaller.buildUnknownSourcesIntent(this))
-            }
-            .setNegativeButton("キャンセル", null)
-            .show()
-        return false
-    }
-
     /**
      * 状態が変わったときの描き直し。
      * アップデート画面なら詳細欄、それ以外（トップ）はバナーとサマリを更新する。
@@ -1019,15 +847,12 @@ class SettingsActivity : AppCompatActivity() {
         }
     }
 
-    /** アップデート画面の状態表示・リリースノート・進捗・ボタンを更新する。 */
+    /** アップデート画面の状態表示・リリースノート・ボタンを更新する。 */
     private fun renderUpdateSection(state: UpdateManager.UpdateState) {
         val status = updateStatus ?: return
         val notesView = updateNotes ?: return
-        val progress = updateProgress ?: return
         val checkButton = updateCheckButton ?: return
-        val actionButton = updateActionButton ?: return
-        val githubButton = updateGithubButton ?: return
-        val recheckButton = updateRecheckButton ?: return
+        val releasesButton = updateReleasesButton ?: return
 
         val currentVersion = versionName()
         val release = releaseOf(state)
@@ -1067,20 +892,6 @@ class SettingsActivity : AppCompatActivity() {
                 }
             }
 
-            is UpdateManager.UpdateState.Downloading -> {
-                text.append("\nダウンロード中: ").append(formatBytes(state.downloadedBytes))
-                if (state.totalBytes > 0) {
-                    text.append(" / ").append(formatBytes(state.totalBytes))
-                }
-            }
-
-            is UpdateManager.UpdateState.Verifying ->
-                text.append("\nダウンロードした APK を検証しています…")
-
-            is UpdateManager.UpdateState.ReadyToInstall ->
-                text.append("\n${state.release.tagName} の準備ができました")
-
-
             is UpdateManager.UpdateState.Error ->
                 text.append("\nエラー: ").append(state.message)
         }
@@ -1094,75 +905,14 @@ class SettingsActivity : AppCompatActivity() {
             notesView.visibility = View.GONE
         }
 
-        when (state) {
-            is UpdateManager.UpdateState.Checking, is UpdateManager.UpdateState.Verifying -> {
-                progress.visibility = View.VISIBLE
-                progress.isIndeterminate = true
-            }
-
-            is UpdateManager.UpdateState.Downloading -> {
-                progress.visibility = View.VISIBLE
-                if (state.totalBytes > 0) {
-                    progress.isIndeterminate = false
-                    val percent = (state.downloadedBytes * 100 / state.totalBytes)
-                        .coerceIn(0L, 100L)
-                    progress.setProgressCompat(percent.toInt(), true)
-                } else {
-                    progress.isIndeterminate = true
-                }
-            }
-
-            else -> progress.visibility = View.GONE
-        }
-
-        val showCheck = state is UpdateManager.UpdateState.Idle ||
-            state is UpdateManager.UpdateState.UpToDate ||
-            (state is UpdateManager.UpdateState.Error && state.release == null)
-        checkButton.visibility = if (showCheck) View.VISIBLE else View.GONE
-
-        when (state) {
-            is UpdateManager.UpdateState.Available -> {
-                actionButton.text =
-                    if (UpdateDecision.isSameVersionRebuild(versionName(), state.release)) {
-                        "作り直されたビルドをインストール"
-                    } else {
-                        "${state.release.tagName} にアップデート"
-                    }
-                actionButton.visibility = View.VISIBLE
-            }
-
-            is UpdateManager.UpdateState.Error -> {
-                actionButton.text = state.release?.let { "${it.tagName} にアップデート" }
-                    ?: "アップデート"
-                actionButton.visibility =
-                    if (state.release != null) View.VISIBLE else View.GONE
-            }
-
-            is UpdateManager.UpdateState.Downloading -> {
-                actionButton.text = "ダウンロードをキャンセル"
-                actionButton.visibility = View.VISIBLE
-            }
-
-            is UpdateManager.UpdateState.ReadyToInstall -> {
-                actionButton.text = "インストール画面を開く"
-                actionButton.visibility = View.VISIBLE
-            }
-
-            else -> actionButton.visibility = View.GONE
-        }
-
-        val showGithub = release != null && UpdateUrls.isAllowedReleasePageUrl(release.htmlUrl)
-        githubButton.visibility = if (showGithub) View.VISIBLE else View.GONE
-        val showRecheck = state is UpdateManager.UpdateState.Available ||
-            (state is UpdateManager.UpdateState.Error && state.release != null)
-        recheckButton.visibility = if (showRecheck) View.VISIBLE else View.GONE
+        // 確認中だけ押せなくする（画面を開いた直後の自動確認と二重に走らせない）。
+        checkButton.isEnabled = state !is UpdateManager.UpdateState.Checking
+        checkButton.visibility = View.VISIBLE
+        releasesButton.visibility = View.VISIBLE
     }
 
     private fun releaseOf(state: UpdateManager.UpdateState): ReleaseInfo? = when (state) {
         is UpdateManager.UpdateState.Available -> state.release
-        is UpdateManager.UpdateState.Downloading -> state.release
-        is UpdateManager.UpdateState.Verifying -> state.release
-        is UpdateManager.UpdateState.ReadyToInstall -> state.release
         is UpdateManager.UpdateState.Error -> state.release
         else -> null
     }

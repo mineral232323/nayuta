@@ -60,35 +60,14 @@ class SettingsNavigationTest {
 
     @Test
     fun initialScreenDefaultsToHome() {
-        assertEquals(
-            SettingsScreen.HOME,
-            SettingsNavigation.initialScreen(openUpdateIntent = false, savedScreenName = null),
-        )
+        assertEquals(SettingsScreen.HOME, SettingsNavigation.initialScreen(savedScreenName = null))
     }
 
     @Test
     fun initialScreenRestoresSavedScreen() {
         assertEquals(
             SettingsScreen.DATA,
-            SettingsNavigation.initialScreen(
-                openUpdateIntent = false,
-                savedScreenName = SettingsScreen.DATA.name,
-            ),
-        )
-    }
-
-    @Test
-    fun updateDeepLinkWinsOverRestore() {
-        assertEquals(
-            SettingsScreen.UPDATE,
-            SettingsNavigation.initialScreen(
-                openUpdateIntent = true,
-                savedScreenName = SettingsScreen.HOME.name,
-            ),
-        )
-        assertEquals(
-            SettingsScreen.UPDATE,
-            SettingsNavigation.initialScreen(openUpdateIntent = true, savedScreenName = null),
+            SettingsNavigation.initialScreen(savedScreenName = SettingsScreen.DATA.name),
         )
     }
 
@@ -223,31 +202,6 @@ class SettingsNavigationTest {
             ),
         )
         assertEquals(
-            "v0.2.19 をダウンロード中…",
-            SettingsNavigation.updateSummary(
-                version,
-                UpdateManager.UpdateState.Downloading(
-                    release = release,
-                    downloadedBytes = 1024L,
-                    totalBytes = 2048L,
-                ),
-            ),
-        )
-        assertEquals(
-            "v0.2.19 を検証中…",
-            SettingsNavigation.updateSummary(
-                version,
-                UpdateManager.UpdateState.Verifying(release),
-            ),
-        )
-        assertEquals(
-            "v0.2.19 の準備ができました",
-            SettingsNavigation.updateSummary(
-                version,
-                UpdateManager.UpdateState.ReadyToInstall(release, File("nayuta.apk")),
-            ),
-        )
-        assertEquals(
             "v0.2.18 ・ 更新確認に失敗",
             SettingsNavigation.updateSummary(
                 version,
@@ -274,22 +228,6 @@ class SettingsNavigationTest {
             "新しいバージョン v0.2.19 が利用可能です",
             SettingsNavigation.updateBannerText(
                 UpdateManager.UpdateState.Available(release),
-            ),
-        )
-        assertEquals(
-            "ダウンロード中…",
-            SettingsNavigation.updateBannerText(
-                UpdateManager.UpdateState.Downloading(
-                    release = release,
-                    downloadedBytes = 0L,
-                    totalBytes = 0L,
-                ),
-            ),
-        )
-        assertEquals(
-            "インストールの準備ができました",
-            SettingsNavigation.updateBannerText(
-                UpdateManager.UpdateState.ReadyToInstall(release, File("nayuta.apk")),
             ),
         )
     }

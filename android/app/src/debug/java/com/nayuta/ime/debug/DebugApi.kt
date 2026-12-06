@@ -10,7 +10,6 @@ import com.nayuta.ime.NayutaImeService
 import com.nayuta.ime.NayutaSettings
 import com.nayuta.ime.TestInputActivity
 import com.nayuta.ime.keyboard.FlickDirection
-import com.nayuta.ime.update.UpdateScheduler
 import java.io.ByteArrayOutputStream
 
 /**
@@ -498,13 +497,6 @@ class DebugApi(private val context: Context) {
                 "number_row" -> NayutaSettings.numberRowEnabled = value.asBool()
                     ?: throw DebugToolException("number_row は真偽値", code = "bad_argument")
 
-                "auto_update_check" -> {
-                    NayutaSettings.autoUpdateCheckEnabled = value.asBool()
-                        ?: throw DebugToolException("auto_update_check は真偽値", code = "bad_argument")
-                    // 設定画面を開かなくても定期ジョブの登録状態を合わせる。
-                    UpdateScheduler.sync(context)
-                }
-
                 // ---- 英字（アルファベット）入力 UX ----
                 // UI テストケースが「その場の設定」を明示できるようにする。
                 "auto_capitalize" -> NayutaSettings.autoCapitalizeEnabled = boolSetting(key, value)
@@ -552,7 +544,6 @@ class DebugApi(private val context: Context) {
         "flick_hint" to NayutaSettings.flickHintMode,
         "flick_sensitivity" to NayutaSettings.flickSensitivityIndex,
         "number_row" to NayutaSettings.numberRowEnabled,
-        "auto_update_check" to NayutaSettings.autoUpdateCheckEnabled,
         "auto_capitalize" to NayutaSettings.autoCapitalizeEnabled,
         "double_space_period" to NayutaSettings.doubleSpacePeriodEnabled,
         "space_swipe_cursor" to NayutaSettings.spaceSwipeCursorEnabled,

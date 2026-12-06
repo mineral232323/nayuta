@@ -3,18 +3,23 @@
     xmlns:tools="http://schemas.android.com/tools">
 
     <!--
-      通信・権限はアップデート確認とアプリ内更新だけで使う。
+      通信は「設定画面を開いたときの更新確認（GitHub Releases の GET 1 回）」だけで使う。
       入力・変換は完全に端末内で完結し、入力内容は外部へ送信しない
       （docs/in-app-update.md）。
+
+      APK の取得・インストール起動は行わない。更新版の入手はブラウザで
+      GitHub Releases を開いてもらう（REQUEST_INSTALL_PACKAGES を持たない）。
     -->
-    <!-- GitHub Releases の更新確認と APK ダウンロード専用。 -->
     <uses-permission android:name="android.permission.INTERNET" />
-    <!-- ダウンロードした APK のインストール画面を開くため（Android 8.0+）。 -->
-    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
-    <!-- アップデート通知用（Android 13+ は実行時許可。拒否してもアプリ内更新は使える）。 -->
-    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-    <!-- setPersisted(true) の JobScheduler を再起動後も維持するため。 -->
-    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+
+    <!--
+      onnxruntime-android が足す ACCESS_NETWORK_STATE は、同ライブラリの
+      テレメトリ（端末情報の送信）でしか使わない。下の provider ごと外すので
+      権限も宣言しない（docs/in-app-update.md §7.1）。
+    -->
+    <uses-permission
+        android:name="android.permission.ACCESS_NETWORK_STATE"
+        tools:node="remove" />
 
     <!--
       IME 本体に加えて、動作確認用の入力画面（TestInputActivity）を持つ。
@@ -80,23 +85,14 @@
         </service>
 
         <!--
-          アプリ内更新用の FileProvider。APK は cacheDir/updates/ のみ共有する。
-          file:// を外部アプリへ渡さないため exported=false + grantUriPermissions。
+          onnxruntime-android は起動時に ai.onnxruntime.TelemetryInitializer
+          （ContentProvider）を登録し、端末情報を Microsoft へ送る HTTP クライアントを
+          初期化する。完全オフラインを掲げる IME では不要なので、マージ後に取り除く。
+          推論そのもの（OrtEnvironment / OrtSession）はこの Provider に依存しない。
         -->
         <provider
-            android:name="androidx.core.content.FileProvider"
-            android:authorities="${applicationId}.fileprovider"
-            android:exported="false"
-            android:grantUriPermissions="true">
-            <meta-data
-                android:name="android.support.FILE_PROVIDER_PATHS"
-                android:resource="@xml/file_paths" />
-        </provider>
-
-        <!-- 24 時間ごとのバックグラウンド更新確認。 -->
-        <service
-            android:name=".update.UpdateCheckJobService"
-            android:exported="false"
-            android:permission="android.permission.BIND_JOB_SERVICE" />
+            android:name="ai.onnxruntime.TelemetryInitializer"
+            android:authorities="${applicationId}.onnxruntime_telemetry_initializer"
+            tools:node="remove" />
     </application>
 </manifest>

@@ -22,8 +22,6 @@ object NayutaSettings {
     const val KEY_FLICK_HINT = "flick_hint"
     const val KEY_FLICK_SENSITIVITY = "flick_sensitivity"
     const val KEY_NUMBER_ROW = "number_row"
-    const val KEY_AUTO_UPDATE_CHECK = "auto_update_check"
-    const val KEY_LAST_NOTIFIED_TAG = "last_notified_tag"
     const val KEY_LAST_UPDATE_CHECK_MS = "last_update_check_ms"
     const val KEY_ONBOARDING_COMPLETED = "onboarding_completed"
 
@@ -48,7 +46,6 @@ object NayutaSettings {
     const val DEFAULT_FLICK_HINT = 2        // 0=標準 / 1=小さめ / 2=非表示
     const val DEFAULT_FLICK_SENSITIVITY = 2 // 0=とても低い / 1=低い / 2=標準 / 3=高い / 4=とても高い
     const val DEFAULT_NUMBER_ROW = true     // 英字の上に数字行を出す
-    const val DEFAULT_AUTO_UPDATE_CHECK = true
     const val DEFAULT_ONBOARDING_COMPLETED = false
 
     // ---- 英字（アルファベット）入力 UX の既定値 ----
@@ -183,12 +180,6 @@ object NayutaSettings {
     /** フリック判定の移動距離閾値（dp）。 */
     val flickThresholdDp: Float get() = FLICK_THRESHOLD_DP[flickSensitivityIndex]
 
-    /** アップデートを自動確認して通知するか（通信はアップデート確認のみ）。 */
-    var autoUpdateCheckEnabled: Boolean
-        get() = p()?.getBoolean(KEY_AUTO_UPDATE_CHECK, DEFAULT_AUTO_UPDATE_CHECK)
-            ?: DEFAULT_AUTO_UPDATE_CHECK
-        set(value) = p()?.edit()?.putBoolean(KEY_AUTO_UPDATE_CHECK, value)?.apply() ?: Unit
-
     /**
      * 初回起動チュートリアルを完了（またはスキップ）したか。
      * false のまま SettingsActivity を開くと、チュートリアルへ転送される。
@@ -197,11 +188,6 @@ object NayutaSettings {
         get() = p()?.getBoolean(KEY_ONBOARDING_COMPLETED, DEFAULT_ONBOARDING_COMPLETED)
             ?: DEFAULT_ONBOARDING_COMPLETED
         set(value) = p()?.edit()?.putBoolean(KEY_ONBOARDING_COMPLETED, value)?.apply() ?: Unit
-
-    /** 最後に通知した GitHub タグ（同じタグの重複通知を抑止する）。 */
-    var lastNotifiedTag: String
-        get() = p()?.getString(KEY_LAST_NOTIFIED_TAG, "") ?: ""
-        set(value) = p()?.edit()?.putString(KEY_LAST_NOTIFIED_TAG, value)?.apply() ?: Unit
 
     /** 最後にアップデート確認へ成功した時刻（epoch ms）。6 時間クールダウンに使う。 */
     var lastUpdateCheckMs: Long
