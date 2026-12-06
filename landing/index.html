@@ -1,0 +1,702 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Nayuta — 通信ゼロの、日本語入力。</title>
+<meta name="description" content="Nayuta は入力内容を一切送信しない、完全オフラインで動く AI 搭載の日本語キーボード（Android IME）。端末内の軽量ニューラルモデルだけで、文脈に合った自然なかな漢字変換を実現します。">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Noto+Serif+JP:wght@500;700;900&family=Noto+Sans+JP:wght@400;500;700&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+:root{
+  --paper:#f4f0e6;
+  --paper-2:#ede8db;
+  --ink:#191512;
+  --ink-2:#57504a;
+  --hair:rgba(25,21,18,.16);
+  --hair-strong:rgba(25,21,18,.45);
+  --shu:#b23a24;
+  --key-bg:#fbf9f3;
+  --serif:"Noto Serif JP",serif;
+  --sans:"Noto Sans JP",sans-serif;
+  --mono:"IBM Plex Mono",monospace;
+}
+@media (prefers-color-scheme:dark){
+  :root{
+    --paper:#16130f;
+    --paper-2:#1e1a15;
+    --ink:#eae4d6;
+    --ink-2:#a89f92;
+    --hair:rgba(234,228,214,.16);
+    --hair-strong:rgba(234,228,214,.4);
+    --shu:#d96a4e;
+    --key-bg:#211c16;
+  }
+}
+*{margin:0;padding:0;box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{
+  background:var(--paper);
+  color:var(--ink);
+  font-family:var(--sans);
+  font-size:16px;
+  line-height:1.9;
+  -webkit-font-smoothing:antialiased;
+}
+body::before{
+  content:"";
+  position:fixed;inset:0;
+  pointer-events:none;
+  opacity:.05;
+  background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2'/%3E%3C/filter%3E%3Crect width='160' height='160' filter='url(%23n)'/%3E%3C/svg%3E");
+}
+a{color:inherit}
+.wrap{max-width:1080px;margin:0 auto;padding:0 24px}
+.mono{font-family:var(--mono)}
+
+/* ── header ── */
+header{border-bottom:1px solid var(--hair)}
+.hd{
+  display:flex;align-items:center;justify-content:space-between;
+  padding:18px 0;gap:16px;
+}
+.brand{display:flex;align-items:baseline;gap:14px;text-decoration:none}
+.brand .mark{
+  font-family:var(--serif);font-weight:900;font-size:22px;letter-spacing:.1em;
+}
+.brand .mark::first-letter{color:var(--shu)}
+.brand .sub{font-family:var(--mono);font-size:11px;color:var(--ink-2);letter-spacing:.08em}
+nav{display:flex;gap:22px}
+nav a{
+  font-family:var(--mono);font-size:12px;letter-spacing:.1em;
+  text-decoration:none;color:var(--ink-2);transition:color .2s;
+}
+nav a:hover{color:var(--shu)}
+@media (max-width:640px){ nav a:nth-child(n+3){display:none} .brand .sub{display:none} }
+
+/* ── hero ── */
+.hero{padding:72px 0 88px;border-bottom:1px solid var(--hair)}
+.hero-grid{display:grid;grid-template-columns:1fr 400px;gap:64px;align-items:start}
+@media (max-width:900px){.hero-grid{grid-template-columns:1fr;gap:56px}}
+.tagline{
+  font-family:var(--mono);font-size:12px;letter-spacing:.14em;color:var(--shu);
+  margin-bottom:26px;
+}
+.tagline::before{content:"— ";color:var(--ink-2)}
+.headline{
+  font-family:var(--serif);font-weight:900;
+  font-size:clamp(40px,6vw,64px);line-height:1.35;letter-spacing:.04em;
+  margin-bottom:28px;
+}
+.headline .shu{color:var(--shu)}
+.lead{max-width:34em;color:var(--ink-2);margin-bottom:36px}
+.lead b{color:var(--ink);font-weight:700}
+.cta{display:flex;gap:14px;flex-wrap:wrap;margin-bottom:40px}
+.btn{
+  font-family:var(--mono);font-size:13px;letter-spacing:.08em;
+  padding:13px 26px;text-decoration:none;border:1px solid var(--ink);
+  transition:background .2s,color .2s;
+}
+.btn.primary{background:var(--ink);color:var(--paper)}
+.btn.primary:hover{background:transparent;color:var(--ink)}
+.btn.ghost:hover{background:var(--ink);color:var(--paper)}
+.meta{
+  display:flex;gap:0;border:1px solid var(--hair);max-width:560px;
+}
+.meta div{
+  flex:1;padding:12px 16px;border-left:1px solid var(--hair);
+  font-family:var(--mono);font-size:11px;color:var(--ink-2);letter-spacing:.05em;
+}
+.meta div:first-child{border-left:0}
+.meta b{display:block;color:var(--ink);font-weight:500;font-size:13px;margin-top:2px}
+
+/* ── vertical copy ── */
+.v-copy{
+  position:absolute;left:-20px;top:0;
+  writing-mode:vertical-rl;
+  font-family:var(--serif);font-weight:700;font-size:13px;letter-spacing:.5em;
+  color:var(--ink-2);
+}
+.hero-left{position:relative;padding-left:56px}
+@media (max-width:640px){
+  .hero-left{padding-left:0}
+  .v-copy{display:none}
+}
+
+/* ── section common ── */
+section{padding:80px 0;border-bottom:1px solid var(--hair)}
+.sec-head{margin-bottom:52px}
+.sec-label{
+  font-family:var(--mono);font-size:12px;letter-spacing:.16em;color:var(--shu);
+  display:block;margin-bottom:14px;
+}
+.sec-title{
+  font-family:var(--serif);font-weight:700;
+  font-size:clamp(26px,3.4vw,36px);letter-spacing:.06em;line-height:1.5;
+}
+
+/* ── features ── */
+.feat{border-top:1px solid var(--hair-strong)}
+.feat-row{
+  display:grid;grid-template-columns:110px 280px 1fr;gap:32px;
+  padding:34px 0;border-bottom:1px solid var(--hair);
+  align-items:baseline;
+}
+.feat-row:hover .f-num{color:var(--shu)}
+.f-num{font-family:var(--mono);font-size:13px;color:var(--ink-2);transition:color .2s}
+.f-title{font-family:var(--serif);font-weight:700;font-size:20px;letter-spacing:.04em;line-height:1.6}
+.f-body{color:var(--ink-2);font-size:14.5px;max-width:44em}
+.f-body b{color:var(--ink);font-weight:700}
+@media (max-width:760px){
+  .feat-row{grid-template-columns:1fr;gap:10px;padding:28px 0}
+}
+
+/* ── pipeline ── */
+.pipe{
+  display:flex;align-items:stretch;gap:0;flex-wrap:wrap;
+  border:1px solid var(--hair-strong);background:var(--paper-2);
+}
+.pipe .step{
+  flex:1;min-width:180px;padding:26px 24px;
+  border-left:1px solid var(--hair);position:relative;
+}
+.pipe .step:first-child{border-left:0}
+.pipe .step .n{font-family:var(--mono);font-size:11px;color:var(--shu);letter-spacing:.1em;display:block;margin-bottom:10px}
+.pipe .step .t{font-family:var(--serif);font-weight:700;font-size:17px;letter-spacing:.05em;display:block;margin-bottom:8px}
+.pipe .step .d{font-size:13px;color:var(--ink-2);line-height:1.8}
+@media (max-width:760px){.pipe{flex-direction:column}.pipe .step{border-left:0;border-top:1px solid var(--hair)}.pipe .step:first-child{border-top:0}}
+.pipe-note{
+  margin-top:18px;font-family:var(--mono);font-size:12px;color:var(--ink-2);letter-spacing:.04em;
+}
+.pipe-note .shu{color:var(--shu)}
+
+/* ── screenshots ── */
+.shots{display:grid;grid-template-columns:repeat(4,1fr);gap:20px}
+@media (max-width:860px){.shots{grid-template-columns:repeat(2,1fr)}}
+.shot{border:1px solid var(--hair-strong);background:var(--paper-2);transition:transform .25s}
+.shot:hover{transform:translateY(-4px)}
+.shot img{display:block;width:100%;height:auto}
+.shot figcaption{
+  font-family:var(--mono);font-size:11px;letter-spacing:.1em;color:var(--ink-2);
+  padding:10px 12px;border-top:1px solid var(--hair);
+}
+
+/* ── install ── */
+.steps{max-width:720px}
+.step-line{
+  display:grid;grid-template-columns:64px 1fr;gap:24px;
+  padding:24px 0;border-bottom:1px solid var(--hair);align-items:baseline;
+}
+.step-line:first-child{border-top:1px solid var(--hair-strong)}
+.step-line .n{font-family:var(--mono);font-size:13px;color:var(--shu)}
+.step-line .b{font-size:15px}
+.step-line .b code{
+  font-family:var(--mono);font-size:13px;background:var(--paper-2);
+  border:1px solid var(--hair);padding:2px 8px;
+}
+.step-line .b a{color:var(--shu)}
+@media (max-width:560px){.step-line{grid-template-columns:1fr;gap:6px}}
+
+/* ── keyboard demo ── */
+.demo-shell{border:1px solid var(--hair-strong);background:var(--paper-2)}
+.demo-screen{
+  padding:18px 16px 10px;border-bottom:1px solid var(--hair-strong);min-height:120px;
+  display:flex;flex-direction:column;justify-content:flex-end;gap:8px;
+}
+.cands{
+  display:flex;gap:6px;flex-wrap:wrap;min-height:34px;align-items:center;
+}
+.cand{
+  font-family:var(--sans);font-size:14px;padding:4px 14px;
+  border:1px solid var(--hair);background:var(--key-bg);cursor:pointer;
+  transition:all .15s;white-space:nowrap;
+}
+.cand:hover{border-color:var(--ink)}
+.cand.sel{background:var(--ink);color:var(--paper);border-color:var(--ink)}
+.cand-hint{font-family:var(--mono);font-size:11px;color:var(--ink-2);letter-spacing:.05em}
+.comp{
+  font-size:22px;letter-spacing:.06em;padding:2px 4px;min-height:34px;
+  font-family:var(--sans);text-align:left;
+}
+.comp .fixed{color:var(--ink)}
+.comp .reading{
+  color:var(--ink);text-decoration:underline;
+  text-decoration-color:var(--shu);text-underline-offset:8px;text-decoration-thickness:1px;
+}
+.demo-keys{padding:14px;display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.key{
+  position:relative;height:60px;border:1px solid var(--hair-strong);
+  background:var(--key-bg);cursor:pointer;user-select:none;touch-action:none;
+  display:flex;align-items:center;justify-content:center;
+  font-family:var(--sans);font-size:20px;font-weight:500;
+  transition:background .1s,transform .1s;
+}
+.key:active{background:var(--ink);color:var(--paper);transform:scale(.97)}
+.key .sub{
+  position:absolute;font-size:9.5px;color:var(--ink-2);font-weight:400;
+  font-family:var(--sans);line-height:1;pointer-events:none;
+}
+.key .sub.l{left:7px;top:50%;transform:translateY(-50%)}
+.key .sub.u{top:6px;left:50%;transform:translateX(-50%)}
+.key .sub.r{right:7px;top:50%;transform:translateY(-50%)}
+.key .sub.d{bottom:6px;left:50%;transform:translateX(-50%)}
+.key.action{font-size:14px;font-family:var(--mono);letter-spacing:.14em}
+.key.accent{color:var(--shu)}
+.demo-cap{
+  padding:12px 16px;border-top:1px solid var(--hair);
+  font-family:var(--mono);font-size:11px;color:var(--ink-2);letter-spacing:.05em;line-height:1.8;
+}
+.demo-cap .shu{color:var(--shu)}
+@media (max-width:420px){.key{height:54px}.demo-keys{padding:10px;gap:6px}}
+
+/* ── footer ── */
+footer{padding:48px 0 64px}
+.ft{
+  display:flex;justify-content:space-between;gap:20px;flex-wrap:wrap;
+  font-family:var(--mono);font-size:11.5px;color:var(--ink-2);letter-spacing:.06em;
+}
+.ft a{color:var(--ink);text-decoration:none;border-bottom:1px solid var(--hair-strong)}
+.ft a:hover{color:var(--shu);border-color:var(--shu)}
+</style>
+</head>
+<body>
+
+<header>
+  <div class="wrap hd">
+    <a class="brand" href="#">
+      <span class="mark">那由多</span>
+      <span class="sub">NAYUTA — OFFLINE JAPANESE IME</span>
+    </a>
+    <nav>
+      <a href="#demo">入力デモ</a>
+      <a href="#features">特徴</a>
+      <a href="#how">仕組み</a>
+      <a href="#install">導入</a>
+      <a href="https://github.com/mineral232323/nayuta" target="_blank" rel="noopener">GitHub ↗</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+
+<!-- ── hero ── -->
+<section class="hero">
+  <div class="wrap hero-grid">
+    <div class="hero-left">
+      <div class="v-copy">端末の外へ、一文字も出さない。</div>
+      <div class="tagline">ANDROID IME / v0.2.20 / APACHE-2.0</div>
+      <h1 class="headline">通信ゼロの、<br><span class="shu">日本語入力</span>。</h1>
+      <p class="lead">
+        Nayuta は、入力内容を外部サーバーに<b>一切送信しない</b> AI 搭載の日本語キーボードです。
+        端末内の軽量ニューラルモデルと辞書エンジンだけで、文脈に合った自然なかな漢字変換を実現します。
+        電波のない場所でも、変換の速さは変わりません。
+      </p>
+      <div class="cta">
+        <a class="btn primary" href="https://github.com/mineral232323/nayuta/releases" target="_blank" rel="noopener">APK をダウンロード</a>
+        <a class="btn ghost" href="https://github.com/mineral232323/nayuta" target="_blank" rel="noopener">ソースコードを見る</a>
+      </div>
+      <div class="meta">
+        <div>通信<b>不要</b></div>
+        <div>学習データ<b>端末内だけ</b></div>
+        <div>変換モデル<b>ONNX / 端末内</b></div>
+        <div>ライセンス<b>Apache-2.0</b></div>
+      </div>
+    </div>
+
+    <!-- interactive demo -->
+    <div id="demo">
+      <div class="demo-shell">
+        <div class="demo-screen">
+          <div class="cands" id="cands"></div>
+          <div class="comp" id="comp"></div>
+        </div>
+        <div class="demo-keys" id="keys"></div>
+        <div class="demo-cap">
+          タップで連続入力・<span class="shu">フリック</span>で各段のかなを選択。<br>
+          このデモは簡易辞書によるシミュレーションです。
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ── features ── -->
+<section id="features">
+  <div class="wrap">
+    <div class="sec-head">
+      <span class="sec-label">01 — FEATURES</span>
+      <h2 class="sec-title">四つの、あたりまえ。</h2>
+    </div>
+    <div class="feat">
+      <div class="feat-row">
+        <span class="f-num">① / OFFLINE</span>
+        <span class="f-title">すべての処理が、端末の中。</span>
+        <span class="f-body">パスワード、メッセージ、メモ。打った文字は<b>端末の外に一歩も出ません</b>。クラウド変換に依存しないため、機内モードや地下鉄の中でも、同じ速度で変換できます。</span>
+      </div>
+      <div class="feat-row">
+        <span class="f-num">② / CONTEXT</span>
+        <span class="f-title">文脈を読んだ、候補の順番。</span>
+        <span class="f-body">辞書ベースの<b>ラティス探索</b>に、日本語向けに学習した小型 BERT モデル（ONNX）を重ねています。同音異義語や送り仮名の揺れを、入力中の文章全体の流れから判断して並べ替えます。</span>
+      </div>
+      <div class="feat-row">
+        <span class="f-num">③ / LEARNING</span>
+        <span class="f-title">使うほど、あなたの鍵盤になる。</span>
+        <span class="f-body">どの候補を選んだかという確定履歴を、<b>端末内だけでオンライン学習</b>します。よく使う固有名詞や言い回しが優先的に出る、あなた専用の変換エンジンに育ちます。</span>
+      </div>
+      <div class="feat-row">
+        <span class="f-num">④ / UI</span>
+        <span class="f-title">打つ手間を、削る鍵盤。</span>
+        <span class="f-body">日本語 12 キーの連続フリック、文節の区切り直し、QWERTY 英字入力と英単語予測、キーの高さやレイアウトの細かい調整、ユーザー辞書の登録まで。<b>日常のタイピングストレス</b>を減らす操作をそろえています。</span>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ── how it works ── -->
+<section id="how">
+  <div class="wrap">
+    <div class="sec-head">
+      <span class="sec-label">02 — HOW IT WORKS</span>
+      <h2 class="sec-title">ひとつの変換の、内側。</h2>
+    </div>
+    <div class="pipe">
+      <div class="step">
+        <span class="n">STEP 01</span>
+        <span class="t">かな入力</span>
+        <span class="d">フリック入力を読み列として扱います。文節の伸縮やカーソル移動にも対応。</span>
+      </div>
+      <div class="step">
+        <span class="n">STEP 02</span>
+        <span class="t">ラティス探索</span>
+        <span class="d">内蔵辞書から読みに合う単語連鎖をグラフとして構築し、コストの低い候補列を列挙します。</span>
+      </div>
+      <div class="step">
+        <span class="n">STEP 03</span>
+        <span class="t">ニューラル再ランク</span>
+        <span class="d">軽量 BERT モデルが前後の文脈を読み、候補のスコアをリアルタイムに付け直します。</span>
+      </div>
+      <div class="step">
+        <span class="n">STEP 04</span>
+        <span class="t">表層の補正</span>
+        <span class="d">表記ゆれを文脈に合わせて微調整し、誤変換を減らした上で候補バーに表示します。</span>
+      </div>
+    </div>
+    <p class="pipe-note">
+      <span class="shu">*</span> 選択された候補は確定履歴として端末内で学習され、次回以降のスコアに反映されます。辞書・モデル・学習、すべてが端末内で閉じます。
+    </p>
+  </div>
+</section>
+
+<!-- ── screenshots ── -->
+<section>
+  <div class="wrap">
+    <div class="sec-head">
+      <span class="sec-label">03 — SCREENS</span>
+      <h2 class="sec-title">実機の、そのまま。</h2>
+    </div>
+    <div class="shots">
+      <figure class="shot">
+        <img src="../docs/screenshots/kana.png" alt="かな入力画面" loading="lazy">
+        <figcaption>12キー フリック入力</figcaption>
+      </figure>
+      <figure class="shot">
+        <img src="../docs/screenshots/convert.png" alt="変換候補" loading="lazy">
+        <figcaption>文脈を反映した変換候補</figcaption>
+      </figure>
+      <figure class="shot">
+        <img src="../docs/screenshots/qwerty.png" alt="QWERTY 英字入力" loading="lazy">
+        <figcaption>QWERTY 英字入力</figcaption>
+      </figure>
+      <figure class="shot">
+        <img src="../docs/screenshots/settings.png" alt="設定画面" loading="lazy">
+        <figcaption>設定画面</figcaption>
+      </figure>
+    </div>
+  </div>
+</section>
+
+<!-- ── install ── -->
+<section id="install">
+  <div class="wrap">
+    <div class="sec-head">
+      <span class="sec-label">04 — GET STARTED</span>
+      <h2 class="sec-title">三歩で、鍵盤に。</h2>
+    </div>
+    <div class="steps">
+      <div class="step-line">
+        <span class="n">手順 1</span>
+        <span class="b"><a href="https://github.com/mineral232323/nayuta/releases" target="_blank" rel="noopener">GitHub Releases</a> から <code>app-release.apk</code> をダウンロードしてインストールします。Android Studio などの開発環境は不要です。</span>
+      </div>
+      <div class="step-line">
+        <span class="n">手順 2</span>
+        <span class="b">Android の <code>設定 → システム → 言語と入力 → 画面キーボード</code> で Nayuta をオンにします。</span>
+      </div>
+      <div class="step-line">
+        <span class="n">手順 3</span>
+        <span class="b">文字入力欄をタップし、キーボード切替アイコンから Nayuta を選べば、もう通信しない鍵盤のできあがりです。</span>
+      </div>
+    </div>
+    <p class="pipe-note" style="margin-top:28px">
+      <span class="shu">*</span> アプリ内から新バージョンの通知・署名検証・アップデートが可能です。ソースからビルドする場合は <a href="https://github.com/mineral232323/nayuta" style="color:var(--shu)">README</a> を参照してください。
+    </p>
+  </div>
+</section>
+
+</main>
+
+<footer>
+  <div class="wrap ft">
+    <div>NAYUTA — 通信不要の AI 日本語キーボード</div>
+    <div>
+      <a href="https://github.com/mineral232323/nayuta" target="_blank" rel="noopener">GitHub</a>
+      &nbsp;/&nbsp;
+      <a href="https://github.com/mineral232323/nayuta/releases" target="_blank" rel="noopener">Releases</a>
+      &nbsp;/&nbsp;Apache-2.0
+    </div>
+  </div>
+</footer>
+
+<script>
+(function(){
+  "use strict";
+  var KEYS = [
+    {k:["あ","い","う","え","お"]},
+    {k:["か","き","く","け","こ"]},
+    {k:["さ","し","す","せ","そ"]},
+    {k:["た","ち","つ","て","と"]},
+    {k:["な","に","ぬ","ね","の"]},
+    {k:["は","ひ","ふ","へ","ほ"]},
+    {k:["ま","み","む","め","も"]},
+    {k:["や",null,"ゆ",null,"よ"]},
+    {k:["ら","り","る","れ","ろ"]},
+    {p:["、","。","！","？","ー"]},
+    {k:["わ","を","ん",null,null]},
+    {act:"bs",label:"⌫"}
+  ];
+  var DICT = {
+    "きょう":["今日","京","境地"],
+    "やま":["山","夜間","矢"],
+    "かわ":["川","河","皮"],
+    "はな":["花","鼻","話"],
+    "あめ":["雨","飴","天"],
+    "そら":["空","宙"],
+    "にほん":["日本","二本"],
+    "にっぽん":["日本"],
+    "ごはん":["ご飯"],
+    "ねこ":["猫"],
+    "いぬ":["犬"],
+    "ともだち":["友達"],
+    "かんじ":["漢字","幹事"],
+    "ひらがな":["平仮名"],
+    "かたかな":["片仮名"],
+    "かんじへんかん":["漢字変換"],
+    "やすみ":["休み"],
+    "はし":["橋","箸","端"],
+    "さくら":["桜"],
+    "にわ":["庭"],
+    "あさ":["朝"],
+    "ゆき":["雪","行き"],
+    "つき":["月"],
+    "ほし":["星"],
+    "うみ":["海"],
+    "でんわ":["電話"],
+    "けいたい":["携帯"],
+    "ことば":["言葉"],
+    "こころ":["心"],
+    "あした":["明日"],
+    "あたらしい":["新しい"],
+    "たべる":["食べる"],
+    "あるく":["歩く"],
+    "おもう":["思う"],
+    "にほんご":["日本語"],
+    "にゅうりょく":["入力"],
+    "へんかん":["変換"],
+    "じしょ":["辞書"],
+    "がっこう":["学校"],
+    "せんせい":["先生"],
+    "くるま":["車"],
+    "でんしゃ":["電車"],
+    "かいしゃ":["会社"],
+    "しごと":["仕事"],
+    "げんき":["元気"],
+    "たのしい":["楽しい"],
+    "うつくしい":["美しい"],
+    "とおい":["遠い"]
+  };
+
+  var fixed = "";
+  var reading = "";
+  var candList = [];
+  var candSel = 0;
+  var lastKeyIdx = -1, lastTapAt = 0, tapPos = 0;
+
+  var candsEl = document.getElementById("cands");
+  var compEl = document.getElementById("comp");
+  var keysEl = document.getElementById("keys");
+
+  function longestMatch(s){
+    for (var len = Math.min(s.length, 10); len > 0; len--){
+      if (DICT[s.slice(0, len)]) return len;
+    }
+    return 0;
+  }
+  function compose(r){
+    var out = "", i = 0;
+    while (i < r.length){
+      var m = longestMatch(r.slice(i));
+      if (m){ out += DICT[r.slice(i, i + m)][0]; i += m; }
+      else  { out += r[i]; i += 1; }
+    }
+    return out;
+  }
+  function firstSeg(r){
+    var m = longestMatch(r);
+    if (!m) return null;
+    var word = r.slice(0, m);
+    var rest = compose(r.slice(m));
+    return { word: word, rest: rest, alts: DICT[word] };
+  }
+  function refresh(){
+    compEl.innerHTML = "";
+    var f = document.createElement("span");
+    f.className = "fixed"; f.textContent = fixed;
+    compEl.appendChild(f);
+    if (reading){
+      var r = document.createElement("span");
+      r.className = "reading"; r.textContent = compose(reading);
+      compEl.appendChild(r);
+    }
+    candsEl.innerHTML = "";
+    candList = []; candSel = 0;
+    if (reading){
+      var seg = firstSeg(reading);
+      if (seg){
+        candList = seg.alts.map(function(a){ return a + seg.rest; });
+        if (seg.rest) candList.push(reading);
+      } else {
+        candList = [reading];
+      }
+    }
+    if (candList.length){
+      candList.forEach(function(c, i){
+        var b = document.createElement("button");
+        b.className = "cand" + (i === candSel ? " sel" : "");
+        b.textContent = c;
+        b.addEventListener("click", function(){ commit(c); });
+        candsEl.appendChild(b);
+      });
+    } else if (!fixed){
+      var h = document.createElement("span");
+      h.className = "cand-hint";
+      h.textContent = "キーをタップまたはフリックしてみてください";
+      candsEl.appendChild(h);
+    }
+  }
+  function commit(text){
+    fixed += text;
+    reading = "";
+    refresh();
+  }
+  function confirmSel(){
+    if (candList.length) commit(candList[candSel]);
+  }
+  function nextCand(){
+    if (candList.length > 1){
+      candSel = (candSel + 1) % candList.length;
+      var bs = candsEl.querySelectorAll(".cand");
+      for (var i = 0; i < bs.length; i++) bs[i].classList.toggle("sel", i === candSel);
+    } else {
+      confirmSel();
+    }
+  }
+  function backspace(){
+    if (reading) reading = reading.slice(0, -1);
+    else fixed = fixed.slice(0, -1);
+    refresh();
+  }
+  function append(ch){
+    reading += ch;
+    refresh();
+  }
+
+  KEYS.forEach(function(k, idx){
+    var el = document.createElement("div");
+    el.className = "key";
+    if (k.act === "bs"){
+      el.classList.add("action", "accent");
+      el.textContent = k.label;
+      el.addEventListener("pointerup", function(e){ e.preventDefault(); backspace(); });
+      keysEl.appendChild(el);
+      return;
+    }
+    var ks = k.k || k.p;
+    var hasFlick = !!k.k;
+    if (hasFlick){
+      [["l",1],["u",2],["r",3],["d",4]].forEach(function(d){
+        if (!ks[d[1]]) return;
+        var s = document.createElement("span");
+        s.className = "sub " + d[0];
+        s.textContent = ks[d[1]];
+        el.appendChild(s);
+      });
+    }
+    var center = document.createElement("span");
+    center.textContent = ks[0];
+    el.appendChild(center);
+
+    var sx = 0, sy = 0, moved = false, down = false;
+    el.addEventListener("pointerdown", function(e){
+      e.preventDefault();
+      down = true; moved = false;
+      sx = e.clientX; sy = e.clientY;
+      if (el.setPointerCapture) el.setPointerCapture(e.pointerId);
+    });
+    el.addEventListener("pointermove", function(e){
+      if (!down) return;
+      var dx = e.clientX - sx, dy = e.clientY - sy;
+      if (Math.abs(dx) > 18 || Math.abs(dy) > 18) moved = true;
+    });
+    el.addEventListener("pointerup", function(e){
+      if (!down) return;
+      down = false;
+      e.preventDefault();
+      var ch;
+      if (moved && hasFlick){
+        var dx = e.clientX - sx, dy = e.clientY - sy;
+        var dir = Math.abs(dx) > Math.abs(dy) ? (dx > 0 ? 3 : 1) : (dy > 0 ? 4 : 2);
+        ch = ks[dir] || ks[0];
+        lastKeyIdx = -1;
+      } else {
+        var live = [];
+        for (var j = 0; j < ks.length; j++) if (ks[j]) live.push(j);
+        var now = Date.now();
+        if (idx === lastKeyIdx && now - lastTapAt < 900){
+          tapPos = (tapPos + 1) % live.length;
+        } else {
+          tapPos = 0;
+        }
+        ch = ks[live[tapPos]];
+        lastKeyIdx = idx; lastTapAt = now;
+      }
+      if (ch) append(ch);
+    });
+    keysEl.appendChild(el);
+  });
+
+  var convKey = document.createElement("div");
+  convKey.className = "key action accent";
+  convKey.textContent = "次候補";
+  convKey.addEventListener("pointerup", function(e){ e.preventDefault(); nextCand(); });
+  var okKey = document.createElement("div");
+  okKey.className = "key action";
+  okKey.textContent = "確定";
+  okKey.addEventListener("pointerup", function(e){ e.preventDefault(); confirmSel(); });
+  keysEl.appendChild(convKey);
+  keysEl.appendChild(okKey);
+
+  refresh();
+})();
+</script>
+</body>
+</html>
