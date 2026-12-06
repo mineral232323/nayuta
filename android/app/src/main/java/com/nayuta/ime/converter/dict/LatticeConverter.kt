@@ -283,6 +283,7 @@ class LatticeConverter(
             for (c in sortCandidatesByCost(entries)) out.add(c.surface)
         }
         out.add(hira2kata(reading))
+        Numeral.parseCompound(reading)?.let { out.add(it) }
         out.add(reading)
         return out.toList()
     }
@@ -338,9 +339,21 @@ class LatticeConverter(
             // 1 位経路の各文節について辞書候補と局所スコア s1_local を組み立てる
             val source = dictionarySource(d, MAX_CANDIDATES)
             val spanCands = best.map { a ->
+                val spanRead = reading.substring(a.start, a.end)
+                val baseCands = source.candidates(reading, a.start, a.end).orEmpty()
+                val numSurf = if (spanRead.length >= 2) Numeral.parseCompound(spanRead) else null
+                val withNum = if (
+                    numSurf != null &&
+                    baseCands.size < refiner.maxCandidates &&
+                    baseCands.none { it.surface == numSurf }
+                ) {
+                    baseCands + ArcCandidate(numSurf, Numeral.DEFAULT_NUMERAL_COST)
+                } else {
+                    baseCands
+                }
                 buildRefinerSpanCandidates(
                     chosen = a,
-                    dictCandidates = source.candidates(reading, a.start, a.end).orEmpty(),
+                    dictCandidates = withNum,
                     maxCandidates = refiner.maxCandidates,
                 )
             }

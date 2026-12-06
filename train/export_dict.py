@@ -134,7 +134,7 @@ def main() -> None:
                     help="パック済みバイナリ辞書の出力先（空文字で無効）")
     args = ap.parse_args()
 
-    ents: Dict[str, List[Tuple[int, str]]] = defaultdict(list)
+    ents: Dict[str, List[Tuple[int, str, int]]] = defaultdict(list)
     with open(args.lexicon, encoding="utf-8") as f:
         for line in f:
             parts = line.rstrip("\n").split("\t")
@@ -145,12 +145,16 @@ def main() -> None:
                 cost = int(parts[3])
             else:
                 cost = 0
-            ents[rd].append((cost, surf))
+            count = int(parts[2]) if len(parts) >= 3 and parts[2].isdigit() else 0
+            ents[rd].append((cost, surf, count))
 
     rows: List[Tuple[str, str, int]] = []
     for rd, lst in ents.items():
-        lst.sort(key=lambda x: (x[0], x[1]))
-        for cost, surf in lst[: args.topk]:
+        # コーパスで観測した候補（count>0）を先に残す。
+        # 頻度の多い読み（`じん` など）では未観測の高コスト候補が多く、
+        # コストだけで切ると観測済みの `人` が topk から溢れることがある。
+        lst.sort(key=lambda x: (x[2] == 0, x[0], x[1]))
+        for cost, surf, _count in lst[: args.topk]:
             rows.append((rd, surf, cost))
 
     rows.sort(key=lambda r: (r[0].encode("utf-16-be"), r[1].encode("utf-16-be")))

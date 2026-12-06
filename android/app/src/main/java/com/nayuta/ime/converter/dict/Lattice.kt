@@ -126,6 +126,12 @@ internal fun buildLattice(
                     added++
                 }
             }
+            if (j - i >= 2) {
+                val numSurf = Numeral.parseCompound(read.substring(i, j))
+                if (numSurf != null && seen.size < maxCandidates && seen.add(numSurf)) {
+                    byStart[i].add(Arc(i, j, numSurf, Numeral.DEFAULT_NUMERAL_COST))
+                }
+            }
             for (u in userEntries(read.substring(i, j))) {
                 // 同じ表記が辞書側にもあるときは、弧を 2 本にするのではなく
                 // 既存の弧のコストをユーザー辞書のコストに差し替える（最優先を保証）。

@@ -438,6 +438,34 @@ class LatticeConverterTest {
         assertEquals("BETA が dev 最良値と不一致", 0.5f, beta, 1e-6f)
     }
 
+    // ------------------------------------------------------------------
+    // 数詞ラティス拡張
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `Numeral は複合数詞を算用数字に変換し曖昧な単一語は無視する`() {
+        assertEquals("1991", Numeral.parseCompound("せんきゅうひゃくきゅうじゅういち"))
+        assertEquals("2005", Numeral.parseCompound("にせんご"))
+        assertEquals("300", Numeral.parseCompound("さんびゃく"))
+        assertEquals("45", Numeral.parseCompound("よんじゅうご"))
+        assertEquals("100", Numeral.parseCompound("ひゃく"))
+        assertEquals("15000", Numeral.parseCompound("いちまんごせん"))
+        // 単一の曖昧語は対象外
+        assertNull(Numeral.parseCompound("に"))
+        assertNull(Numeral.parseCompound("せん"))
+        assertNull(Numeral.parseCompound("ご"))
+        assertNull(Numeral.parseCompound("じゅう"))
+    }
+
+    @Test
+    fun `buildLattice は辞書に無い複合数詞スパンへ数字弧を補う`() {
+        val src = FakeSource(mapOf("ねん" to listOf("年" to 480)))
+        val l = buildLattice("せんきゅうひゃくきゅうじゅういちねん", src, MAX_SPAN_LEN, 8, UNKNOWN_COST, noUser)
+        val arcs = latticeArcs(l, 0).filter { it.end == 16 }
+        assertTrue("1991 の数詞弧が無い: $arcs", arcs.any { it.surface == "1991" })
+        assertEquals(Numeral.DEFAULT_NUMERAL_COST, arcs.single { it.surface == "1991" }.cost)
+    }
+
     private companion object {
         /** テスト用の未知語コスト（`Dictionary.unknownCost` と同じ 2500）。 */
         const val UNKNOWN_COST = 2500

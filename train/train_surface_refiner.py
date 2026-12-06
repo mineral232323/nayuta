@@ -47,10 +47,10 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from train.surface_refiner import (  # noqa: E402
     MAX_CAND_LEN,
     MAX_K,
+    MODERNBERT_ARCHS,
     REFINER_MAX_CTX,
-    PRETRAINED_NAME,
     RefinerSample,
-    RefinerVocab,
+    RefinerVocabLike,
     apply_cand_mask,
     apply_teacher_init,
     augment_corrupt,
@@ -59,10 +59,15 @@ from train.surface_refiner import (  # noqa: E402
     collate_samples,
     deterministic_mask_sample,
     fuse_scores_np,
+    load_refiner_vocab,
     refiner_losses,
+    resolve_model_name,
     roc_auc,
     segments_to_sample,
 )
+
+# char 語彙（android の変換器と同じ vocab.txt）の既定パス。modernbert-* では使わない。
+DEFAULT_CHAR_VOCAB = "android/app/src/main/assets/model/vocab.txt"
 
 
 # ---------------------------------------------------------------------------
@@ -137,7 +142,7 @@ def _apply_gate(
 def _forward_samples(
     model: nn.Module,
     samples: Sequence[RefinerSample],
-    vocab: RefinerVocab,
+    vocab: RefinerVocabLike,
     device: torch.device,
     *,
     max_ctx: int,
@@ -181,7 +186,7 @@ def _forward_samples(
 def evaluate_dev(
     model: nn.Module,
     samples: Sequence[RefinerSample],
-    vocab: RefinerVocab,
+    vocab: RefinerVocabLike,
     device: torch.device,
     *,
     max_ctx: int,
@@ -320,6 +325,10 @@ def save_checkpoint(
     mask_id: int,
     k: int,
     cand_len: int,
+    vocab_type: str = "char",
+    tokenizer: str = "",
+    mask_token_id: int = 4,
+    cand_emb_norm: bool = False,
     metrics: Mapping[str, Any],
 ) -> None:
     """最良チェックポイントを ``.tmp`` 経由で原子的に保存する。"""
@@ -336,6 +345,11 @@ def save_checkpoint(
             "mask_id": int(mask_id),
             "k": int(k),
             "cand_len": int(cand_len),
+            "vocab_type": vocab_type,
+            "tokenizer": tokenizer,
+            "span_dropout": float(getattr(model, "span_dropout", 0.0)),
+            "mask_token_id": int(mask_token_id),
+            "cand_emb_norm": bool(cand_emb_norm),
             "gamma_cand": float(model.gamma_cand.item()),  # type: ignore[attr-defined]
             "metrics": dict(metrics),
             "model": model.state_dict(),
@@ -411,15 +425,44 @@ def main() -> None:
     ap.add_argument(
         "--arch",
         default="teacher-12l",
-        choices=["teacher-12l", "pretrained-1l", "pretrained-2l", "scratch-tiny"],
-        help="teacher-12l=精度上限+蒸留教師 / pretrained-Nl=先頭N層の生徒 / scratch-tiny=CPU スモーク",
+        choices=[
+            "teacher-12l",
+            "pretrained-1l",
+            "pretrained-2l",
+            "pretrained-4l",
+            "pretrained-6l",
+            "student-4l-384",
+            "student-6l-384",
+            "modernbert-30m",
+            "modernbert-70m",
+            "scratch-tiny",
+        ],
+        help=(
+            "teacher-12l=精度上限+蒸留教師 / pretrained-Nl=事前学習N層の生徒 / "
+            "student-Nl-384=軽量生徒 / modernbert-30m・70m=ModernBERT-ja（サブワード語彙）"
+        ),
     )
-    ap.add_argument("--model-name", default=PRETRAINED_NAME)
-    ap.add_argument("--vocab", default="android/app/src/main/assets/model/vocab.txt")
+    # 既定のモデル名は arch から解決する（modernbert-* は sbintuitions/modernbert-ja-*）
+    ap.add_argument("--model-name", default="", help="HF モデル名（省略時は arch から解決）")
+    ap.add_argument(
+        "--vocab",
+        default="",
+        help=(
+            "語彙ファイル or トークナイザ名・ディレクトリ（省略時は char なら "
+            f"{DEFAULT_CHAR_VOCAB}、subword なら --model-name）"
+        ),
+    )
+    ap.add_argument(
+        "--vocab-type",
+        default="",
+        choices=["", "char", "subword"],
+        help="語彙の種類（省略時は arch から推定：modernbert-* は subword）",
+    )
     ap.add_argument("--train", required=True, help="学習用 JSONL（build_refiner_data.py の出力）")
     ap.add_argument("--dev", default="", help="検証用 JSONL（省略時は train をシャッフルして 5%% 分割）")
     ap.add_argument("--out", required=True, help="最良チェックポイント保存先 .pt")
     ap.add_argument("--init-ckpt", default="", help="既存チェックポイントから再開")
+    ap.add_argument("--init-encoder", default="", help="MLM 事前学習済み encoder 重み .pt を読み込む")
     ap.add_argument(
         "--init-from-teacher",
         default="",
@@ -433,7 +476,7 @@ def main() -> None:
     ap.add_argument("--cand-raw-weight", type=float, default=0.3, help="L_cand_raw の重み")
     ap.add_argument("--err-pos-weight", type=float, default=3.0, help="BCE の pos_weight")
     ap.add_argument("--p-corrupt", type=float, default=0.25, help="合成誤り置換のスパン確率")
-    ap.add_argument("--p-mask", type=float, default=0.30, help="Mask-Predict ビューの確率")
+    ap.add_argument("--p-mask", type=float, default=0.35, help="Mask-Predict ビューの確率")
     ap.add_argument("--tau-mask", type=float, default=0.25, help="dev 指標の Mask 発動閾値")
     ap.add_argument("--tau-err-apply", type=float, default=0.25, help="dev 指標の自動適用閾値")
     ap.add_argument("--tau-margin", type=float, default=0.5, help="dev 指標の適用マージン")
@@ -444,12 +487,26 @@ def main() -> None:
     ap.add_argument("--limit-train", type=int, default=0)
     ap.add_argument("--limit-dev", type=int, default=0)
     ap.add_argument("--epochs", type=int, default=3)
-    ap.add_argument("--batch-sentences", type=int, default=16)
+    ap.add_argument(
+        "--batch-sentences",
+        "--batch-size",
+        dest="batch_sentences",
+        type=int,
+        default=16,
+        help="1 バッチの文数（--batch-size でも指定できる）",
+    )
     ap.add_argument("--grad-accum", type=int, default=1)
     ap.add_argument("--lr", type=float, default=3e-5)
     ap.add_argument("--weight-decay", type=float, default=0.01)
     ap.add_argument("--warmup-ratio", type=float, default=0.06)
     ap.add_argument("--dropout", type=float, default=0.1)
+    ap.add_argument("--span-dropout", type=float, default=0.0, help="cand_head 内の h_span ドロップ率")
+    ap.add_argument(
+        "--cand-emb-norm",
+        action="store_true",
+        help="候補表記の埋め込みを LayerNorm して h_ctx とスケールを揃える（ModernBERT 向け）",
+    )
+    ap.add_argument("--init-svd", action="store_true", help="384 次元生徒の埋め込みを SVD で初期化する")
     ap.add_argument("--init-gamma", type=float, default=1.0)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--log-every", type=int, default=20)
@@ -465,10 +522,14 @@ def main() -> None:
         amp_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
     print(f"device={device} amp={amp_dtype} arch={args.arch}", flush=True)
 
-    vocab = RefinerVocab(args.vocab)
+    # arch から HF モデル名と語彙種別を解決する（modernbert-* は subword トークナイザ）
+    model_name = resolve_model_name(args.arch, args.model_name)
+    vocab_type = args.vocab_type or ("subword" if args.arch in MODERNBERT_ARCHS else "char")
+    vocab_src = args.vocab or (model_name if vocab_type == "subword" else DEFAULT_CHAR_VOCAB)
+    vocab = load_refiner_vocab(vocab_src, model_name=model_name, vocab_type=vocab_type)
     print(
-        f"vocab: size={vocab.size} pad={vocab.pad} unk={vocab.unk} "
-        f"cls={vocab.cls} sep={vocab.sep} mask={vocab.mask}",
+        f"vocab: type={vocab_type} src={vocab_src} size={vocab.size} pad={vocab.pad} "
+        f"unk={vocab.unk} cls={vocab.cls} sep={vocab.sep} mask={vocab.mask}",
         flush=True,
     )
 
@@ -518,16 +579,33 @@ def main() -> None:
     model = build_surface_refiner(
         args.arch,
         vocab_size=vocab.size,
-        model_name=args.model_name,
+        model_name=model_name,
         dropout=args.dropout,
         init_gamma=args.init_gamma,
         layer_select=args.layer_select,
         max_cand_len=args.cand_len,
+        span_dropout=args.span_dropout,
+        cand_emb_norm=bool(args.cand_emb_norm),
+        mask_token_id=int(vocab.mask),
     )
+    if args.init_svd:
+        from train.surface_reranker import init_student_embeddings_svd
+
+        init_student_embeddings_svd(model, model_name)
+        print(f"initialized embeddings via SVD from {model_name}", flush=True)
     if args.init_ckpt:
         ck = torch.load(args.init_ckpt, map_location="cpu", weights_only=False)
         model.load_state_dict(ck["model"], strict=False)
         print(f"loaded init checkpoint: {args.init_ckpt}", flush=True)
+    elif args.init_encoder:
+        eck = torch.load(args.init_encoder, map_location="cpu", weights_only=False)
+        res = model.encoder.load_state_dict(eck["encoder"], strict=False)
+        non_pooler_missing = [k for k in res.missing_keys if not k.startswith("pooler.")]
+        if res.unexpected_keys or non_pooler_missing:
+            raise RuntimeError(
+                f"init_encoder key mismatch: missing={non_pooler_missing} unexpected={res.unexpected_keys}"
+            )
+        print(f"loaded pretrained encoder: {args.init_encoder} (ignored pooler={res.missing_keys})", flush=True)
     elif args.init_from_teacher:
         copied = apply_teacher_init(model, args.init_from_teacher, layer_select=args.layer_select)
         print(
@@ -552,6 +630,9 @@ def main() -> None:
             dropout=args.dropout,
             layer_select=tck.get("layer_select", "first"),
             max_cand_len=int(tck.get("cand_len", args.cand_len)),
+            span_dropout=float(tck.get("span_dropout", 0.0)),
+            cand_emb_norm=bool(tck.get("cand_emb_norm", False)),
+            mask_token_id=int(tck.get("mask_token_id", tck.get("mask_id", 4))),
         )
         teacher.load_state_dict(tck["model"])
         teacher.to(device).eval()
@@ -757,13 +838,17 @@ def main() -> None:
                 model,
                 arch=args.arch,
                 vocab_size=vocab.size,
-                model_name=args.model_name,
+                model_name=model_name,
+                vocab_type=vocab_type,
+                tokenizer=vocab_src if vocab_type == "subword" else "",
                 layer_select=args.layer_select,
                 max_ctx=args.max_ctx,
                 sep_id=vocab.sep,
                 mask_id=vocab.mask,
                 k=args.max_k,
                 cand_len=args.cand_len,
+                mask_token_id=int(vocab.mask),
+                cand_emb_norm=bool(args.cand_emb_norm),
                 metrics=best_metrics,
             )
             print(f"  -> saved best checkpoint to {args.out}", flush=True)
@@ -775,13 +860,17 @@ def main() -> None:
             model,
             arch=args.arch,
             vocab_size=vocab.size,
-            model_name=args.model_name,
+            model_name=model_name,
+            vocab_type=vocab_type,
+            tokenizer=vocab_src if vocab_type == "subword" else "",
             layer_select=args.layer_select,
             max_ctx=args.max_ctx,
             sep_id=vocab.sep,
             mask_id=vocab.mask,
             k=args.max_k,
             cand_len=args.cand_len,
+            mask_token_id=int(vocab.mask),
+            cand_emb_norm=bool(args.cand_emb_norm),
             metrics={"note": "dev empty"},
         )
         print(f"saved final checkpoint to {args.out}", flush=True)

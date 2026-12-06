@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# v3 の辞書 / bigram を GitHub の assets リポジトリへ公開する。
+# v6 の辞書 / bigram を GitHub の assets リポジトリへ公開する。
 #
-#   bash scripts/publish_v3_assets.sh          # 既定タグ v3 へアップロード
-#   bash scripts/publish_v3_assets.sh v3
+#   bash scripts/publish_v3_assets.sh          # 既定タグ v6 へアップロード
+#   bash scripts/publish_v3_assets.sh v6
 #   NAYUTA_ASSETS_REPO=owner/repo bash scripts/publish_v3_assets.sh
 #
 # 事前に android/app/src/main/assets/dict/ に lexicon.ndict と bigram.bin を
@@ -11,7 +11,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 REPO="${NAYUTA_ASSETS_REPO:-Mineral232323/nayuta-assets}"
-TAG="${1:-v3}"
+TAG="${1:-v6}"
 LEX=android/app/src/main/assets/dict/lexicon.ndict
 BIG=android/app/src/main/assets/dict/bigram.bin
 
@@ -29,8 +29,8 @@ if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
     gh release upload "$TAG" "$LEX" "$BIG" -R "$REPO" --clobber
 else
     gh release create "$TAG" -R "$REPO" \
-        --title "Nayuta v3 assets" \
-        --notes "v3 辞書（50万読み）と 20万語 bigram。CI の fetch_assets.sh が参照する。" \
+        --title "Nayuta v6 assets" \
+        --notes "v6 辞書（50万読み）と 20万語 bigram。CI の fetch_assets.sh が参照する。" \
         "$LEX" "$BIG"
 fi
 echo "published: https://github.com/$REPO/releases/tag/$TAG"

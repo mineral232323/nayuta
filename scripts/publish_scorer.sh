@@ -2,16 +2,16 @@
 # 学習済み int8 scorer を GitHub assets リリースへ公開する。
 #
 #   bash scripts/publish_scorer.sh [onnx] [tag]
-#   # 既定: logs/retrain_v4/scorer_v4a_int8.onnx を model-v4a-rerank へ
+#   # 既定: logs/exp_v6_stage1/scorer_v6_sup_lw_int8.onnx を model-v6-rerank へ
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-SRC="${1:-logs/retrain_v4/scorer_v4a_int8.onnx}"
-TAG="${2:-model-v4a-rerank}"
+SRC="${1:-logs/exp_v6_stage1/scorer_v6_sup_lw_int8.onnx}"
+TAG="${2:-model-v6-rerank}"
 REPO="${NAYUTA_SCORER_REPO:-Mineral232323/nayuta-assets}"
 
 if [[ ! -f "$SRC" ]]; then
-    echo "error: $SRC がありません" >&2
+    echo "error: $SRC がありません（別の ONNX を使うなら第 1 引数でパスを指定してください）" >&2
     exit 1
 fi
 
@@ -26,7 +26,7 @@ if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
 else
     gh release create "$TAG" -R "$REPO" \
         --title "Nayuta rerank scorer" \
-        --notes "listwise 再ランク学習済み int8 ONNX。CI の fetch_assets.sh が参照する。" \
+        --notes "listwise 再ランク学習済み int8 ONNX（v6）。CI の fetch_assets.sh が参照する。" \
         "$tmp/scorer.onnx"
 fi
 echo "published: https://github.com/$REPO/releases/tag/$TAG"

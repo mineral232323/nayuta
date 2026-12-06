@@ -50,6 +50,7 @@ from train.analyze_errors_v4 import (  # noqa: E402
 from train.conv import Arc, Candidate  # noqa: E402
 from train.evaluate_v2 import OnnxScorer, gold_info  # noqa: E402
 from train.make_eval_set import load_excluded  # noqa: E402
+from train.numeral import parse_japanese_numeral  # noqa: E402
 from train.prep_data import crc32  # noqa: E402
 
 # logp が未計算の候補に与える既定値（1 段目本体と同じ）
@@ -109,6 +110,10 @@ def _span_candidates(
     dict_cands = list(lex.candidates(span_read))[:max_candidates]
     surfaces = [c.surface for c in dict_cands]
     cost_of = {c.surface: float(c.cost) for c in dict_cands}
+    parsed_num = parse_japanese_numeral(span_read) if len(span_read) >= 2 else None
+    if parsed_num and parsed_num[1] and parsed_num[0] not in cost_of and len(surfaces) < max_candidates:
+        surfaces.append(parsed_num[0])
+        cost_of[parsed_num[0]] = 12.0
     if pred.surface not in cost_of:
         # 1 段目トップ 1 の表記が辞書上位に入っていない場合（未知語弧など）は末尾に足す
         cost_of[pred.surface] = float(pred.cost)

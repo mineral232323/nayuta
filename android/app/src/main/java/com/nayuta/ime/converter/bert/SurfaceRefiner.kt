@@ -31,13 +31,17 @@ internal class EncodedRefinerInput(
  * 1 文分の Refiner 入力を組み立てる。
  *
  * 形式は `train/surface_refiner.encode_refiner_input` / `encode_candidates` と同一:
- * `[CLS] context(末尾最大 [maxCtx] 文字) [SEP] s_0 ... s_{W-1} [SEP]`。
+ * `[CLS] context(末尾最大 [maxCtx]) [SEP] s_0 ... s_{W-1} [SEP]`。
  *
- * - 各文節 `w` の `[starts[w], ends[w])` は文字単位 1:1 で対応する
+ * - 各文節 `w` の `[starts[w], ends[w])` はトークン単位 1:1 で対応する
  * - 空表記は `[UNK]` 1 トークンに置き換え、必ず `1 <= starts[w] < ends[w] <= seqLen - 1` を保つ
- * - 候補文字は先頭最大 [maxCandLen] 文字だけを詰め、パディングは [pad]・マスク `0`
+ * - 候補文字は先頭最大 [maxCandLen] トークンだけを詰め、パディングは [pad]・マスク `0`
  *
- * @param encodeText 文字列 → id 列の変換（本番は [CharVocab.encode]）。
+ * 文脈の切り詰め方は語彙によって変わる（文字語彙は文字数、サブワード語彙は
+ * トークン数）ので、[encodeCtx] として差し替えられるようにしてある。
+ *
+ * @param encodeCtx 文脈文字列と [maxCtx] から id 列を作る変換（サブワード語彙向け）。
+ * @param encodeText 表記文字列 → id 列の変換（本番は [CharVocab.encode] / [UnigramVocab.encode]）。
  */
 internal fun encodeRefinerInput(
     context: String,
@@ -50,9 +54,10 @@ internal fun encodeRefinerInput(
     sep: Long,
     unk: Long,
     pad: Long,
+    encodeCtx: (String, Int) -> LongArray,
     encodeText: (String) -> LongArray,
 ): EncodedRefinerInput {
-    val ctxIds = if (context.isEmpty()) LongArray(0) else encodeText(context.takeLast(maxCtx))
+    val ctxIds = if (context.isEmpty()) LongArray(0) else encodeCtx(context, maxCtx)
 
     val seq = ArrayList<Long>(ctxIds.size + 16)
     seq.add(cls)
@@ -105,6 +110,85 @@ internal fun encodeRefinerInput(
     )
 }
 
+/**
+ * 文字語彙（[CharVocab]）向けの従来 API。文脈は末尾 [maxCtx] **文字**で切ってから id 化する。
+ *
+ * 既存の呼び出し側（単体テストを含む）を壊さないためのオーバーロード。
+ */
+internal fun encodeRefinerInput(
+    context: String,
+    surfaces: List<String>,
+    candidates: List<List<String>>,
+    maxCtx: Int,
+    maxCandidates: Int,
+    maxCandLen: Int,
+    cls: Long,
+    sep: Long,
+    unk: Long,
+    pad: Long,
+    encodeText: (String) -> LongArray,
+): EncodedRefinerInput = encodeRefinerInput(
+    context = context,
+    surfaces = surfaces,
+    candidates = candidates,
+    maxCtx = maxCtx,
+    maxCandidates = maxCandidates,
+    maxCandLen = maxCandLen,
+    cls = cls,
+    sep = sep,
+    unk = unk,
+    pad = pad,
+    encodeCtx = { ctx, limit -> if (ctx.isEmpty()) LongArray(0) else encodeText(ctx.takeLast(limit)) },
+    encodeText = encodeText,
+)
+
+/** Refiner が使う語彙の最小契約（文字語彙とサブワード語彙を同じ扱いにする）。 */
+internal interface RefinerVocabLike {
+    /** 文頭トークン。 */
+    val cls: Long
+
+    /** 文末トークン。 */
+    val sep: Long
+
+    /** パディング。 */
+    val pad: Long
+
+    /** 未知語。 */
+    val unk: Long
+
+    /** 表記をそのまま id 列にする（特殊トークンは付けない）。 */
+    fun encode(text: String): LongArray
+
+    /** 文脈の末尾を [maxCtx] トークン（文字語彙は文字）に切り詰めて id 列にする。 */
+    fun encodeCtx(ctx: String, maxCtx: Int): LongArray
+}
+
+/** [CharVocab]（1 文字 = 1 id）を [RefinerVocabLike] として扱う。 */
+internal class CharRefinerVocab(private val vocab: CharVocab) : RefinerVocabLike {
+    override val cls: Long get() = vocab.cls
+    override val sep: Long get() = vocab.sep
+    override val pad: Long get() = vocab.pad
+    override val unk: Long get() = vocab.unk
+
+    override fun encode(text: String): LongArray = vocab.encode(text)
+
+    /** 文字語彙は「末尾 [maxCtx] 文字」で切る（[CharVocab.encode] が 1 文字 1 id のため）。 */
+    override fun encodeCtx(ctx: String, maxCtx: Int): LongArray =
+        if (ctx.isEmpty()) LongArray(0) else vocab.encode(ctx.takeLast(maxCtx))
+}
+
+/** [UnigramVocab]（サブワード）を [RefinerVocabLike] として扱う。 */
+internal class SubwordRefinerVocab(private val vocab: UnigramVocab) : RefinerVocabLike {
+    override val cls: Long get() = vocab.cls
+    override val sep: Long get() = vocab.sep
+    override val pad: Long get() = vocab.pad
+    override val unk: Long get() = vocab.unk
+
+    override fun encode(text: String): LongArray = vocab.encode(text)
+
+    override fun encodeCtx(ctx: String, maxCtx: Int): LongArray = vocab.encodeContext(ctx, maxCtx)
+}
+
 /** Refiner の出力。`p_err(w)` と候補ロジット。 */
 class RefinerOutput(
     /** 各文節の誤変換確率（`sigmoid(err_logits)`、`0..1`）。 */
@@ -121,13 +205,19 @@ class RefinerOutput(
  * 実装は設計書 [docs/surface-refiner.md] §2.4 の入出力契約、および
  * `train/surface_refiner.py` のエンコード規則と 100% 一致させる。
  *
+ * 語彙は ONNX メタデータ `vocab_type` で切り替わる（[VOCAB_TYPE_CHAR] = [CharVocab] /
+ * [VOCAB_TYPE_SUBWORD] = [UnigramVocab]）。入力の組み立ては共通で、文脈の切り詰め方
+ * （文字数 / トークン数）だけが語彙側の [RefinerVocabLike.encodeCtx] で変わる。
+ *
  * モデルアセット（`assets/model/surface_refiner.onnx`）が未配置の環境では
  * [loadOrNull] が `null` を返し、1 段目のみで安全に動作する。
  */
 class SurfaceRefiner private constructor(
     private val env: OrtEnvironment,
     private val session: OrtSession,
-    private val vocab: CharVocab,
+    private val vocab: RefinerVocabLike,
+    /** 語彙の種類（メタデータ `vocab_type`。`"char"` か `"subword"`）。 */
+    val vocabType: String,
     /** 候補ロジットの統合重み（ONNX メタデータ `gamma_cand`。未設定時は [DEFAULT_GAMMA_CAND]）。 */
     val gammaCand: Float,
     /** 入力に含める直前文脈の最大文字数（メタデータ `max_ctx`）。 */
@@ -162,6 +252,7 @@ class SurfaceRefiner private constructor(
             sep = vocab.sep,
             unk = vocab.unk,
             pad = vocab.pad,
+            encodeCtx = vocab::encodeCtx,
             encodeText = vocab::encode,
         )
         val w = enc.spanCount
@@ -203,6 +294,12 @@ class SurfaceRefiner private constructor(
 
     companion object {
         const val ASSET = "model/surface_refiner.onnx"
+
+        /** 文字語彙（[CharVocab]、1 文字 = 1 id）。メタデータ未設定時の既定。 */
+        const val VOCAB_TYPE_CHAR = "char"
+
+        /** サブワード語彙（[UnigramVocab]、SentencePiece Unigram）。 */
+        const val VOCAB_TYPE_SUBWORD = "subword"
 
         /** メタデータに `gamma_cand` が無い場合の既定値（学習初期値）。 */
         const val DEFAULT_GAMMA_CAND = 1.0f
@@ -249,18 +346,48 @@ class SurfaceRefiner private constructor(
                     ?.toIntOrNull()
                     ?.takeIf { it > 0 }
                     ?: DEFAULT_MAX_CAND_LEN
-                val vocab = CharVocab.get(context)
+                val vocabType = meta?.get("vocab_type")?.takeIf { it.isNotBlank() } ?: VOCAB_TYPE_CHAR
+                val vocab = loadVocab(context, vocabType, meta)
                 Log.d(
                     "NayutaSurface",
-                    "loaded $ASSET (${bytes.size} bytes, gamma_cand=$gammaCand, max_ctx=$maxCtx, " +
-                        "k=$maxCandidates, cand_len=$maxCandLen)",
+                    "loaded $ASSET (${bytes.size} bytes, vocab_type=$vocabType, gamma_cand=$gammaCand, " +
+                        "max_ctx=$maxCtx, k=$maxCandidates, cand_len=$maxCandLen)",
                 )
-                SurfaceRefiner(env, session, vocab, gammaCand, maxCtx, maxCandidates, maxCandLen)
+                SurfaceRefiner(env, session, vocab, vocabType, gammaCand, maxCtx, maxCandidates, maxCandLen)
             } catch (e: Throwable) {
                 Log.e("NayutaSurface", "failed to create ONNX session", e)
                 null
             }
         }
+
+        /**
+         * メタデータ `vocab_type` に応じて語彙を読む。
+         *
+         * `"subword"` なら [UnigramVocab]（サブワード）、それ以外（`"char"` / 未設定）は
+         * 従来の [CharVocab]。特殊トークン ID はメタデータの `cls_id` などの値を優先し、
+         * 無い場合だけ語彙ファイル側の値を使う。
+         */
+        private fun loadVocab(
+            context: Context,
+            vocabType: String,
+            meta: Map<String, String>?,
+        ): RefinerVocabLike {
+            if (vocabType != VOCAB_TYPE_SUBWORD) return CharRefinerVocab(CharVocab.get(context))
+            val unigram = UnigramVocab.get(context)
+            return SubwordRefinerVocab(
+                unigram.withSpecialTokens(
+                    cls = metaId(meta, "cls_id", unigram.cls),
+                    sep = metaId(meta, "sep_id", unigram.sep),
+                    pad = metaId(meta, "pad_id", unigram.pad),
+                    mask = metaId(meta, "mask_id", unigram.mask),
+                    unk = metaId(meta, "unk_id", unigram.unk),
+                ),
+            )
+        }
+
+        /** メタデータの特殊トークン ID（未設定・不正なら [fallback]）。 */
+        private fun metaId(meta: Map<String, String>?, key: String, fallback: Long): Long =
+            meta?.get(key)?.toLongOrNull()?.takeIf { it >= 0 } ?: fallback
     }
 }
 
