@@ -358,7 +358,7 @@ def main() -> None:
         print(f"  warm-start missing keys (expected for cand_pos): {missing}", flush=True)
     if unexpected:
         print(f"  warm-start unexpected keys: {unexpected}", flush=True)
-    if cand_pos:
+    if cand_pos and "cand_pos_emb.weight" in missing:
         with torch.no_grad():
             base.cand_pos_emb.weight.zero_()
     model = InferenceScorer(base).to(device)

@@ -80,11 +80,20 @@ def load_excluded(include_dev: bool = True) -> set:
 _W: Dict[str, Any] = {}
 
 
-def _worker_init(lexicon: str, bigram: str, bigram_words: str, excluded: set) -> None:
-    lex = load_lexicon(os.path.join(HERE, lexicon), lattice_v4.MAX_CANDIDATES)
-    lm = lattice_v4.TSVBigramLM(
-        BigramLM(os.path.join(HERE, bigram), os.path.join(HERE, bigram_words))
-    )
+def _worker_init(
+    lexicon: str, bigram: str, bigram_words: str,
+    ndict: str, bigram_bin: str, excluded: set,
+) -> None:
+    if ndict and bigram_bin:
+        lex = lattice_v4.NdictLexicon(
+            os.path.join(HERE, ndict), lattice_v4.MAX_CANDIDATES
+        )
+        lm = lattice_v4.BinBigramLM(os.path.join(HERE, bigram_bin))
+    else:
+        lex = load_lexicon(os.path.join(HERE, lexicon), lattice_v4.MAX_CANDIDATES)
+        lm = lattice_v4.TSVBigramLM(
+            BigramLM(os.path.join(HERE, bigram), os.path.join(HERE, bigram_words))
+        )
     _W.clear()
     _W.update(lex=lex, lm=lm, excluded=excluded)
 
@@ -182,11 +191,24 @@ def _scan_chunk(task: Tuple[str, int, int, int, int, int, float, int, int, int, 
     stats = dict(general=0, head=0, no_gold=0, no_paths=0, lattice_small=0, n_parse=n_parse)
     for kind, recs in (("general", picked), ("head", picked_head)):
         for rec in recs:
-            out = _make_row(rec, lex, lm, src, kind, beam, want, delta, stats)
+            src_rec = rec.get("src") or src
+            if src_rec == "sns":
+                src_rec = "websns"
+            out = _make_row(rec, lex, lm, src_rec, kind, beam, want, delta, stats)
             if out is not None:
                 rows.append(out)
                 stats[kind] += 1
     return {"rows": rows, "stats": stats}
+
+
+def _src_bucket(src: str) -> str:
+    """``src`` を間引き用の 2 バケット（wiki 系 / sns 系）に寄せる。
+
+    コーパスのレコードは ``src`` に ``wiki`` / ``web`` / ``sns`` / ``websns`` のいずれかを持つ。
+    間引きは「wiki 系 : sns 系」の比率だけを見たいので、名前の完全一致ではなく
+    ``sns`` を含むかどうかで判定する（入力ファイル名に依存しない）。
+    """
+    return "sns" if "sns" in src else "wiki"
 
 
 def _make_row(
@@ -294,9 +316,10 @@ def byte_ranges(path: str, n: int) -> List[Tuple[int, int]]:
 
 
 def build_dev(out_rel: str, n: int, lex: Any, lm: Any, excluded: set,
-              beam: int, want: int, delta: float, seed: int = 0) -> int:
-    """``data/valid_v3.jsonl`` から dev 用 N-best を作る（評価 4 セットとは重複しない）。"""
-    path = os.path.join(HERE, VALID_PATH)
+              beam: int, want: int, delta: float, seed: int = 0,
+              valid_rel: str = VALID_PATH) -> int:
+    """``data/valid_v3.jsonl``（または指定コーパス）から dev 用 N-best を作る（評価 4 セットとは重複しない）。"""
+    path = os.path.join(HERE, valid_rel)
     stats: Dict[str, int] = dict(general=0, head=0, no_gold=0, no_paths=0, lattice_small=0)
     rows: List[dict] = []
     with open(path, encoding="utf-8") as f:
@@ -335,6 +358,11 @@ def main() -> None:
     ap.add_argument("--lexicon", default="data/lexicon_v3_frozen.tsv")
     ap.add_argument("--bigram", default="data/bigram_v3.tsv")
     ap.add_argument("--bigram-words", default="data/bigram_words_v3.tsv")
+    ap.add_argument("--ndict", default="", help="指定時は TSV の代わりに lexicon.ndict を使う")
+    ap.add_argument("--bigram-bin", default="", help="指定時は TSV の代わりに bigram.bin を使う")
+    ap.add_argument("--wiki-corpus", default=WIKI_PATH, help="wiki 用 JSONL")
+    ap.add_argument("--sns-corpus", default=SNS_PATH, help="sns 用 JSONL")
+    ap.add_argument("--valid", default=VALID_PATH, help="dev 用 JSONL")
     ap.add_argument("--out", default="logs/retrain_v4/nbest_train.jsonl")
     ap.add_argument("--total", type=int, default=88000, help="書き出す合計文数")
     ap.add_argument("--wiki-frac", type=float, default=0.40)
@@ -363,11 +391,17 @@ def main() -> None:
 
     if args.dev_out:
         excluded = load_excluded(include_dev=False)  # dev 自身は除外しない
-        lex = load_lexicon(os.path.join(HERE, args.lexicon), lattice_v4.MAX_CANDIDATES)
-        lm = lattice_v4.TSVBigramLM(BigramLM(
-            os.path.join(HERE, args.bigram), os.path.join(HERE, args.bigram_words)))
+        if args.ndict and args.bigram_bin:
+            lex = lattice_v4.NdictLexicon(
+                os.path.join(HERE, args.ndict), lattice_v4.MAX_CANDIDATES
+            )
+            lm = lattice_v4.BinBigramLM(os.path.join(HERE, args.bigram_bin))
+        else:
+            lex = load_lexicon(os.path.join(HERE, args.lexicon), lattice_v4.MAX_CANDIDATES)
+            lm = lattice_v4.TSVBigramLM(BigramLM(
+                os.path.join(HERE, args.bigram), os.path.join(HERE, args.bigram_words)))
         build_dev(args.dev_out, args.dev_n, lex, lm, excluded,
-                  args.beam, args.want, args.delta, args.seed)
+                  args.beam, args.want, args.delta, args.seed, valid_rel=args.valid)
         if args.dev_only:
             return
 
@@ -378,10 +412,14 @@ def main() -> None:
 
     tasks = []
     n_chunk = max(1, args.workers * args.chunks_per_worker)
-    for rel, quota_general, quota_head in (
-        (WIKI_PATH, n_wiki, int(round(n_head * 0.5))),
-        (SNS_PATH, n_sns, n_head - int(round(n_head * 0.5))),
-    ):
+    if False:
+        pass
+    else:
+        sources = (
+            (args.wiki_corpus, n_wiki, int(round(n_head * 0.5))),
+            (args.sns_corpus, n_sns, n_head - int(round(n_head * 0.5))),
+        )
+    for rel, quota_general, quota_head in sources:
         for k, (b0, b1) in enumerate(byte_ranges(os.path.join(HERE, rel), n_chunk)):
             tasks.append((
                 rel, b0, b1,
@@ -396,7 +434,7 @@ def main() -> None:
     with ProcessPoolExecutor(
         max_workers=args.workers,
         initializer=_worker_init,
-        initargs=(args.lexicon, args.bigram, args.bigram_words, excluded),
+        initargs=(args.lexicon, args.bigram, args.bigram_words, args.ndict, args.bigram_bin, excluded),
     ) as pool:
         for done, res in enumerate(pool.map(_scan_chunk, tasks), 1):
             rows.extend(res["rows"])
@@ -420,12 +458,12 @@ def main() -> None:
         rng.shuffle(lst)
         by_src: Dict[str, List[dict]] = {}
         for r in lst:
-            by_src.setdefault(r["src"], []).append(r)
+            by_src.setdefault(_src_bucket(r["src"]), []).append(r)
         quota = want_by_kind.get(kind, len(lst))
         # wiki:websns の比率を保って間引く
         n_wiki_ = int(round(quota * (n_wiki / max(n_wiki + n_sns, 1))))
         n_sns_ = quota - n_wiki_
-        for s, q in (("wiki", n_wiki_), ("websns", n_sns_)):
+        for s, q in (("wiki", n_wiki_), ("sns", n_sns_)):
             part = by_src.get(s, [])
             rng.shuffle(part)
             keep.extend(part[:q])

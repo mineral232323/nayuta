@@ -100,7 +100,7 @@ done
 # ---------------------------------------------------------------------------
 # 再ランク済みスコアラー overlay（GitHub: Mineral232323/nayuta-assets）
 #
-# Cost-Fused Full-Lexicon Listwise で再学習した int8 ONNX（v4a）を
+# Cost-Fused Full-Lexicon Listwise で再学習した int8 ONNX（v6）を
 # 取得して model/scorer.onnx を差し替える。sha256 が一致しなければ失敗する。
 #
 #   無効化:   NAYUTA_V3_SCORER=0
@@ -108,9 +108,9 @@ done
 # ---------------------------------------------------------------------------
 if [[ "${NAYUTA_V3_SCORER:-1}" == 1 ]]; then
     scorer_repo="${NAYUTA_SCORER_REPO:-Mineral232323/nayuta-assets}"
-    scorer_tag="${NAYUTA_SCORER_TAG:-model-v4a-rerank}"
+    scorer_tag="${NAYUTA_SCORER_TAG:-model-v6-rerank}"
     scorer_url="https://github.com/$scorer_repo/releases/download/$scorer_tag/scorer.onnx"
-    expected_sha="${NAYUTA_SCORER_SHA256:-54af2e517dce16f60be74831c2fac73bc1bebc4ff6e1e676740ad1b5723ed36e}"
+    expected_sha="${NAYUTA_SCORER_SHA256:-f739138d551ca6803753d805a63d8a2f65a25f9eb7e93aabcaf1d550427d6e52}"
 
     echo "==> 再ランク済み scorer を取得中: $scorer_url"
     mkdir -p "$ASSET_DIR/model"
@@ -131,23 +131,31 @@ fi
 # ---------------------------------------------------------------------------
 # 2 段目 表記 Refiner overlay（GitHub: Mineral232323/nayuta-assets）
 #
-# Phase 2 の B=1 非自己回帰 Refiner（pretrained-2l [0,1], int8 26.11MB）を
-# 取得して model/surface_refiner.onnx を置く。Phase 1 の表記文リランカー
+# v6 の ModernBERT-ja 70M（headonly, int8）Refiner を取得して
+# model/surface_refiner.onnx を置く。Phase 1 の表記文リランカー
 # （surface_reranker.onnx）はこの 1 本に置き換えたので取得しない。
+# 同じリリースから Unigram 語彙（unigram_vocab.tsv）も取得する。subword 版
+# Refiner は語彙と組で動くため、片方だけ残すと不整合になる。
 # ダウンロードに成功したときは必ず sha256 を検証し、不一致なら失敗させる。
 #
 # まだ nayuta-assets に未公開の間も CI を落とさないよう、取得失敗時の既定は
 # 「warning を出して 2 段目なしで続行」（NAYUTA_REFINER_REQUIRED=1 でエラー終了）。
+# そのときは surface_refiner.onnx と unigram_vocab.tsv の両方を削除する。
+# model/vocab.txt（旧 wordpiece 語彙）は他の用途でも使うので消さない。
 #
 #   無効化:   NAYUTA_SURFACE_REFINER=0
 #   必須化:   NAYUTA_REFINER_REQUIRED=1
 #   差し替え: NAYUTA_REFINER_REPO / NAYUTA_REFINER_TAG / NAYUTA_REFINER_SHA256
+#             NAYUTA_UNIGRAM_VOCAB_SHA256
 # ---------------------------------------------------------------------------
 if [[ "${NAYUTA_SURFACE_REFINER:-1}" == 1 ]]; then
     refiner_repo="${NAYUTA_REFINER_REPO:-Mineral232323/nayuta-assets}"
-    refiner_tag="${NAYUTA_REFINER_TAG:-model-surface-refiner-v1-2l}"
-    refiner_url="https://github.com/$refiner_repo/releases/download/$refiner_tag/surface_refiner.onnx"
-    refiner_sha="${NAYUTA_REFINER_SHA256:-754f1049d354ad76736348c281ed5923bf0325108a8479a78365f7768f62e241}"
+    refiner_tag="${NAYUTA_REFINER_TAG:-model-surface-refiner-v6-70m}"
+    refiner_base="https://github.com/$refiner_repo/releases/download/$refiner_tag"
+    refiner_url="$refiner_base/surface_refiner.onnx"
+    refiner_sha="${NAYUTA_REFINER_SHA256:-843f25da3b82ebc87188af72a5266f1cfb2adfd3b7a2c169f1ad990667c74068}"
+    unigram_url="$refiner_base/unigram_vocab.tsv"
+    unigram_sha="${NAYUTA_UNIGRAM_VOCAB_SHA256:-7ab45a751ef2f15ff1aae004b53de86030b037cc481d81b8ff06aae8cf3dcee0}"
 
     echo "==> 2 段目 表記 Refiner を取得中: $refiner_url"
     mkdir -p "$ASSET_DIR/model"
@@ -160,6 +168,28 @@ if [[ "${NAYUTA_SURFACE_REFINER:-1}" == 1 ]]; then
             exit 1
         fi
         echo "    surface_refiner.onnx sha256=$actual_sha"
+
+        echo "==> Unigram 語彙を取得中: $unigram_url"
+        if fetch_url "$ASSET_DIR/model/unigram_vocab.tsv" "$unigram_url"; then
+            unigram_actual="$(hash_file "$ASSET_DIR/model/unigram_vocab.tsv")"
+            if [[ -n "$unigram_sha" && "$unigram_actual" != "$unigram_sha" ]]; then
+                # 壊れた語彙を残すと subword 版 Refiner が誤動作するので消してから失敗
+                rm -f "$ASSET_DIR/model/unigram_vocab.tsv"
+                echo "error: unigram_vocab.tsv の sha256 が一致しません" >&2
+                echo "       expected: $unigram_sha" >&2
+                echo "       got:      $unigram_actual" >&2
+                exit 1
+            fi
+            echo "    unigram_vocab.tsv sha256=$unigram_actual"
+        else
+            # 語彙だけ欠けると subword 版 Refiner 単体で不整合になるので両方消す
+            rm -f "$ASSET_DIR/model/surface_refiner.onnx" "$ASSET_DIR/model/unigram_vocab.tsv"
+            if [[ "${NAYUTA_REFINER_REQUIRED:-0}" == 1 ]]; then
+                echo "error: unigram_vocab.tsv の取得に失敗しました" >&2
+                exit 1
+            fi
+            echo "warning: unigram_vocab.tsv を取得できませんでした（2 段目なしで続行）" >&2
+        fi
     else
         # 途中まで書かれたファイルを残すと次回のビルドで壊れた ONNX を同梱してしまう
         rm -f "$ASSET_DIR/model/surface_refiner.onnx"
@@ -174,10 +204,10 @@ if [[ "${NAYUTA_SURFACE_REFINER:-1}" == 1 ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# v3 辞書 / bigram overlay（GitHub: Mineral232323/nayuta-assets の v3 リリース）
+# 辞書 / bigram overlay（GitHub: Mineral232323/nayuta-assets の v6 リリース）
 #
 # 前回リリースの APK に入っている dict/ は旧世代（22万語辞書 / 10万語 bigram）。
-# v3 の「50万読み辞書（mmap 用 lexicon.ndict）」と「20万語 bigram（bigram.bin）」を
+# v6 の「50万読み辞書（mmap 用 lexicon.ndict）」と「20万語 bigram（bigram.bin）」を
 # 取得して上書きする。sha256 が一致しなければ失敗する。
 #
 #   無効化:   NAYUTA_V3_ASSETS=0
@@ -186,7 +216,7 @@ fi
 # ---------------------------------------------------------------------------
 if [[ "${NAYUTA_V3_ASSETS:-1}" == 1 ]]; then
     assets_repo="${NAYUTA_ASSETS_REPO:-Mineral232323/nayuta-assets}"
-    assets_tag="${NAYUTA_ASSETS_TAG:-v3}"
+    assets_tag="${NAYUTA_ASSETS_TAG:-v6}"
     assets_base="https://github.com/$assets_repo/releases/download/$assets_tag"
     mkdir -p "$ASSET_DIR/dict"
     fetch_v3_asset() {  # name expected_sha
@@ -206,8 +236,8 @@ if [[ "${NAYUTA_V3_ASSETS:-1}" == 1 ]]; then
         fi
         echo "    $name sha256=$actual"
     }
-    fetch_v3_asset lexicon.ndict "${NAYUTA_LEXICON_SHA256:-1a5225dd22e5cca9be15dceb97a222c3b61818096aec3dcb0a1db4dd50cc96d1}" || exit 1
-    fetch_v3_asset bigram.bin "${NAYUTA_BIGRAM_SHA256:-1daa24e9dd430a54d254226813ad95581f6b951c5a1a6d253472ff5cc40dccc9}" || exit 1
+    fetch_v3_asset lexicon.ndict "${NAYUTA_LEXICON_SHA256:-e52bdbb6911e9a8fa57ec3d1d3e8cd311f67ba1e313ee23c65faef7930d93257}" || exit 1
+    fetch_v3_asset bigram.bin "${NAYUTA_BIGRAM_SHA256:-ffd26dfc5f8d0e6f5091fd2365f6cd547d3049215299fd28608f4cafd953fa26}" || exit 1
     # 旧形式の辞書が残っていると APK に二重同梱されるので消す
     rm -f "$ASSET_DIR/dict/lexicon.tsv" "$ASSET_DIR/dict/lexicon.tsv.gz"
 fi

@@ -20,6 +20,7 @@ ONNX opset 17 の制約（Phase 1 の教訓）を守るため、``bool`` 型テ�
 
 from __future__ import annotations
 
+import os
 import random
 from dataclasses import dataclass
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
@@ -48,6 +49,46 @@ INVALID_LOGIT = -1e4
 REFINER_PRETRAINED_LAYERS = {
     "pretrained-1l": 1,
     "pretrained-2l": 2,
+    "pretrained-4l": 4,
+    "pretrained-6l": 6,
+}
+
+# ModernBERT-ja（語彙 102400 の BPE サブワード）を使う arch -> HF モデル名。
+# char-BERT は 1 文字 = 1 トークンなので語彙的な部分表記（`開館` / `会館` のような形態素の
+# 内部構造）を持たないが、ModernBERT はサブワードで語を表現できるため文脈判断が変わる。
+MODERNBERT_30M_NAME = "sbintuitions/modernbert-ja-30m"
+MODERNBERT_70M_NAME = "sbintuitions/modernbert-ja-70m"
+MODERNBERT_ARCHS = {
+    "modernbert-30m": MODERNBERT_30M_NAME,
+    "modernbert-70m": MODERNBERT_70M_NAME,
+}
+
+# ModernBERT-ja の特殊トークン名（事前学習時の BOS/CLS は `<s>`、EOS/SEP は `</s>`）。
+# `[CLS]`(=6) / `[SEP]`(=4) はこのモデルの事前学習で使われていないため流用しない。
+MODERNBERT_TOKEN_NAMES = {
+    "cls": "<s>",
+    "sep": "</s>",
+    "pad": "<pad>",
+    "mask": "<mask>",
+    "unk": "<unk>",
+}
+
+# 小型 384 次元 Refiner（SVD 埋め込み転写 + オンライン蒸留向け）
+REFINER_SMALL_ARCHS = {
+    "student-4l-384": dict(
+        hidden_size=384,
+        num_hidden_layers=4,
+        num_attention_heads=6,
+        intermediate_size=1536,
+        max_position_embeddings=256,
+    ),
+    "student-6l-384": dict(
+        hidden_size=384,
+        num_hidden_layers=6,
+        num_attention_heads=6,
+        intermediate_size=1536,
+        max_position_embeddings=256,
+    ),
 }
 
 # ローカル CPU テスト・スモーク用の超軽量ランダム初期化 BERT（ネット接続不要）
@@ -81,9 +122,94 @@ class RefinerVocab(CharVocab):
             raise ValueError(f"vocab.txt に特殊トークンがありません: {missing}")
         self.mask = self.chars["[MASK]"]
 
+    # 1 文字 = 1 トークンの char 語彙であることを示すフラグ（サブワード語彙と区別する）
+    is_subword = False
+
+    def encode_ctx(self, ctx: str, max_ctx: int) -> List[int]:
+        """文脈を末尾 ``max_ctx`` 文字ぶんだけ符号化する（char 語彙は 1 文字 = 1 トークン）。"""
+        return self.encode(ctx[-max_ctx:]) if ctx else []
+
+
+class SubwordRefinerVocab:
+    """ModernBERT-ja のトークナイザを ``RefinerVocab`` と同じインタフェースで包む。
+
+    char 語彙との違いは次の 2 点だけで、呼び出し側（``encode_refiner_input`` /
+    ``encode_candidates`` / 学習・評価・書き出し）は語彙の種類を意識しなくてよい。
+
+    - ``encode`` はサブワード列を返す（1 文字 = 1 トークンではない）
+    - 特殊トークンは ``[PAD]`` 系ではなく ModernBERT-ja の事前学習に合った
+      ``<s>``(1) / ``</s>``(2) / ``<pad>``(3) / ``<mask>``(5) / ``<unk>``(0)
+    """
+
+    is_subword = True
+
+    def __init__(self, name_or_dir: str):
+        from transformers import AutoTokenizer
+
+        try:
+            tok = AutoTokenizer.from_pretrained(name_or_dir, local_files_only=True)
+        except Exception:  # ローカルに無いときだけ取りに行く
+            tok = AutoTokenizer.from_pretrained(name_or_dir)
+        self.tok = tok
+        self.name = name_or_dir
+        ids = {k: int(tok.convert_tokens_to_ids(t)) for k, t in MODERNBERT_TOKEN_NAMES.items()}
+        # 特殊トークンが語彙に無いトークナイザは設計上ありえないので明示的に落とす
+        for k, v in ids.items():
+            if v is None or v < 0:
+                raise ValueError(f"トークナイザ {name_or_dir!r} に {MODERNBERT_TOKEN_NAMES[k]} がありません")
+        self.cls = ids["cls"]
+        self.sep = ids["sep"]
+        self.pad = ids["pad"]
+        self.mask = ids["mask"]
+        self.unk = ids["unk"]
+        self.size = int(tok.vocab_size)
+
+    def encode(self, text: str) -> List[int]:
+        """サブワード列を返す（特殊トークンは付けない。空文字は ``[]``）。"""
+        if not text:
+            return []
+        return list(self.tok.encode(text, add_special_tokens=False))
+
+    def encode_ctx(self, ctx: str, max_ctx: int) -> List[int]:
+        """文脈の末尾 ``max_ctx`` サブワードだけを残す。
+
+        日本語は 1 サブワードあたり 1.5〜2 文字程度なので、``max_ctx=32`` でも
+        50〜64 文字ぶんの左文脈が入る。文字数ではなくトークン数で切るのは、
+        系列長（= CPU 推論コスト）を上限で固定するため。
+        """
+        if not ctx:
+            return []
+        # 文字で多めに切ってからトークンで切り直す（BPE の端切れを避ける）
+        return self.encode(ctx[-max(2 * max_ctx, max_ctx) :])[-max_ctx:]
+
+
+# char 語彙とサブワード語彙のどちらでも受け取れる関数の型
+RefinerVocabLike = Union[RefinerVocab, SubwordRefinerVocab]
+
+
+def load_refiner_vocab(
+    path_or_name: str = "", model_name: str = "", vocab_type: str = ""
+) -> RefinerVocabLike:
+    """語彙ファイル / トークナイザ名・ディレクトリのどちらからでも語彙を作る。
+
+    ``vocab_type``（``"char"`` / ``"subword"``）はチェックポイントや ONNX メタデータに
+    保存した値をそのまま渡す。省略時はパスの実体から推定する（ファイルなら char 語彙、
+    ディレクトリか存在しない名前なら HF トークナイザ）。
+    """
+    src = path_or_name or model_name
+    if not src:
+        raise ValueError("語彙のパスかモデル名のどちらかを指定してください")
+    if vocab_type == "subword":
+        return SubwordRefinerVocab(src)
+    if vocab_type == "char":
+        return RefinerVocab(src)
+    if os.path.isdir(src) or not os.path.exists(src):
+        return SubwordRefinerVocab(src)
+    return RefinerVocab(src)
+
 
 def encode_refiner_input(
-    vocab: RefinerVocab,
+    vocab: RefinerVocabLike,
     ctx: str,
     seg_surfaces: Sequence[str],
     mask_span_idx: Optional[int] = None,
@@ -102,7 +228,8 @@ def encode_refiner_input(
         ``input_ids``: 長さ ``L`` の id 列。``starts`` / ``ends``: 各文節の
         半開区間 ``[starts[w], ends[w])``（``1 <= starts[w] < ends[w] <= L-1``）。
     """
-    ctx_ids = vocab.encode(ctx[-max_ctx:]) if ctx else []
+    # char 語彙は末尾 max_ctx 文字、サブワード語彙は末尾 max_ctx トークンに切り詰める
+    ctx_ids = vocab.encode_ctx(ctx, max_ctx) if ctx else []
     seq: List[int] = [vocab.cls] + list(ctx_ids) + [vocab.sep]
     starts: List[int] = []
     ends: List[int] = []
@@ -122,7 +249,7 @@ def encode_refiner_input(
 
 
 def encode_candidates(
-    vocab: RefinerVocab,
+    vocab: RefinerVocabLike,
     seg_cands: Sequence[Sequence[str]],
     max_k: int = MAX_K,
     max_cand_len: int = MAX_CAND_LEN,
@@ -230,7 +357,7 @@ def segments_to_sample(
 
 
 def encode_sample(
-    vocab: RefinerVocab,
+    vocab: RefinerVocabLike,
     sample: RefinerSample,
     *,
     max_ctx: int = REFINER_MAX_CTX,
@@ -274,7 +401,7 @@ def encode_sample(
 
 def collate_samples(
     samples: Sequence[RefinerSample],
-    vocab: RefinerVocab,
+    vocab: RefinerVocabLike,
     *,
     max_ctx: int = REFINER_MAX_CTX,
     max_k: int = MAX_K,
@@ -493,12 +620,23 @@ class SurfaceRefiner(nn.Module):
         dropout: float = 0.1,
         init_gamma: float = 1.0,
         max_cand_len: int = MAX_CAND_LEN,
+        span_dropout: float = 0.0,
+        mask_token_id: int = 4,
+        cand_emb_norm: bool = False,
     ):
         super().__init__()
         self.encoder = encoder
         self.emb = encoder.get_input_embeddings()
         self.hidden = int(hidden)
         self.max_cand_len = int(max_cand_len)
+        self.span_dropout = float(span_dropout)
+        # Mask-Predict の問い合わせトークン id（span_dropout=1.0 のとき h_mask を残す判定に使う）
+        self.mask_token_id = int(mask_token_id)
+        # 候補埋め込みのスケールを h_ctx と揃える（ModernBERT の tok_embeddings は norm≈0.28 で
+        # そのままだと cand_head([hs, c, hs*c]) で hs が c を ~70 倍圧倒してしまう）
+        self.cand_emb_norm: Optional[nn.LayerNorm] = (
+            nn.LayerNorm(self.hidden) if cand_emb_norm else None
+        )
 
         # (1) 誤り検出ヘッド: [h_span, h_left, h_right, h_span - 0.5*(h_left+h_right)]
         self.err_head = nn.Sequential(
@@ -569,6 +707,10 @@ class SurfaceRefiner(nn.Module):
         ``SpanScorer.cand_embed(cand_pos=True)`` と同じで、位置埋め込みを足し、
         位置重み（``sigmoid``）を掛けてから平均する。単純平均だと和が可換になり
         順序情報（``会社`` / ``社会``）が消えるため、位置重みで非可換にする。
+
+        ``cand_emb_norm`` を有効にすると、平均後の埋め込みを LayerNorm で
+        スケール・中心化してから返す（``cand_head`` 内で ``h_ctx`` と同程度の
+        ノルムになり、候補表記側の信号が潰れない）。
         """
         ce = self.emb(cand_ids)
         m = cand_mask.unsqueeze(-1).to(ce.dtype)
@@ -579,7 +721,10 @@ class SurfaceRefiner(nn.Module):
             *([1] * (ce.dim() - 2)), S, 1
         )
         m = m * w
-        return (ce * m).sum(-2) / m.sum(-2).clamp(min=1.0)
+        pooled = (ce * m).sum(-2) / m.sum(-2).clamp(min=1.0)
+        if self.cand_emb_norm is not None:
+            return self.cand_emb_norm(pooled)
+        return pooled
 
     # -- forward ------------------------------------------------------------
 
@@ -605,8 +750,25 @@ class SurfaceRefiner(nn.Module):
         err_logits = self.err_head(err_feat).squeeze(-1)  # (B, W)
 
         # (2) 候補再採点: 周辺漢字文脈と候補表記の文字埋め込みを相互作用させる
+        # span_dropout >= 1.0 のときは推論時も含めて h_span を「<mask> を含むスパン以外は」
+        # ゼロ化し、1 位表記の自己追認バイアス（cand_head が h_span をコピーする問題）を防ぐ。
+        # <mask> を含むスパンでは ModernBERT の文脈化された MLM 表現 h_mask がそのまま
+        # 残るため、Mask-Predict の問い合わせは捨てずに使える。
+        if self.span_dropout >= 1.0:
+            # bool の Where を使わず、比較 -> float -> pool_spans（積和）だけで判定する
+            mask_tok = (input_ids == self.mask_token_id).to(hidden.dtype).unsqueeze(-1)
+            is_mask = self.pool_spans(mask_tok, starts, ends)  # (B, W, 1)
+            h_span_ctx = h_span * is_mask
+        elif self.training and self.span_dropout > 0.0:
+            keep = 1.0 - self.span_dropout
+            drop_mask = (
+                torch.rand((h_span.shape[0], h_span.shape[1], 1), device=h_span.device) < keep
+            ).to(h_span.dtype) / max(keep, 1e-6)
+            h_span_ctx = h_span * drop_mask
+        else:
+            h_span_ctx = h_span
         h_ctx = self.cand_norm(
-            F.gelu(self.cand_proj(torch.cat([h_left, h_right, h_span], dim=-1)))
+            F.gelu(self.cand_proj(torch.cat([h_left, h_right, h_span_ctx], dim=-1)))
         )  # (B, W, D)
         c = self.cand_embed(cand_ids, cand_mask)  # (B, W, K, D)
         K = cand_ids.shape[2]
@@ -644,6 +806,20 @@ class InferenceRefiner(nn.Module):
         return self.refiner(input_ids, attention_mask, starts, ends, cand_ids, cand_mask)
 
 
+def resolve_model_name(arch: str, model_name: str = "") -> str:
+    """``arch`` に対応する HF モデル名を決める。
+
+    ``modernbert-30m`` / ``modernbert-70m`` は ``--model-name`` 省略時にそれぞれ
+    ``sbintuitions/modernbert-ja-30m`` / ``-70m`` を自動で選ぶ（char-BERT の既定名が
+    紛れ込むと 102400 語彙の ModernBERT に 7027 語彙の重みを読もうとして落ちる）。
+    """
+    if arch in MODERNBERT_ARCHS:
+        if not model_name or model_name == PRETRAINED_NAME:
+            return MODERNBERT_ARCHS[arch]
+        return model_name
+    return model_name or PRETRAINED_NAME
+
+
 def build_surface_refiner(
     arch: str,
     vocab_size: int = 7027,
@@ -652,15 +828,20 @@ def build_surface_refiner(
     init_gamma: float = 1.0,
     layer_select: str = "first",
     max_cand_len: int = MAX_CAND_LEN,
+    span_dropout: float = 0.0,
+    cand_emb_norm: bool = False,
+    mask_token_id: Optional[int] = None,
 ) -> SurfaceRefiner:
     """``arch`` からモデルを構築する。
 
     - ``teacher-12l``: 事前学習済み 12 層 char-BERT をそのまま使う（精度上限）
-    - ``pretrained-1l`` / ``pretrained-2l``: 事前学習済みの先頭 N 層を切り出した生徒
-      （``layer_select="first"`` で連続層 ``[0]`` / ``[0, 1]``。``"even"`` も選べるが
-      2 層だと ``[0, 11]`` になり Phase 1 で長文脈が落ちたため既定は ``"first"``）
+    - ``pretrained-1l`` / ``pretrained-2l`` / ``pretrained-4l``: 事前学習済みの N 層を切り出した生徒
+    - ``student-4l-384`` / ``student-6l-384``: 384 次元の軽量生徒（SVD 初期化＋蒸留向け）
+    - ``modernbert-30m`` / ``modernbert-70m``: ModernBERT-ja（サブワード語彙 102400）
     - ``scratch-tiny``: ローカル CPU テスト・スモーク用のランダム初期化 BERT
-      （2L / hidden 128 / heads 4 / intermediate 256、ネット接続不要）
+
+    ``mask_token_id`` は Mask-Predict の ``<mask>`` id。省略時は ModernBERT-ja なら
+    ``5``（``<mask>``）、char-BERT なら ``4``（``[MASK]``）を使う。
     """
     if arch == "scratch-tiny":
         from transformers import BertConfig, BertModel
@@ -673,6 +854,17 @@ def build_surface_refiner(
             **SCRATCH_TINY_CFG,
         )
         encoder = BertModel(cfg)
+    elif arch in REFINER_SMALL_ARCHS:
+        from transformers import BertConfig, BertModel
+
+        cfg = BertConfig(
+            vocab_size=vocab_size,
+            type_vocab_size=1,
+            hidden_dropout_prob=dropout,
+            attention_probs_dropout_prob=dropout,
+            **REFINER_SMALL_ARCHS[arch],
+        )
+        encoder = BertModel(cfg)
     elif arch in REFINER_PRETRAINED_LAYERS or arch in ("teacher-12l", "pretrained"):
         encoder = build_encoder("pretrained", vocab_size, model_name)
         if arch in REFINER_PRETRAINED_LAYERS:
@@ -681,23 +873,57 @@ def build_surface_refiner(
                 REFINER_PRETRAINED_LAYERS[arch], total, layer_select
             )
             select_encoder_layers(encoder, keep)
+    elif arch in MODERNBERT_ARCHS:
+        from transformers import AutoModel
+
+        # ModernBERT は SDPA/flash を選ぶと ONNX に書き出せないので eager 固定にする
+        encoder = AutoModel.from_pretrained(
+            resolve_model_name(arch, model_name), attn_implementation="eager"
+        )
     else:
         raise ValueError(
-            f"未対応の arch={arch!r} です（teacher-12l / pretrained-1l / "
-            f"pretrained-2l / scratch-tiny のみ）"
+            f"未対応の arch={arch!r} です"
         )
     hidden = int(encoder.config.hidden_size)
+    if mask_token_id is None:
+        mask_token_id = 5 if arch in MODERNBERT_ARCHS else 4
     return SurfaceRefiner(
         encoder,
         hidden,
         dropout=dropout,
         init_gamma=init_gamma,
         max_cand_len=max_cand_len,
+        span_dropout=span_dropout,
+        mask_token_id=mask_token_id,
+        cand_emb_norm=cand_emb_norm,
     )
 
 
+# 層リストの接頭辞。BERT 系（``BertModel``）と ModernBERT（``ModernBertModel``）で異なる
+_LAYER_PREFIXES = ("encoder.encoder.layer.", "encoder.layers.")
+
+
+def _layer_prefix(state_dict: Mapping[str, Any]) -> str:
+    """``state_dict`` のキー並びから層リストの接頭辞を決める（BERT 系 / ModernBERT 系）。"""
+    for p in _LAYER_PREFIXES:
+        if any(k.startswith(p) for k in state_dict):
+            return p
+    return _LAYER_PREFIXES[0]
+
+
+def encoder_layers(encoder: nn.Module) -> nn.ModuleList:
+    """エンコーダの層リストを返す（BERT 系は ``encoder.layer``、ModernBERT は ``layers``）。"""
+    layers = getattr(encoder, "layers", None)
+    if isinstance(layers, nn.ModuleList):
+        return layers
+    inner = getattr(encoder, "encoder", None)
+    if inner is not None and isinstance(getattr(inner, "layer", None), nn.ModuleList):
+        return inner.layer
+    raise ValueError(f"層リストが見つかりません: {type(encoder).__name__}")
+
+
 def _encoder_layer_count(state_dict: Mapping[str, Any]) -> int:
-    prefix = "encoder.encoder.layer."
+    prefix = _layer_prefix(state_dict)
     idx = set()
     for k in state_dict:
         if k.startswith(prefix):
@@ -749,13 +975,15 @@ def apply_teacher_init(
             copied["embeddings"] += 1
 
     n_src = _encoder_layer_count(t_state)
-    n_dst = len(student.encoder.encoder.layer)
+    n_dst = len(encoder_layers(student.encoder))
     if n_src > 0 and n_dst > 0:
         keep = student_layer_indices(n_dst, n_src, layer_select)
-        layer_prefix = "encoder.encoder.layer."
+        # 教師と生徒で層の接頭辞が違っても（BERT 系 <-> ModernBERT）対応づくようにする
+        src_prefix = _layer_prefix(t_state)
+        dst_prefix = _layer_prefix(s_state)
         for dst_i, src_i in enumerate(keep):
-            dst_base = f"{layer_prefix}{dst_i}."
-            src_base = f"{layer_prefix}{src_i}."
+            dst_base = f"{dst_prefix}{dst_i}."
+            src_base = f"{src_prefix}{src_i}."
             for k, v in s_state.items():
                 if not k.startswith(dst_base):
                     continue
@@ -771,6 +999,7 @@ def apply_teacher_init(
         "cand_head.",
         "cand_pos_emb.",
         "cand_pos_gate.",
+        "cand_emb_norm.",
     )
     for k, v in s_state.items():
         if not (k.startswith(head_prefixes) or k == "log_gamma_cand"):

@@ -34,7 +34,8 @@ def main() -> None:
     k = ck.get("k", 8)
 
     encoder = build_encoder(arch, vocab_size, ck.get("model_name", ""))
-    scorer = SpanScorer(encoder, hidden)
+    # 文字順認識（cand_pos=True）のチェックポイントは位置埋め込みも書き出す
+    scorer = SpanScorer(encoder, hidden, cand_pos=bool(ck.get("cand_pos", False)))
     scorer.load_state_dict(ck["model"], strict=False)
     scorer.eval()
     net = InferenceScorer(scorer).eval()

@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from train.conv import Arc, Candidate, Lexicon
+from train.numeral import numeral_spans
 
 MAX_SPAN_LEN = 24
 MAX_CANDIDATES = 8  # ONNX の cand 軸は 8 固定（scorer.onnx: cand_ids [B,W,8,12]）
@@ -183,6 +184,8 @@ def build_arcs(
     english: Optional[Dict[str, str]] = None,
     english_cost: float = 4.0,
     english_mode: str = "off",
+    numeral: bool = True,
+    numeral_cost: float = 12.0,
 ) -> Tuple[int, Dict[int, List[Arc]]]:
     """開始位置 -> 弧リスト。`read` はひらがな読み。
 
@@ -221,6 +224,17 @@ def build_arcs(
                     cost = english_cost
                 by_start.setdefault(i, []).append(
                     Arc(i, j, Candidate(en, 0, cost))
+                )
+
+    if numeral:
+        for i, j, digits, _is_comp in numeral_spans(
+            read, max_span_len=max_span_len, include_single=False
+        ):
+            seen = seen_span.setdefault((i, j), set())
+            if len(seen) < max_candidates and digits not in seen:
+                seen.add(digits)
+                by_start.setdefault(i, []).append(
+                    Arc(i, j, Candidate(digits, 0, numeral_cost))
                 )
 
     for i in range(n):

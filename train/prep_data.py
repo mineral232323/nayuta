@@ -46,12 +46,18 @@ import shutil
 import sys
 import zlib
 from collections import Counter, defaultdict
-from typing import Dict, Iterator, List, Set, Tuple
+from typing import Dict, Iterator, List, Optional, Set, Tuple
 
 import pyarrow.parquet as pq
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from train.conv import is_japanese_char, kata2hira  # noqa: E402
+from train.conv import is_japanese_char, kata2hira, normalize  # noqa: E402
+from train.numeral import (  # noqa: E402
+    COUNTER_SURFACES,
+    merge_numeral_counter,
+    numeral_reading,
+    unit_reading,
+)
 
 MAX_READ_LEN = 48
 CTX_LEN = 64
@@ -121,9 +127,18 @@ def usable_sentence(s: str, domain: str) -> bool:
 
 
 def make_tokenizer():
+    """SudachiDict のトークナイザを作る（core を優先する）。
+
+    core を優先する理由: 評価セット（`data/eval/*.jsonl`）の分割は core 相当で、
+    full は複合名詞を 1 語にまとめてしまう（`因数` + `分解` -> `因数分解`）。
+    文脈 bigram は評価セットと同じ粒度で数えたいので core を使う。
+    `4月` のような数詞 + 助数詞は core でも 2 形態素に分かれるため、
+    数詞マージ（`tokenize_sentence_words`）はそのまま働く。
+    未インストールの環境では既定、最後に full へ落とす。
+    """
     from sudachipy import dictionary
 
-    for kwargs in ({}, {"dict_type": "core"}, {"dict": "core"}):
+    for kwargs in ({"dict": "core"}, {}, {"dict_type": "core"}, {"dict": "full"}):
         try:
             d = dictionary.Dictionary(**kwargs)
             return d.tokenizer() if hasattr(d, "tokenizer") else d.create()
@@ -145,6 +160,106 @@ def has_kanji(s: str) -> bool:
 
 def crc32(text: str) -> int:
     return zlib.crc32(text.encode("utf-8"))
+
+
+def tokenize_sentence_words(
+    tok, sent: str, *, keep_numerals: bool
+) -> Optional[List[List[str]]]:
+    """1 文を `[[読み, 表記], ...]` にトークン化する。
+
+    数詞の扱い（`keep_numerals`）:
+
+    * **1〜9 + 助数詞** は 1 トークンへまとめる（`4月` -> `しがつ`、`3人` ->
+      `さんにん`）。`1日` だけは直前のトークンを見て読みを選ぶ。直前が月
+      （`1月1日`）なら `ついたち`、それ以外（`1日だけ`）は `いちにち`。
+    * **10 以上** は算用数字のまま 1 トークンで残す（`15` -> `じゅうご 15`）。
+      これで `15 + 日` / `50 + cm` の bigram を学習できる。
+    * **助数詞の付かない 1〜9** と **先頭 0 付きの数字**（`02`）は捨てる。
+      そのまま残すと `に -> 2` / `いち -> 1` のような誤った読みが辞書に入り、
+      `に` / `いち` の候補枠を奪ってしまう。文ごと落とす（`None` を返す）ので
+      読みの欠落も起きない。
+
+    数詞の直後の ASCII 単位だけは残す（`50cm` -> `ごじゅう 50` + `せんちめーとる cm`）。
+
+    トークン化できない文（読みがかなでない等）は `None` を返す。
+    """
+    ms = list(tok.tokenize(sent))
+    words: List[List[str]] = []
+    prev_numeral = False
+    n_ms = len(ms)
+    idx = 0
+    while idx < n_ms:
+        m = ms[idx]
+        pos = m.part_of_speech()
+        if pos[0] == "記号":
+            prev_numeral = False
+            idx += 1
+            continue
+        is_numeral = len(pos) > 1 and pos[1] == "数詞"
+        if is_numeral and keep_numerals:
+            norm_s = normalize(m.surface())
+            if norm_s.isascii() and norm_s.isdigit():
+                val = int(norm_s)
+                # 先頭 0 付き（02 など）は使わない。
+                if str(val) != norm_s or val < 1:
+                    return None
+                if 1 <= val < 10:
+                    # 1 桁 + 助数詞だけを 1 トークンにまとめる。
+                    if idx + 1 < n_ms:
+                        nxt = ms[idx + 1]
+                        nxt_surf = normalize(nxt.surface())
+                        if nxt_surf in COUNTER_SURFACES:
+                            merged = merge_numeral_counter(val, nxt_surf)
+                            if merged:
+                                if val == 1 and nxt_surf == "日":
+                                    # Sudachi は常に「ニチ」を返すので、直前が月
+                                    # （`1月1日`）なら日付の `ついたち`、それ以外
+                                    # （`1日だけ`）は `いちにち` にする。
+                                    prev_is_month = bool(words) and re.fullmatch(
+                                        r"\d+月", words[-1][1]
+                                    ) is not None
+                                    if prev_is_month or kata2hira(
+                                        nxt.reading_form() or ""
+                                    ) != "にち":
+                                        merged = merge_numeral_counter(1, "日")
+                                    else:
+                                        merged = ("いちにち", "1日")
+                                words.append([merged[0], merged[1]])
+                                prev_numeral = True
+                                idx += 2
+                                continue
+                    # 助数詞の付かない 1 桁は残さない（文ごと落とす）。
+                    return None
+                # 10 以上の数詞は算用数字のまま 1 トークンで残す。
+                rd = numeral_reading(val)
+                if not rd:
+                    return None
+                words.append([rd, norm_s])
+                prev_numeral = True
+                idx += 1
+                continue
+            # 漢数字（一/十 など）は通常トークンとして扱う。
+        elif is_numeral:
+            # --keep-numerals なしでは数詞を落とす（従来の挙動）。
+            prev_numeral = False
+            idx += 1
+            continue
+        surf = m.surface()
+        if not any(is_japanese_char(c) for c in surf):
+            # 数詞の直後の ASCII 単位だけは残す（50cm -> 50 + cm）。
+            unit_rd = unit_reading(normalize(surf)) if prev_numeral else None
+            if unit_rd:
+                words.append([unit_rd, normalize(surf)])
+            prev_numeral = False
+            idx += 1
+            continue
+        rd = kata2hira(m.reading_form() or surf)
+        if not surf or not is_kana_reading(rd):
+            return None
+        words.append([rd, surf])
+        prev_numeral = False
+        idx += 1
+    return words
 
 
 # ---------------------------------------------------------------- 入力
@@ -260,6 +375,10 @@ def main() -> None:
         help="学習から除外する評価セット（カンマ区切り）",
     )
     ap.add_argument(
+        "--exclude-dir", default="",
+        help="ディレクトリ配下の *.jsonl をすべて除外する（--exclude-jsonl と併用可）",
+    )
+    ap.add_argument(
         "--train-per-domain", default="wiki=6000000,web=1500000,sns=800000",
         help="ドメイン別の学習レコード上限（層化サンプリング）",
     )
@@ -280,16 +399,45 @@ def main() -> None:
         "（1 行 1 文のコーパスでは 5 程度にすると文脈付与率が上がる）",
     )
     ap.add_argument(
+        "--max-sentences-per-file", default="",
+        help="1 ファイルあたりの文数上限（例: wiki=470000,web=260000）。"
+        "--max-sentences-per-domain と併用すると巨大な shard の先頭だけを消費せず、"
+        "全 shard から均等に採れるのでコーパスの分布が偏らない。",
+    )
+    ap.add_argument(
+        "--doc-stride", default="",
+        help="ファイル内で N 件に 1 件だけ処理する（例: wiki=6）。0/未指定は全部。"
+        "文数上限と併用すると巨大な shard の先頭だけを消費せず、"
+        "全 shard から均等にサンプリングできるのでコーパスの分布が偏らない。",
+    )
+    ap.add_argument(
+        "--doc-sample", default="",
+        help="記事をこの割合でランダムに採用する（例: wiki=0.25,web=0.5）。"
+        "--max-sentences-per-file と併用すると、各 shard の先頭だけを消費せず"
+        "全域から一様にサンプリングできるのでコーパス分布が偏らない。",
+    )
+    ap.add_argument(
+        "--keep-numerals", action="store_true",
+        help="数詞を残す（複合数詞は算用数字表記＋日本語読み。1 桁＋助数詞は\n"
+        "`4月` -> しがつ のように 1 トークンへまとめる）",
+    )
+    ap.add_argument(
         "--debug-keep-tmp", action="store_true", help="中間シャードを残す（デバッグ用）"
     )
     args = ap.parse_args()
 
     random.seed(args.seed)
+    # 記事サンプリング専用の乱数（--doc-sample）。文の重複除去など既存の乱数列に
+    # 影響しないよう別インスタンスにする。
+    doc_rng = random.Random(args.seed + 1)
     os.makedirs(args.out_dir, exist_ok=True)
     os.makedirs(args.tmp_dir, exist_ok=True)
 
     specs = parse_sources(args)
-    excluded = load_excluded([p for p in args.exclude_jsonl.split(",") if p])
+    exclude_paths = [p for p in args.exclude_jsonl.split(",") if p]
+    if args.exclude_dir:
+        exclude_paths += sorted(glob.glob(os.path.join(args.exclude_dir, "*.jsonl")))
+    excluded = load_excluded(exclude_paths)
     tok = make_tokenizer()
 
     per_domain_cap: Dict[str, int] = {}
@@ -305,6 +453,27 @@ def main() -> None:
             continue
         k, v = item.split("=")
         sent_cap[k] = int(v)
+
+    doc_sample: Dict[str, float] = {}
+    for item in args.doc_sample.split(","):
+        if not item:
+            continue
+        k, v = item.split("=")
+        doc_sample[k] = float(v)
+
+    doc_stride: Dict[str, int] = {}
+    for item in args.doc_stride.split(","):
+        if not item:
+            continue
+        k, v = item.split("=")
+        doc_stride[k] = max(1, int(v))
+
+    file_cap: Dict[str, int] = {}
+    for item in args.max_sentences_per_file.split(","):
+        if not item:
+            continue
+        k, v = item.split("=")
+        file_cap[k] = int(v)
 
     shard_paths = [
         os.path.join(args.tmp_dir, f"shard_{i:03d}.jsonl") for i in range(N_SHARDS)
@@ -343,23 +512,11 @@ def main() -> None:
                 ctx_buf = (ctx_buf + sent)[-CTX_LEN:]
                 if not usable_sentence(sent, domain):
                     continue
-                ms = list(tok.tokenize(sent))
-                words: List[List[str]] = []
-                ok = True
-                for m in ms:
-                    pos = m.part_of_speech()
-                    if pos[0] == "記号" or (len(pos) > 1 and pos[1] == "数詞"):
-                        continue
-                    surf = m.surface()
-                    if not any(is_japanese_char(c) for c in surf):
-                        continue
-                    rd = kata2hira(m.reading_form() or surf)
-                    if not surf or not is_kana_reading(rd):
-                        ok = False
-                        break
-                    words.append([rd, surf])
+                words = tokenize_sentence_words(
+                    tok, sent, keep_numerals=args.keep_numerals
+                )
                 if (
-                    not ok
+                    words is None
                     or not words
                     or not any(has_kanji(w[1]) for w in words)
                     or not any(w[0] != w[1] for w in words)
@@ -394,9 +551,21 @@ def main() -> None:
             if hit_cap or (args.limit_docs and n_docs >= args.limit_docs):
                 break
             print(f"  {os.path.basename(path)}", flush=True)
-            for title, text in iter_docs(path, args.lines_per_doc):
+            file_sent0 = dom_sent[domain]
+            stride = doc_stride.get(domain, 1)
+            rate = doc_sample.get(domain, 1.0)
+            for doc_i, (title, text) in enumerate(
+                    iter_docs(path, args.lines_per_doc)):
+                if stride > 1 and doc_i % stride:
+                    continue
+                if rate < 1.0 and doc_rng.random() >= rate:
+                    continue
                 if not text or len(text) > 400_000:
                     continue
+                cap_f = file_cap.get(domain)
+                if cap_f and dom_sent[domain] - file_sent0 >= cap_f:
+                    print(f"    file cap reached: {domain} {os.path.basename(path)}", flush=True)
+                    break
                 process_doc(title, text, domain)
                 n_docs += 1
                 cap_s = sent_cap.get(domain)

@@ -30,7 +30,7 @@ class SurfaceRefinerModelTest {
 
         private lateinit var env: OrtEnvironment
         private lateinit var session: OrtSession
-        private lateinit var vocab: TestVocab
+        private lateinit var vocab: RefinerVocabLike
 
         /** リポジトリ内のアセットを探す（Gradle のテスト作業ディレクトリは android/app）。 */
         private fun findAsset(name: String): File? {
@@ -54,19 +54,45 @@ class SurfaceRefinerModelTest {
         @JvmStatic
         fun setUp() {
             val model = findAsset("surface_refiner.onnx")
-            val vocabFile = findAsset("vocab.txt")
             assumeTrue(
                 "surface_refiner.onnx が無いためスキップ（scripts/android/fetch_assets.sh で取得）",
                 model != null,
             )
-            assumeTrue("vocab.txt が無いためスキップ", vocabFile != null)
-
-            vocab = TestVocab.load(vocabFile!!)
             env = OrtEnvironment.getEnvironment()
             val opts = OrtSession.SessionOptions().apply {
                 setIntraOpNumThreads(1)
             }
             session = env.createSession(model!!.readBytes(), opts)
+            vocab = loadVocab(session.metadata.customMetadata)
+        }
+
+        /**
+         * メタデータ `vocab_type` に応じた語彙を読む（本番 [SurfaceRefiner.loadOrNull] と同じ規則）。
+         *
+         * - `"subword"`: `unigram_vocab.tsv` から [UnigramVocab] を作り、`cls_id` などを上書き
+         * - それ以外: `vocab.txt` から文字語彙を作る
+         */
+        private fun loadVocab(meta: Map<String, String>): RefinerVocabLike {
+            fun metaId(key: String, fallback: Long): Long =
+                meta[key]?.toLongOrNull()?.takeIf { it >= 0 } ?: fallback
+
+            if (meta["vocab_type"] == SurfaceRefiner.VOCAB_TYPE_SUBWORD) {
+                val file = findAsset("unigram_vocab.tsv")
+                assumeTrue("unigram_vocab.tsv が無いためスキップ", file != null)
+                val unigram = UnigramVocab.fromLines(file!!.readLines(Charsets.UTF_8).asSequence())
+                return SubwordRefinerVocab(
+                    unigram.withSpecialTokens(
+                        cls = metaId("cls_id", unigram.cls),
+                        sep = metaId("sep_id", unigram.sep),
+                        pad = metaId("pad_id", unigram.pad),
+                        mask = metaId("mask_id", unigram.mask),
+                        unk = metaId("unk_id", unigram.unk),
+                    ),
+                )
+            }
+            val file = findAsset("vocab.txt")
+            assumeTrue("vocab.txt が無いためスキップ", file != null)
+            return TestCharVocab.load(file!!)
         }
 
         @AfterClass
@@ -98,6 +124,7 @@ class SurfaceRefinerModelTest {
             sep = vocab.sep,
             unk = vocab.unk,
             pad = vocab.pad,
+            encodeCtx = vocab::encodeCtx,
             encodeText = vocab::encode,
         )
         val seqShape = longArrayOf(1L, enc.seqLen.toLong())
@@ -151,6 +178,19 @@ class SurfaceRefinerModelTest {
     @Test
     fun metadataMatchesAndroidContract() {
         val meta = session.metadata.customMetadata
+        val vocabType = meta["vocab_type"]
+        assertTrue(
+            "vocab_type が char / subword 以外: $vocabType",
+            vocabType == null || vocabType == SurfaceRefiner.VOCAB_TYPE_CHAR ||
+                vocabType == SurfaceRefiner.VOCAB_TYPE_SUBWORD,
+        )
+        if (vocabType == SurfaceRefiner.VOCAB_TYPE_SUBWORD) {
+            // サブワード語彙は特殊トークン ID をメタデータから読む（Android 側の前提）
+            for (key in listOf("cls_id", "sep_id", "pad_id", "unk_id", "mask_id")) {
+                val id = meta[key]?.toIntOrNull()
+                assertTrue("$key が無い/不正: ${meta[key]}", id != null && id >= 0)
+            }
+        }
         val gamma = meta["gamma_cand"]?.toFloatOrNull()
         assertTrue(
             "gamma_cand が無い/不正: ${meta["gamma_cand"]}",
@@ -208,13 +248,19 @@ class SurfaceRefinerModelTest {
             sep = vocab.sep,
             unk = vocab.unk,
             pad = vocab.pad,
+            encodeCtx = vocab::encodeCtx,
             encodeText = vocab::encode,
         )
+        // 契約: [CLS](1) + 文脈 id 列 + [SEP](1) + 全文節の id 列 + [SEP](1)
+        // 文脈は文字語彙なら 32 文字、サブワード語彙なら 32 トークンに切り詰められる
+        val ctxIds = vocab.encodeCtx(context, EXPECTED_MAX_CTX)
+        val segLen = surfaces.sumOf { vocab.encode(it).size }
         assertEquals(
-            "[CLS] + max_ctx 32 文字 + [SEP] + 文節 + [SEP]",
-            1 + EXPECTED_MAX_CTX + 1 + surfaces.sumOf { it.length } + 1,
+            "[CLS] + 文脈 + [SEP] + 文節 + [SEP]",
+            1 + ctxIds.size + 1 + segLen + 1,
             enc.seqLen,
         )
+        assertEquals("文節の直前までが文脈 + [SEP]", 2 + ctxIds.size, enc.starts[0].toInt())
 
         val (probs, logits) = runRefiner(context, surfaces, candidates)
         assertEquals(surfaces.size, probs.size)
@@ -250,15 +296,15 @@ class SurfaceRefinerModelTest {
         assertTrue("助詞は閾値 0.25 未満", particle < 0.25f)
     }
 
-    /** テスト用の最小語彙（[CharVocab] と同じ規則: 1 文字ずつ NFKC 正規化して引く）。 */
-    private class TestVocab(private val map: Map<String, Int>) {
-        val cls: Long = (map["[CLS]"] ?: 0).toLong()
-        val sep: Long = (map["[SEP]"] ?: 0).toLong()
-        val pad: Long = (map["[PAD]"] ?: 0).toLong()
-        val unk: Long = (map["[UNK]"] ?: 0).toLong()
+    /** テスト用の文字語彙（[CharVocab] と同じ規則: 1 文字ずつ NFKC 正規化して引く）。 */
+    private class TestCharVocab(private val map: Map<String, Int>) : RefinerVocabLike {
+        override val cls: Long = (map["[CLS]"] ?: 0).toLong()
+        override val sep: Long = (map["[SEP]"] ?: 0).toLong()
+        override val pad: Long = (map["[PAD]"] ?: 0).toLong()
+        override val unk: Long = (map["[UNK]"] ?: 0).toLong()
         private val unkId: Int = map["[UNK]"] ?: 0
 
-        fun encode(text: String): LongArray {
+        override fun encode(text: String): LongArray {
             val out = LongArray(text.length)
             for (i in text.indices) {
                 val ch = text[i]
@@ -269,13 +315,17 @@ class SurfaceRefinerModelTest {
             return out
         }
 
+        /** 文字語彙は末尾 [maxCtx] 文字で切る（[CharVocab] と同じ）。 */
+        override fun encodeCtx(ctx: String, maxCtx: Int): LongArray =
+            if (ctx.isEmpty()) LongArray(0) else encode(ctx.takeLast(maxCtx))
+
         companion object {
-            fun load(file: File): TestVocab {
+            fun load(file: File): TestCharVocab {
                 val map = HashMap<String, Int>(8192)
                 file.bufferedReader(Charsets.UTF_8).useLines { lines ->
                     lines.forEachIndexed { i, line -> map[line] = i }
                 }
-                return TestVocab(map)
+                return TestCharVocab(map)
             }
         }
     }

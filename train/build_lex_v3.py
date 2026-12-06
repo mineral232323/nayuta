@@ -323,22 +323,57 @@ def iter_neologd(
         print(f"[info] neologd {os.path.basename(path)}: kept={n:,}", flush=True)
 
 
-def title_reading_from_intro(title: str, text: str) -> Optional[str]:
-    """記事冒頭の「'''表題'''（よみ）」から読みを取る。"""
+def title_readings_from_intro(title: str, text: str) -> List[str]:
+    """記事冒頭の「'''表題'''（よみ）」から読みを全部取る。
+
+    Wikipedia は「（にほん、にっぽん）」のように複数の読みを並べることがある。
+    先頭だけを採ると `にっぽんじん` のような別読みを取り逃すので、妥当な読みを
+    すべて返す（呼び出し側で (読み, 表記) ごとに重複を落とす）。
+    """
     head = text[:600]
     m = _RE_INTRO.search(head)
     if not m:
-        return None
+        return []
     after = head[m.end(): m.end() + 80].lstrip()
     m2 = _RE_KANA_PAREN.match(after)
     if not m2:
-        return None
-    # 「にほん、にっぽん」のように複数読みが並ぶことがある。先頭を採る。
+        return []
+    out: List[str] = []
     for cand in re.split(r"[、,／/]", m2.group(1)):
         cand = cand.strip().replace(" ", "").replace("\u3000", "")
-        if cand and _RE_KANA_ONLY.match(cand) and not _RE_ELONG.search(cand):
-            return kata2hira(cand)
-    return None
+        if not cand or not _RE_KANA_ONLY.match(cand) or _RE_ELONG.search(cand):
+            continue
+        rd = kata2hira(cand)
+        if rd and rd not in out:
+            out.append(rd)
+    return out
+
+
+# 「じっぽ <-> じゅっぽ」「にほん <-> にっぽん」のような標準的な読みの揺れ。
+# 表記は同じで読みだけが違う変異を variant として足すための規則。
+_VARIANT_RULES = (
+    ("じっぽ", "じゅっぽ"),
+    ("じゅっぽ", "じっぽ"),
+)
+
+
+def variant_readings(rd: str, surf: str) -> Iterator[str]:
+    """``rd`` から作れる標準的な別読みを列挙する（``surf`` に依存する規則もある）。"""
+    for src, dst in _VARIANT_RULES:
+        if src in rd:
+            yield rd.replace(src, dst)
+    # 「日本...」で始まる複合語は にほん / にっぽん の両方の読みを持つ。
+    if surf.startswith("日本"):
+        if "にほん" in rd:
+            yield rd.replace("にほん", "にっぽん", 1)
+        if "にっぽん" in rd:
+            yield rd.replace("にっぽん", "にほん", 1)
+
+
+def title_reading_from_intro(title: str, text: str) -> Optional[str]:
+    """記事冒頭の「'''表題'''（よみ）」から先頭の読みだけを返す（旧 API）。"""
+    rds = title_readings_from_intro(title, text)
+    return rds[0] if rds else None
 
 
 def title_reading_by_sudachi(title: str, tok) -> Optional[str]:
@@ -409,15 +444,21 @@ def iter_titles(
                     surf = clean_title(title or "")
                     if not surface_ok(surf, min_surface_len, max_surface_len):
                         continue
-                    rd = title_reading_from_intro(surf, text or "") or \
-                        title_reading_by_sudachi(surf, tok)
-                    if not rd or not reading_ok(rd, max_reading_len):
-                        continue
-                    key = (rd, surf)
-                    if key in seen:
-                        continue
-                    seen.add(key)
-                    rows.append((len(text or ""), rd, surf))
+                    # 導入部の括弧に複数読みがあれば全部使う（にほん / にっぽん）。
+                    rds = [
+                        r for r in title_readings_from_intro(surf, text or "")
+                        if reading_ok(r, max_reading_len)
+                    ]
+                    if not rds:
+                        rd = title_reading_by_sudachi(surf, tok)
+                        if rd and reading_ok(rd, max_reading_len):
+                            rds = [rd]
+                    for rd in rds:
+                        key = (rd, surf)
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                        rows.append((len(text or ""), rd, surf))
         except Exception as exc:  # 途中まで読めた分は使う
             print(f"[warn] partial {path}: {exc}")
         print(f"[info] titles {os.path.basename(path)}: artifacts={n_art:,} "
@@ -451,7 +492,7 @@ def build_entries(
         if surf in surf_total:
             # 表記は観測済み、この読みだけ未観測 -> variant-penalty 付き
             cost = -math.log(surf_total[surf] / total) + args.variant_penalty + extra
-            entries[key] = Entry(0, cost, source, 1, SRC_ORDER_VARIANT.get(source, 9), ())
+            entries[key] = Entry(0, cost, "variant", 1, SRC_ORDER_VARIANT.get(source, 9), ())
             return
         if len(surf) < args.min_surface_len:
             return
@@ -461,12 +502,32 @@ def build_entries(
         rank = (0 if has_kanji(surf) else 1, SRC_ORDER[source], len(surf), tail)
         entries[key] = Entry(0, cost, source, 2, SRC_ORDER[source], rank)
 
+    def add_variants(rd: str, surf: str, source: str, extra: float) -> None:
+        """読みの標準的な揺れ（じっぽ/じゅっぽ、にほん/にっぽん）を variant として足す。
+
+        コーバスで観測した頻度は変えない（別読みは variant-penalty 付きの
+        未観測扱い）。表記が未観測ならコストが高すぎて候補に残らない可能性が
+        あるので、表記自体は既に登録されているときだけ足す。
+        """
+        if surf not in surf_total and (rd, surf) not in entries:
+            return
+        for alt in variant_readings(rd, surf):
+            if alt == rd or not reading_ok(alt, args.max_reading_len):
+                continue
+            add_variant_or_new(alt, surf, source, extra, ())
+
     # (a) コーパス観測分: cost = -log(頻度/総トークン数)。観測済みは全件残す。
     for (rd, surf), c in corpus.items():
         entries[(rd, surf)] = Entry(c, -math.log(c / total), "corpus", 0, 0, ())
 
     n_corpus = len(entries)
     print(f"[info] corpus: pairs={n_corpus:,}", flush=True)
+
+    # (a-2) コーパス観測分の読みの揺れ（じっぽ/じゅっぽ、にほん/にっぽん）。
+    n0 = len(entries)
+    for (rd, surf), _c in list(corpus.items()):
+        add_variants(rd, surf, "sudachi", 0.0)
+    print(f"[info] corpus variants: +{len(entries) - n0:,}", flush=True)
 
     if not args.no_neologd:
         n0 = len(entries)
@@ -476,6 +537,7 @@ def build_entries(
         ):
             tail = (POS_RANK.get(pos1, 5), wcost)
             add_variant_or_new(rd, surf, "neologd", args.neologd_offset, tail)
+            add_variants(rd, surf, "neologd", args.neologd_offset)
         print(f"[info] neologd: +{len(entries) - n0:,}", flush=True)
 
     if not args.no_sudachi:
@@ -485,6 +547,7 @@ def build_entries(
         ):
             tail = (POS_RANK.get(pos1, 5), len(rd))
             add_variant_or_new(rd, surf, "sudachi", 0.0, tail)
+            add_variants(rd, surf, "sudachi", 0.0)
         print(f"[info] sudachi: +{len(entries) - n0:,}", flush=True)
 
     if not args.no_titles:
@@ -492,6 +555,7 @@ def build_entries(
         for rd, surf in iter_titles(args.raw_dir, args.max_titles, args.max_reading_len,
                                     1, args.max_surface_len):
             add_variant_or_new(rd, surf, "title", args.title_offset, (0,))
+            add_variants(rd, surf, "title", args.title_offset)
         print(f"[info] titles: +{len(entries) - n0:,}", flush=True)
 
     print(f"[info] candidates(all): pairs={len(entries):,}", flush=True)
@@ -576,7 +640,10 @@ def select_entries(
     out: Dict[str, List[Tuple[str, Entry]]] = {}
     for rd, lst in by_reading.items():
         # Lexicon / export_dict と同じ「コスト昇順」に並べ、読みあたり topk に切る。
-        lst.sort(key=lambda it: (it[1].cost, -it[1].count, it[0]))
+        # ただし tier（0=コーパス観測 → 1=別読み → 2=未観測）を先に見る。
+        # これをやらないと、頻度の多い読み（`じん` など）で未観測の高コスト候補に
+        # 押されて観測済みの `人` が topk から溢れることがある。
+        lst.sort(key=lambda it: (it[1].tier, it[1].cost, -it[1].count, it[0]))
         out[rd] = lst[:topk]
     stats = {"rows": n_rows, "readings": len(readings), "bytes": n_bytes,
              "drop_rows": dropped_rows, "drop_readings": dropped_readings,

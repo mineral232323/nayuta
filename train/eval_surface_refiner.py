@@ -9,6 +9,10 @@
 5. ``phase1+phase2_pass1``: Phase 1 → Refiner Pass 1 のみ（``--phase1-onnx`` 指定時）
 6. ``phase1+phase2_mask``: Phase 1 → Refiner Pass 1 + 選択的 Mask-Predict（同）
 
+``--mask-rounds 2`` を渡すと Mask-Predict を 2 ラウンド回す（Round 1 の修正後テキストで
+Refiner を通し直し、まだ ``p_err >= tau_mask`` の別スパンを再度マスクする）。Mask の再推論は
+``tau_*`` ごとにメモ化するので Pass 1 のコストは文あたり 1 回のまま。
+
 出力は文完全一致率（Exact Match）と 1 段目比差分（pt）、自動修正の内訳
 （``fixed`` / ``broken`` / ``changed``）、Mask 発火率、CPU ``B=1`` レイテンシ、
 および UX 指標（スパン単位の ``p_err`` AUROC / AP と閾値ごとの Precision / Recall /
@@ -24,7 +28,6 @@ F1 / ハイライト率）。
 from __future__ import annotations
 
 import argparse
-import copy
 import json
 import os
 import sys
@@ -53,11 +56,12 @@ from train.surface_refiner import (  # noqa: E402
     REFINER_MAX_CTX,
     PRETRAINED_NAME,
     RefinerSample,
-    RefinerVocab,
+    RefinerVocabLike,
     average_precision,
     build_surface_refiner,
     encode_sample,
     fuse_scores_np,
+    load_refiner_vocab,
     prf_at_threshold,
     roc_auc,
     segments_to_sample,
@@ -66,6 +70,142 @@ from train.surface_reranker import OnnxSurfaceReranker  # noqa: E402
 
 # Mask 発動対象になるスパンの条件（複数候補を持つこと）
 UX_TAUS: Tuple[float, ...] = (0.15, 0.25, 0.35, 0.50)
+
+# Mask-Predict の最大ラウンド数（Round 2 は Round 1 の修正後テキストで再探索する）
+MAX_MASK_ROUNDS = 2
+
+
+def resolve_vocab_source(
+    vocab_type: str, model_name: str, tokenizer: str, vocab_path: str
+) -> str:
+    """チェックポイント / ONNX メタデータから語彙の読み込み元を決める。
+
+    ``vocab_type == "subword"``（ModernBERT-ja）のときは ``--vocab`` の
+    char 語彙パス（``vocab.txt``）ではなくトークナイザ（``tokenizer`` か
+    ``model_name``）を使う。char 語彙のときは従来どおり ``--vocab`` を優先し、
+    無ければメタデータの ``tokenizer`` にフォールバックする。
+    """
+    if vocab_type == "subword":
+        return tokenizer or model_name or vocab_path
+    return vocab_path or tokenizer or model_name
+
+
+def _apply_surface_idx(
+    fused_w: np.ndarray,
+    p_err_w: float,
+    cur_idx: int,
+    valid_w: np.ndarray,
+    *,
+    tau_err_apply: float,
+    tau_margin: float,
+) -> int:
+    """1 文節ぶんの自動適用ゲート（``p_err`` 閾値 + ``fused`` マージン）を通した候補 index。
+
+    ``condition_surface`` の適用ループと同じ規則を 1 文節だけに適用する。Mask Round 2 で
+    「Round 1 の修正後テキスト」を組み立てるために同じ判断が要るので関数に切り出す。
+    """
+    idx = [j for j in range(len(valid_w)) if valid_w[j] > 0]
+    if len(idx) < 2:
+        return cur_idx
+    if float(p_err_w) < tau_err_apply:
+        return cur_idx
+    best = max(idx, key=lambda j: float(fused_w[j]))
+    if best == cur_idx:
+        return cur_idx
+    if cur_idx < 0 or cur_idx >= len(valid_w):
+        return cur_idx
+    if float(fused_w[best] - fused_w[cur_idx]) < tau_margin:
+        return cur_idx
+    return best
+
+
+def compute_mask_rounds(
+    runner: Any,
+    sample: RefinerSample,
+    *,
+    base_p_err: np.ndarray,
+    s1: np.ndarray,
+    valid: np.ndarray,
+    gamma: float,
+    tau_mask: float,
+    tau_err_apply: float,
+    tau_margin: float,
+    rounds: int = 1,
+) -> Tuple[List[Tuple[int, np.ndarray]], float]:
+    """Mask-Predict を ``rounds`` 回まで反復し、各ラウンドの ``(文節, マスク時の cand_logits)`` を返す。
+
+    Round 1 は Pass 1 の ``p_err`` 最大の複数候補スパン（``p_err >= tau_mask``）を単一
+    ``[MASK]`` に置換して再推論する。Round 2 以降は、適用ゲートを通した Round 1 の
+    修正後テキストで Refiner をもう一度通し直し（``p_err`` を作り直し）、まだ
+    ``p_err >= tau_mask`` の別スパンを同様にマスクする。
+
+    Returns:
+        ``[(文節 index, マスク時の cand_logits (K,)), ...]`` と、追加で消費した実測時間 (ms)。
+        1 ラウンドも発動しなければ ``([], 0.0)``。
+    """
+    import copy as _copy
+
+    out: List[Tuple[int, np.ndarray]] = []
+    total_ms = 0.0
+    if rounds <= 0:
+        return out, total_ms
+
+    surfaces = list(sample.surfaces)
+    pred_idx = list(sample.pred_idx)
+    p_err = np.asarray(base_p_err, dtype=np.float64).copy()
+    used: set = set()
+
+    for _r in range(int(rounds)):
+        # 現時点のテキストで対象スパンを選ぶ（複数候補 + p_err 最大 + 未使用）
+        multi = [w for w in range(len(surfaces)) if int(valid[w].sum()) >= 2 and w not in used]
+        if not multi:
+            break
+        w = max(multi, key=lambda k: float(p_err[k]))
+        if float(p_err[w]) < tau_mask:
+            break
+
+        view = _copy.deepcopy(sample)
+        view.surfaces = list(surfaces)
+        view.pred_idx = list(pred_idx)
+        view.mask_span = w
+        view.supervise_err[w] = False
+        t0 = time.perf_counter()
+        _err_m, cand_m = runner.run(view)
+        total_ms += (time.perf_counter() - t0) * 1000.0
+        # 1 文節ぶんの候補ロジットだけを保持する（呼び出し側は fused にそのまま足す）
+        out.append((w, np.asarray(cand_m[w], dtype=np.float32)))
+        used.add(w)
+
+        # 適用ゲートを通した修正後テキストを次のラウンドの入力にする
+        fused_w = fuse_scores_np(s1[w], cand_m[w], valid[w], gamma)
+        new_idx = _apply_surface_idx(
+            fused_w,
+            float(p_err[w]),
+            int(pred_idx[w]),
+            valid[w],
+            tau_err_apply=tau_err_apply,
+            tau_margin=tau_margin,
+        )
+        if new_idx != pred_idx[w] and 0 <= new_idx < len(sample.cands[w]):
+            surfaces[w] = sample.cands[w][new_idx]
+            pred_idx[w] = new_idx
+
+        if _r + 1 >= int(rounds):
+            break
+        # Round 2 以降は修正後テキストで Pass 1 相当を通し直して p_err を作り直す
+        if surfaces == list(sample.surfaces):
+            continue  # テキストが変わっていなければ p_err も同じでスキップ
+        refresh = _copy.deepcopy(sample)
+        refresh.surfaces = list(surfaces)
+        refresh.pred_idx = list(pred_idx)
+        refresh.mask_span = None
+        t1 = time.perf_counter()
+        err2, _cand2 = runner.run(refresh)
+        total_ms += (time.perf_counter() - t1) * 1000.0
+        p_err = 1.0 / (1.0 + np.exp(-np.asarray(err2, dtype=np.float64)))
+
+    return out, total_ms
+
 
 
 # ---------------------------------------------------------------------------
@@ -86,8 +226,16 @@ class OnnxRefinerRunner:
         self.sess = ort.InferenceSession(
             onnx_path, sess_options=opts, providers=["CPUExecutionProvider"]
         )
-        self.vocab = RefinerVocab(vocab_path)
         meta = self.sess.get_modelmeta().custom_metadata_map or {}
+        # 語彙種別は ONNX メタデータから解決する（char 語彙 / ModernBERT サブワード）
+        self.vocab_type = str(meta.get("vocab_type", "") or "")
+        self.model_name = str(meta.get("model_name", "") or "")
+        self.vocab_src = resolve_vocab_source(
+            self.vocab_type, self.model_name, str(meta.get("tokenizer", "") or ""), vocab_path
+        )
+        self.vocab = load_refiner_vocab(
+            self.vocab_src, model_name=self.model_name, vocab_type=self.vocab_type
+        )
         self.gamma_cand = float(meta.get("gamma_cand", 1.0))
         self.max_ctx = int(meta["max_ctx"]) if str(meta.get("max_ctx", "")).isdigit() else REFINER_MAX_CTX
         self.k = int(meta["k"]) if str(meta.get("k", "")).isdigit() else MAX_K
@@ -122,8 +270,16 @@ class TorchRefinerRunner:
     def __init__(self, ckpt_path: str, vocab_path: str, *, threads: int = 4):
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         torch.set_num_threads(max(int(threads), 1))
-        self.vocab = RefinerVocab(vocab_path)
         ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        # 語彙種別はチェックポイントのメタデータから解決する
+        self.vocab_type = str(ck.get("vocab_type", "") or "")
+        self.model_name = str(ck.get("model_name", "") or "")
+        self.vocab_src = resolve_vocab_source(
+            self.vocab_type, self.model_name, str(ck.get("tokenizer", "") or ""), vocab_path
+        )
+        self.vocab = load_refiner_vocab(
+            self.vocab_src, model_name=self.model_name, vocab_type=self.vocab_type
+        )
         self.gamma_cand = float(ck.get("gamma_cand", 1.0))
         self.max_ctx = int(ck.get("max_ctx", REFINER_MAX_CTX))
         self.k = int(ck.get("k", MAX_K))
@@ -131,9 +287,12 @@ class TorchRefinerRunner:
         self.model = build_surface_refiner(
             ck.get("arch", "teacher-12l"),
             vocab_size=int(ck.get("vocab_size", self.vocab.size)),
-            model_name=ck.get("model_name", PRETRAINED_NAME),
+            model_name=self.model_name or PRETRAINED_NAME,
             layer_select=ck.get("layer_select", "first"),
             max_cand_len=self.cand_len,
+            span_dropout=float(ck.get("span_dropout", 0.0)),
+            cand_emb_norm=bool(ck.get("cand_emb_norm", False)),
+            mask_token_id=int(ck.get("mask_token_id", ck.get("mask_id", 4))),
         )
         self.model.load_state_dict(ck["model"])
         self.model.to(self.device).eval()
@@ -168,19 +327,6 @@ class TorchRefinerRunner:
 # ---------------------------------------------------------------------------
 
 
-def _mask_target(
-    sample: RefinerSample, p_err: np.ndarray, valid: np.ndarray
-) -> Optional[int]:
-    """Mask-Predict の対象スパン（複数候補を持つスパンのうち ``p_err`` 最大）。
-
-    閾値判定はここではせず、掃引できるように常に「最有力 1 スパン」を返す。
-    """
-    multi = [w for w in range(sample.num_spans) if int(valid[w].sum()) >= 2]
-    if not multi:
-        return None
-    return max(multi, key=lambda w: float(p_err[w]))
-
-
 def build_path_cache(
     *,
     ctx: str,
@@ -195,7 +341,13 @@ def build_path_cache(
     max_k: int,
     beta: float,
 ) -> Optional[Dict[str, Any]]:
-    """1 経路ぶんの Refiner 推論結果（Pass 1 / Mask）をキャッシュする。"""
+    """1 経路ぶんの Refiner 推論結果（Pass 1 + 遅延評価の Mask-Predict）をキャッシュする。
+
+    Mask-Predict は ``--mask-rounds`` と ``gamma`` / ``tau_mask`` / ``tau_err_apply`` /
+    ``tau_margin`` に依存するので、キャッシュ時には走らせず、
+    ``mask_fn(rounds, gamma, tau_mask, tau_err_apply, tau_margin) ->
+    ([(文節, cand_logits (K,)), ...], ms)`` として遅延評価する（結果はパラメータごとにメモ化する）。
+    """
     segments = align_segments(
         ctx, read, path, lex, lm, stage1_scorer, words=words, beta=beta
     )
@@ -206,28 +358,38 @@ def build_path_cache(
         runner.vocab, sample, max_ctx=runner.max_ctx, max_k=runner.k, max_cand_len=runner.cand_len
     )
     valid = enc["valid_cand_mask"]
+    s1 = np.asarray(enc["s1_scores"], dtype=np.float32)
 
     t0 = time.perf_counter()
     err, cand = runner.run(sample)
     ms = (time.perf_counter() - t0) * 1000.0
 
     p_err = 1.0 / (1.0 + np.exp(-err.astype(np.float64)))
-    w_mask = _mask_target(sample, p_err, valid)
-    mask_cand: Optional[np.ndarray] = None
-    ms_mask = 0.0
-    if w_mask is not None:
-        mv = copy.deepcopy(sample)
-        mv.mask_span = w_mask
-        mv.supervise_err[w_mask] = False
-        t1 = time.perf_counter()
-        _err_m, cand_m = runner.run(mv)
-        ms_mask = (time.perf_counter() - t1) * 1000.0
-        mask_cand = cand_m
+    memo: Dict[Tuple[int, float, float, float, float], Tuple[List[Tuple[int, np.ndarray]], float]] = {}
+
+    def mask_fn(
+        rounds: int, gamma: float, tau_mask: float, tau_err_apply: float, tau_margin: float
+    ) -> Tuple[List[Tuple[int, np.ndarray]], float]:
+        key = (int(rounds), float(gamma), float(tau_mask), float(tau_err_apply), float(tau_margin))
+        if key not in memo:
+            memo[key] = compute_mask_rounds(
+                runner,
+                sample,
+                base_p_err=p_err,
+                s1=s1,
+                valid=valid,
+                gamma=float(gamma),
+                tau_mask=float(tau_mask),
+                tau_err_apply=float(tau_err_apply),
+                tau_margin=float(tau_margin),
+                rounds=int(rounds),
+            )
+        return memo[key]
 
     return {
         "surfaces": list(sample.surfaces),
         "cands": [list(c) for c in sample.cands],
-        "s1": np.asarray(enc["s1_scores"], dtype=np.float32),
+        "s1": s1,
         "valid": valid,
         "pred_idx": list(sample.pred_idx),
         "gold_idx": list(sample.gold_idx),
@@ -236,10 +398,8 @@ def build_path_cache(
         "err": err,
         "cand": cand,
         "p_err": p_err,
-        "mask_w": w_mask,
-        "mask_cand": mask_cand,
+        "mask_fn": mask_fn,
         "ms": ms,
-        "ms_mask": ms_mask,
     }
 
 
@@ -256,8 +416,13 @@ def condition_surface(
     tau_mask: float,
     tau_err_apply: float,
     tau_margin: float,
+    mask_rounds: int = 1,
 ) -> Tuple[str, bool]:
     """1 経路に対してゲート付きで表記文を作る。
+
+    ``mask_rounds`` が 2 以上なら Mask-Predict を複数ラウンド回す（Round 2 は Round 1 の
+    修正後テキストで別スパンを再度マスクする）。Mask の再推論は ``entry["mask_fn"]``
+    経由の遅延評価なので、条件とパラメータが同じなら 1 回しか走らない。
 
     Returns:
         ``(表記文, Mask が発火したか)``
@@ -267,28 +432,28 @@ def condition_surface(
     p_err = entry["p_err"]
     mask_fired = False
 
-    if use_mask and entry["mask_cand"] is not None and entry["mask_w"] is not None:
-        w = int(entry["mask_w"])
-        if float(p_err[w]) >= tau_mask:
-            fused[w] = fuse_scores_np(
-                entry["s1"][w], entry["mask_cand"][w], valid[w], gamma
-            )
-            mask_fired = True
+    mask_fn = entry.get("mask_fn")
+    if use_mask and mask_fn is not None:
+        rounds_info, _ms = mask_fn(
+            int(mask_rounds), float(gamma), float(tau_mask), float(tau_err_apply), float(tau_margin)
+        )
+        for w, cand_masked in rounds_info:
+            fused[w] = fuse_scores_np(entry["s1"][w], cand_masked, valid[w], gamma)
+        mask_fired = bool(rounds_info)
 
     surfaces = list(entry["surfaces"])
     for w in range(len(surfaces)):
-        idx = [j for j in range(fused.shape[1]) if valid[w][j] > 0]
-        if len(idx) < 2:
-            continue
-        if float(p_err[w]) < tau_err_apply:
-            continue
-        best = max(idx, key=lambda j: float(fused[w][j]))
         cur = int(entry["pred_idx"][w])
-        if cur < 0 or cur >= fused.shape[1] or best == cur:
-            continue
-        if float(fused[w][best] - fused[w][cur]) < tau_margin:
-            continue
-        surfaces[w] = entry["cands"][w][best]
+        best = _apply_surface_idx(
+            fused[w],
+            float(p_err[w]),
+            cur,
+            valid[w],
+            tau_err_apply=tau_err_apply,
+            tau_margin=tau_margin,
+        )
+        if best != cur:
+            surfaces[w] = entry["cands"][w][best]
     return "".join(surfaces), mask_fired
 
 
@@ -323,8 +488,9 @@ def evaluate_dataset(
     sweep_taus_mask: Sequence[float],
     sweep_taus_err: Sequence[float],
     sweep_taus_margin: Sequence[float],
+    mask_rounds: int = 1,
 ) -> Dict[str, Any]:
-    """1 評価セットを 6 条件で比較する（モデルは文ごとに 1 回ずつだけ走らせる）。"""
+    """1 評価セットを 6 条件で比較する（Pass 1 は文ごとに 1 回だけ走らせる）。"""
     cache: List[Dict[str, Any]] = []
     for rec in rows:
         ctx = rec.get("ctx", "")
@@ -445,15 +611,31 @@ def evaluate_dataset(
             return None
         ok = fixed = broken = changed = fired = 0
         ed_sum = 0
+        ms_pass1: List[float] = []
+        ms_extra: List[float] = []
         for item in usable:
+            entry = item[entry_key]
             pred, did_mask = condition_surface(
-                item[entry_key],
+                entry,
                 gamma=gamma,
                 use_mask=use_mask,
                 tau_mask=tau_mask,
                 tau_err_apply=tau_err_apply,
                 tau_margin=tau_margin,
+                mask_rounds=mask_rounds,
             )
+            ms_pass1.append(float(entry["ms"]))
+            extra = 0.0
+            if use_mask and entry.get("mask_fn") is not None:
+                # 遅延評価済み（メモ化）なのでここでの再呼び出しは実測値の取り出しだけ
+                _info, extra = entry["mask_fn"](
+                    int(mask_rounds),
+                    float(gamma),
+                    float(tau_mask),
+                    float(tau_err_apply),
+                    float(tau_margin),
+                )
+            ms_extra.append(float(extra))
             gold = item["gold"]
             base_surf = item[base_surface_key]
             if pred == gold:
@@ -467,6 +649,8 @@ def evaluate_dataset(
             ed_sum += edit_distance(pred, gold)
             fired += int(did_mask)
         denom = max(len(usable), 1)
+        pass1_ms = float(np.mean(ms_pass1)) if ms_pass1 else 0.0
+        total_ms = float(np.mean([a + b for a, b in zip(ms_pass1, ms_extra)])) if ms_pass1 else 0.0
         return {
             "em": round(ok / denom, 4),
             "gain_pt": round(100.0 * (ok / denom - s1_acc), 2),
@@ -475,6 +659,8 @@ def evaluate_dataset(
             "changed": changed,
             "cer": round(ed_sum / max(sum(len(i["gold"]) for i in usable), 1), 4),
             "mask_fire_rate": round(fired / denom, 4),
+            "pass1_ms": round(pass1_ms, 2),
+            "avg_ms": round(total_ms, 2),
         }
 
     conditions["phase2_pass1"] = _cond("phase2_pass1", False, "base", "stage1")
@@ -487,24 +673,6 @@ def evaluate_dataset(
             "phase1+phase2_pass1", False, "p1", "p1_surf"
         )
         conditions["phase1+phase2_mask"] = _cond("phase1+phase2_mask", True, "p1", "p1_surf")
-
-    # --- レイテンシ（Pass 1 単発と Mask 込み実効平均） ---
-    for cond, key in (
-        ("phase2_pass1", "base"),
-        ("phase2_mask", "base"),
-        ("phase1+phase2_pass1", "p1"),
-        ("phase1+phase2_mask", "p1"),
-    ):
-        if conditions.get(cond) is None:
-            continue
-        entries = [i[key] for i in cache if i[key] is not None]
-        if not entries:
-            continue
-        ms_pass1 = float(np.mean([e["ms"] for e in entries]))
-        ms_mask = float(np.mean([e["ms_mask"] for e in entries]))
-        fired = conditions[cond]["mask_fire_rate"]
-        conditions[cond]["pass1_ms"] = round(ms_pass1, 2)
-        conditions[cond]["avg_ms"] = round(ms_pass1 + fired * ms_mask, 2)
 
     # --- UX 誤り検出指標（p_err） ---
     labels: List[int] = []
@@ -526,6 +694,7 @@ def evaluate_dataset(
     result: Dict[str, Any] = {
         "dataset": name,
         "num_sentences": len(cache),
+        "mask_rounds": int(mask_rounds),
         "stage1_acc": round(s1_acc, 4),
         "conditions": {k: v for k, v in conditions.items() if v is not None},
         "ux": ux,
@@ -554,6 +723,7 @@ def evaluate_dataset(
                             tau_mask=tm,
                             tau_err_apply=te,
                             tau_margin=tg,
+                            mask_rounds=mask_rounds,
                         )
                         ok_p += int(pred_p == item["gold"])
                         ok_m += int(pred_m == item["gold"])
@@ -590,6 +760,13 @@ def main() -> None:
     ap.add_argument("--phase1-tau", type=float, default=3.0, help="Phase 1 の確信度ゲート tau")
     ap.add_argument("--gamma-cand", type=float, default=-1.0, help="gamma_cand の上書き（<0 でモデル値）")
     ap.add_argument("--tau-mask", type=float, default=0.25, help="Mask-Predict 発動閾値")
+    ap.add_argument(
+        "--mask-rounds",
+        type=int,
+        default=1,
+        choices=[1, 2],
+        help="Mask-Predict の反復回数（2 で Round 1 の修正後テキストから別スパンも再マスク）",
+    )
     ap.add_argument("--tau-err-apply", type=float, default=0.25, help="自動適用の p_err 閾値")
     ap.add_argument("--tau-margin", type=float, default=0.5, help="自動適用の fused マージン")
     ap.add_argument("--sweep-gates", action="store_true", help="ゲート閾値グリッドを掃引する")
@@ -618,7 +795,9 @@ def main() -> None:
     gamma = float(args.gamma_cand) if args.gamma_cand >= 0 else float(runner.gamma_cand)
     print(
         f"refiner: {runner.path} gamma_cand={gamma:.4f} "
-        f"max_ctx={runner.max_ctx} k={runner.k} cand_len={runner.cand_len}",
+        f"max_ctx={runner.max_ctx} k={runner.k} cand_len={runner.cand_len} "
+        f"vocab_type={runner.vocab_type or 'char'} vocab={runner.vocab_src} "
+        f"mask_rounds={args.mask_rounds}",
         flush=True,
     )
 
@@ -662,6 +841,7 @@ def main() -> None:
             tau_mask=args.tau_mask,
             tau_err_apply=args.tau_err_apply,
             tau_margin=args.tau_margin,
+            mask_rounds=args.mask_rounds,
         )
         masked, fired = condition_surface(
             base,
@@ -670,6 +850,7 @@ def main() -> None:
             tau_mask=args.tau_mask,
             tau_err_apply=args.tau_err_apply,
             tau_margin=args.tau_margin,
+            mask_rounds=args.mask_rounds,
         )
         p_err = float(np.max(base["p_err"])) if len(base["p_err"]) else 0.0
         mark = "OK" if masked == gold else ("P1" if pass1 == gold else "NG")
@@ -699,6 +880,7 @@ def main() -> None:
             "tau_mask": args.tau_mask,
             "tau_err_apply": args.tau_err_apply,
             "tau_margin": args.tau_margin,
+            "mask_rounds": args.mask_rounds,
             "limit": args.limit,
         },
         "qualitative": qualitative,
@@ -730,6 +912,7 @@ def main() -> None:
             sweep_taus_mask=sweep_taus_mask,
             sweep_taus_err=sweep_taus_err,
             sweep_taus_margin=sweep_taus_margin,
+            mask_rounds=args.mask_rounds,
         )
         results["datasets"][name] = res
 
