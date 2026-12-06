@@ -25,6 +25,13 @@ data class EditorContext(
     val capFlags: Int = 0,
     /** 予測・補完や学習を禁止すべき欄か（パスワード・NO_SUGGESTIONS 等）。 */
     val privateOrNoSuggestions: Boolean = false,
+    /**
+     * アプリが [EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING] を立てているか。
+     *
+     * シークレット（インコグニート）モードの入力欄。ユーザー辞書・オンライン学習の
+     * どちらにも書いてはいけない。
+     */
+    val noPersonalizedLearning: Boolean = false,
 ) {
     companion object {
         /** [info] から文脈情報を組み立てる。null のときは既定値。 */
@@ -90,16 +97,24 @@ data class EditorContext(
                 0
             }
 
+            // アプリが「この欄は学習するな」と言っているか。
+            // Chrome のシークレットモード等はパスワード variation ではなくこのフラグで来るので、
+            // inputType のフラグだけでなく imeOptions も見る必要がある。
+            val noPersonalizedLearning =
+                (imeOptions and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING) != 0
+
             val noSuggestions = isPassword ||
                 fieldKind == EditorFieldKind.URI ||
                 fieldKind == EditorFieldKind.EMAIL ||
-                (flags and InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS) != 0
+                (flags and InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS) != 0 ||
+                noPersonalizedLearning
 
             return EditorContext(
                 fieldKind = fieldKind,
                 enterAction = enterAction,
                 capFlags = capFlags,
                 privateOrNoSuggestions = noSuggestions,
+                noPersonalizedLearning = noPersonalizedLearning,
             )
         }
     }

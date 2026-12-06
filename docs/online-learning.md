@@ -71,6 +71,34 @@ update 5: chosen=ニホンゴ p=0.9480 top=ニホンゴ gap=0.000
 
 `パーソナライズ` セクションに学習回数・重みの大きさを表示し、リセットできる。
 
+## 学習しない欄（プライバシー）
+
+次の欄では `UserDictionary` にも `OnlineLearner` にも**一切書き込まない**。
+
+| 条件 | 判定 |
+| --- | --- |
+| パスワード欄（`TYPE_TEXT_VARIATION_PASSWORD` / `WEB_PASSWORD` / `VISIBLE_PASSWORD` / `TYPE_NUMBER_VARIATION_PASSWORD`） | `EditorContext.isPassword` |
+| アプリが学習禁止を宣言（`EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING`） | `EditorContext.noPersonalizedLearning` |
+| `TYPE_TEXT_FLAG_NO_SUGGESTIONS` | `privateOrNoSuggestions` |
+| URL・メール欄 | `fieldKind == URI / EMAIL` |
+
+`IME_FLAG_NO_PERSONALIZED_LEARNING` は Chrome のシークレットモード等が使う。パスワード
+variation とは別物なので、両方を見ないと取りこぼす（実際に取りこぼしていた）。
+
+英字側は予測候補の生成（`updateEnglishPredictions()`）と採用語の学習
+（`recordAccepted()`）を止め、日本語側は `commitSegments()` のユーザー辞書追加と
+`learn()` 呼び出しを止める。日本語側は、パスワード欄でも「かな」キーで KANA モードへ
+切り替えられるため、英字側のガードだけでは防げない。
+
+外部送信は行わない（すべて端末内）。
+
+## ログ
+
+読みや変換結果を含むログ（`NayutaSeg` / `NayutaOnline` / `NayutaCursor`）は
+`Logging.d` 経由で **debug ビルドだけ**に出す。release では `Logging.isVerbose` が
+false になり、メッセージの文字列連結も行わない。例外のスタックトレース
+（`Log.e`）だけは常に残すが、読みを含む文面は `Logging.d` 側へ移してある。
+
 ## 既知の制約
 
 - 学習するのは**単語モードの確定時のみ**（通常の変換確定では語の区切りが分からないため）

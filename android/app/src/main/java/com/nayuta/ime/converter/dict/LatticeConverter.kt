@@ -6,6 +6,7 @@ import com.nayuta.ime.converter.Converter
 import com.nayuta.ime.converter.Segment
 import com.nayuta.ime.converter.bert.BertScorer
 import com.nayuta.ime.converter.bert.OnlineLearner
+import com.nayuta.ime.Logging
 import com.nayuta.ime.converter.bert.SurfaceRefiner
 
 /**
@@ -422,15 +423,15 @@ class LatticeConverter(
         val best = probs.indices.maxByOrNull { probs[it] } ?: 0
         l.update(res.phi, probs, chosen)
         // 学習前後の手応え（p が上がっていくか、上位との差が縮むか）を出す
-        Log.d(
-            "NayutaOnline",
+        // 読みと変換結果そのものなので debug ビルドだけに出す
+        Logging.d("NayutaOnline") {
             "learn reading=$reading chosen=${candidates[chosen]} p=%.4f top=${candidates[best]}"
                 .format(before) +
                 " gap=%.3f updates=%d".format(
                     (res.logits[best] + res.extra[best]) - (res.logits[chosen] + res.extra[chosen]),
                     l.updateCount,
-                ),
-        )
+                )
+        }
     }
 
     companion object {

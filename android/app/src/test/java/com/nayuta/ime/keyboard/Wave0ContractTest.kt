@@ -194,6 +194,27 @@ class Wave0ContractTest {
     }
 
     @Test
+    fun `シークレットモードのフラグで学習を止める`() {
+        // Chrome のシークレットモード等はパスワード variation ではなく
+        // IME_FLAG_NO_PERSONALIZED_LEARNING で「学習するな」を伝えてくる。
+        val info = EditorInfo().apply {
+            inputType = InputType.TYPE_CLASS_TEXT
+            imeOptions = EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+        }
+        val context = EditorContext.from(info)
+        assertTrue(context.privateOrNoSuggestions)
+        assertTrue(context.noPersonalizedLearning)
+        // 見た目は普通のテキスト欄（自動大文字化は殺さない）
+        assertEquals(EditorFieldKind.TEXT, context.fieldKind)
+    }
+
+    @Test
+    fun `フラグが無ければシークレット扱いにしない`() {
+        val info = EditorInfo().apply { inputType = InputType.TYPE_CLASS_TEXT }
+        assertFalse(EditorContext.from(info).noPersonalizedLearning)
+    }
+
+    @Test
     fun `NO_SUGGESTIONS フラグを尊重する`() {
         val info = EditorInfo().apply {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS

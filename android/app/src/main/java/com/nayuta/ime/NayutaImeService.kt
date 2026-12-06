@@ -200,6 +200,8 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
     override fun onCreate() {
         super.onCreate()
         NayutaSettings.init(this)
+        // 入力内容を含むログを debug ビルドだけに出す（release では出さない）
+        Logging.init(this)
         com.nayuta.ime.NayutaSettings.register(this, prefListener)
         converter = Converters.get(this)
         convertExecutor = Executors.newSingleThreadExecutor { runnable ->
@@ -617,7 +619,9 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
             val segs = try {
                 engine.segments(target, contextBefore)
             } catch (e: Exception) {
-                android.util.Log.e("NayutaIme", "live segments failed: $target", e)
+                // 例外そのものは常に残すが、入力中の読みは debug ビルドだけに出す
+                android.util.Log.e("NayutaIme", "live segments failed", e)
+                Logging.d("NayutaIme") { "live segments failed: $target" }
                 emptyList()
             }
             val preview = if (segs.isNotEmpty()) {
@@ -631,7 +635,8 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
                 val fallback = try {
                     engine.convert(target, contextBefore)
                 } catch (e: Exception) {
-                    android.util.Log.e("NayutaIme", "live convert failed: $target", e)
+                    android.util.Log.e("NayutaIme", "live convert failed", e)
+                    Logging.d("NayutaIme") { "live convert failed: $target" }
                     emptyList()
                 }
                 fallback.firstOrNull() ?: target
@@ -916,7 +921,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
     /** 保留中の読みを単語に区切り、編集対象を選択状態にする。 */
     private fun startSegmentMode() {
         val target = reading.toString()
-        android.util.Log.d("NayutaSeg", "start target=$target state=$state")
+        Logging.d("NayutaSeg") { "start target=$target state=$state" }
         if (target.isEmpty()) return
         cancelLiveConversion()
 
@@ -973,7 +978,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
             if (sg.start == segBounds.last() && sg.end > sg.start) segBounds.add(sg.end)
         }
         if (segBounds.last() != target.length) segBounds.add(target.length)
-        android.util.Log.d("NayutaSeg", "enter segs=${segs.size} bounds=$segBounds focus=$focusIndex")
+        Logging.d("NayutaSeg") { "enter segs=${segs.size} bounds=$segBounds focus=$focusIndex" }
         if (segBounds.size < 2) return
 
         segReading = target
@@ -1163,7 +1168,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
      * 後ろの文字が連鎖して崩れるのを防ぐ。
      */
     private fun adjustSegmentBoundary(left: Boolean) {
-        android.util.Log.d("NayutaSeg", "adjust left=$left segMode=$segMode active=$segActive")
+        Logging.d("NayutaSeg") { "adjust left=$left segMode=$segMode active=$segActive" }
         if (!segMode || segCands.isEmpty()) return
         val i = segActive
         if (left) {
@@ -1246,7 +1251,8 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
             val tailSegs = try {
                 engine.segments(suffixReading, prefixContext)
             } catch (e: Exception) {
-                android.util.Log.e("NayutaSeg", "resplit suffix failed: $suffixReading", e)
+                android.util.Log.e("NayutaSeg", "resplit suffix failed", e)
+                Logging.d("NayutaSeg") { "resplit suffix failed: $suffixReading" }
                 emptyList()
             }
             uiHandler.post {
@@ -1343,20 +1349,28 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         }
         if (ic != null && out.isNotEmpty()) ic.commitText(out, 1)
 
+        // パスワード欄・シークレットモードでは一切学習しない。
+        //
+        // 英字側は privateOrNoSuggestions で止めているが、日本語はここを通るので
+        // 別に見る必要がある（パスワード欄でも「かな」キーで KANA モードに切り替えられる）。
+        val learnable = !alphabetController.editorContext.privateOrNoSuggestions
+
         // 1) 手で直した語だけユーザー辞書に覚える（丸暗記）
-        val ud = UserDictionary.get(applicationContext)
-        for (i in segCands.indices) {
-            if (!segTouched.getOrElse(i) { false }) continue
-            val r = segReading.substring(segBounds[i], segBounds[i + 1])
-            val s = segCands[i].getOrNull(segSel[i]) ?: continue
-            if (r.isNotEmpty() && s.isNotEmpty()) ud.add(r, s)
+        if (learnable) {
+            val ud = UserDictionary.get(applicationContext)
+            for (i in segCands.indices) {
+                if (!segTouched.getOrElse(i) { false }) continue
+                val r = segReading.substring(segBounds[i], segBounds[i + 1])
+                val s = segCands[i].getOrNull(segSel[i]) ?: continue
+                if (r.isNotEmpty() && s.isNotEmpty()) ud.add(r, s)
+            }
         }
 
         // 2) 薄い層のオンライン更新。確定した語すべてについて、
         //    「選んだ表記の確率を上げる」方向に w を動かす（メインスレッドを塞がない）
         val engine = converter
         val executor = convertExecutor
-        if (engine != null && executor != null) {
+        if (learnable && engine != null && executor != null) {
             executor.execute {
                 for ((r, cands, chosen) in snapshot) {
                     try {
@@ -1535,7 +1549,8 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
             val result = try {
                 engine.convert(target, contextBefore)
             } catch (e: Exception) {
-                android.util.Log.e("NayutaIme", "convert() failed: $target", e)
+                android.util.Log.e("NayutaIme", "convert() failed", e)
+                Logging.d("NayutaIme") { "convert() failed: $target" }
                 emptyList()
             }
             uiHandler.post {
@@ -1664,7 +1679,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         if (start < 0) return
         val absolute = (start + pos).coerceIn(start, start + textLength)
         ic.setSelection(absolute, absolute)
-        android.util.Log.d("NayutaCursor", "len=$textLength pos=$pos start=$start abs=$absolute")
+        Logging.d("NayutaCursor") { "len=$textLength pos=$pos start=$start abs=$absolute" }
     }
 
     /**
