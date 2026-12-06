@@ -65,8 +65,16 @@ object SettingsNavigation {
     fun screenAt(name: String?): SettingsScreen =
         SettingsScreen.entries.firstOrNull { it.name == name } ?: SettingsScreen.HOME
 
-    /** 起動直後に表示する画面を決める（回転復元があればそれを優先する）。 */
-    fun initialScreen(savedScreenName: String?): SettingsScreen = screenAt(savedScreenName)
+    /**
+     * 起動直後に表示する画面を決める。
+     *
+     * アップデート通知からの起動は、回転復元より優先してアップデート詳細を開く
+     * （通知タップの意図は「更新内容を見せたい」なので）。
+     */
+    fun initialScreen(openUpdateIntent: Boolean, savedScreenName: String?): SettingsScreen = when {
+        openUpdateIntent -> SettingsScreen.UPDATE
+        else -> screenAt(savedScreenName)
+    }
 
     // ------------------------------------------------------------------
     // トップ画面のサマリ（現在の設定値を 1 行で表す）

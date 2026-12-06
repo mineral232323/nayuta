@@ -60,14 +60,35 @@ class SettingsNavigationTest {
 
     @Test
     fun initialScreenDefaultsToHome() {
-        assertEquals(SettingsScreen.HOME, SettingsNavigation.initialScreen(savedScreenName = null))
+        assertEquals(
+            SettingsScreen.HOME,
+            SettingsNavigation.initialScreen(openUpdateIntent = false, savedScreenName = null),
+        )
     }
 
     @Test
     fun initialScreenRestoresSavedScreen() {
         assertEquals(
             SettingsScreen.DATA,
-            SettingsNavigation.initialScreen(savedScreenName = SettingsScreen.DATA.name),
+            SettingsNavigation.initialScreen(
+                openUpdateIntent = false,
+                savedScreenName = SettingsScreen.DATA.name,
+            ),
+        )
+    }
+
+    @Test
+    fun updateNotificationWinsOverRestore() {
+        assertEquals(
+            SettingsScreen.UPDATE,
+            SettingsNavigation.initialScreen(
+                openUpdateIntent = true,
+                savedScreenName = SettingsScreen.HOME.name,
+            ),
+        )
+        assertEquals(
+            SettingsScreen.UPDATE,
+            SettingsNavigation.initialScreen(openUpdateIntent = true, savedScreenName = null),
         )
     }
 

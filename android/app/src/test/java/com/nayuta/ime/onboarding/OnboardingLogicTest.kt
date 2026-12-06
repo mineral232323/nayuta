@@ -98,6 +98,7 @@ class OnboardingLogicTest {
         assertTrue(
             OnboardingLogic.shouldLaunchOnboarding(
                 completed = false,
+                isUpdateNotificationIntent = false,
                 fromOnboarding = false,
             ),
         )
@@ -108,6 +109,18 @@ class OnboardingLogicTest {
         assertFalse(
             OnboardingLogic.shouldLaunchOnboarding(
                 completed = true,
+                isUpdateNotificationIntent = false,
+                fromOnboarding = false,
+            ),
+        )
+    }
+
+    @Test
+    fun doesNotLaunchFromUpdateNotification() {
+        assertFalse(
+            OnboardingLogic.shouldLaunchOnboarding(
+                completed = false,
+                isUpdateNotificationIntent = true,
                 fromOnboarding = false,
             ),
         )
@@ -118,6 +131,7 @@ class OnboardingLogicTest {
         assertFalse(
             OnboardingLogic.shouldLaunchOnboarding(
                 completed = false,
+                isUpdateNotificationIntent = false,
                 fromOnboarding = true,
             ),
         )
@@ -128,6 +142,7 @@ class OnboardingLogicTest {
         assertFalse(
             OnboardingLogic.shouldLaunchOnboarding(
                 completed = true,
+                isUpdateNotificationIntent = true,
                 fromOnboarding = true,
             ),
         )

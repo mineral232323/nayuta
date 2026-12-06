@@ -4,8 +4,14 @@
 
   アプリ全体の Application を差し替えて、端末内デバッグサーバを起動する。
   release ビルドにはこのファイルは入らない（権限・通信の追加は一切ない）。
--->
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <application android:name=".debug.NayutaDebugApplication" />
+  差し替え先の `NayutaDebugApplication` は main の `NayutaApplication` を継承して
+  いるので、アップデート確認ジョブの登録など release と同じ初期化も動く。
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <application
+        android:name=".debug.NayutaDebugApplication"
+        tools:replace="android:name" />
 </manifest>

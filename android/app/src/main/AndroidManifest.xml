@@ -3,7 +3,7 @@
     xmlns:tools="http://schemas.android.com/tools">
 
     <!--
-      通信は「設定画面を開いたときの更新確認（GitHub Releases の GET 1 回）」だけで使う。
+      通信はアップデート確認（GitHub Releases の GET）だけで使う。
       入力・変換は完全に端末内で完結し、入力内容は外部へ送信しない
       （docs/in-app-update.md）。
 
@@ -11,6 +11,8 @@
       GitHub Releases を開いてもらう（REQUEST_INSTALL_PACKAGES を持たない）。
     -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- 新バージョンの通知用（Android 13+ は実行時許可。拒否しても設定画面から確認できる）。 -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <!--
       onnxruntime-android が足す ACCESS_NETWORK_STATE は、同ライブラリの
@@ -27,6 +29,7 @@
       アプリをテストに使わない。
     -->
     <application
+        android:name=".NayutaApplication"
         android:allowBackup="false"
         android:icon="@drawable/ic_launcher_nayuta"
         android:label="@string/app_name"
@@ -94,5 +97,15 @@
             android:name="ai.onnxruntime.TelemetryInitializer"
             android:authorities="${applicationId}.onnxruntime_telemetry_initializer"
             tools:node="remove" />
+
+        <!--
+          24 時間ごとのアップデート確認（通知のみ・APK は取得しない）。
+          setPersisted は使わないので RECEIVE_BOOT_COMPLETED は宣言せず、
+          端末再起動後は NayutaApplication.onCreate で登録し直す。
+        -->
+        <service
+            android:name=".update.UpdateCheckJobService"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
     </application>
 </manifest>

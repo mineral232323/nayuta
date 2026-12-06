@@ -1,7 +1,10 @@
 package com.nayuta.ime
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.view.View
 import android.view.ViewGroup
@@ -27,6 +30,8 @@ import com.nayuta.ime.settings.SettingsUiFactory
 import com.nayuta.ime.update.ReleaseInfo
 import com.nayuta.ime.update.UpdateDecision
 import com.nayuta.ime.update.UpdateManager
+import com.nayuta.ime.update.UpdateNotifier
+import com.nayuta.ime.update.UpdateScheduler
 import com.nayuta.ime.update.UpdateUrls
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -75,6 +80,15 @@ class SettingsActivity : AppCompatActivity() {
     private val updateListener: (UpdateManager.UpdateState) -> Unit = { state ->
         renderUpdate(state)
     }
+
+    /** Android 13+ の通知権限。拒否されても設定画面からは確認できる。 */
+    private val notificationPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            UpdateScheduler.sync(applicationContext)
+            if (!granted) {
+                toast("通知権限がオフのため、アップデート通知は表示されません")
+            }
+        }
 
     /** 端末内学習データ（重み w）をユーザー指定の場所へ JSON で書き出す。 */
     private val exportLearnerLauncher =
@@ -148,8 +162,9 @@ class SettingsActivity : AppCompatActivity() {
 
         ui = SettingsUiFactory(this)
 
-        // 回転復元があればその画面、無ければトップから始める。
+        // 通知ディープリンク > 回転復元 > 既定（トップ）の優先順で初期画面を決める。
         currentScreen = SettingsNavigation.initialScreen(
+            openUpdateIntent = isUpdateNotificationIntent(intent),
             savedScreenName = savedInstanceState?.getString(SettingsNavigation.STATE_SCREEN),
         )
 
@@ -185,6 +200,13 @@ class SettingsActivity : AppCompatActivity() {
         onBackPressedDispatcher.addCallback(this, backCallback)
 
         renderScreen()
+        handleUpdateIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleUpdateIntent(intent)
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -206,11 +228,14 @@ class SettingsActivity : AppCompatActivity() {
         super.onResume()
         refreshUserDict()
         refreshOnline()
+        UpdateScheduler.sync(applicationContext)
         renderUpdate(UpdateManager.state())
         // トップ画面に戻ったとき・復帰したときにサマリを最新化する。
         refreshHome()
-        // 設定画面を開いたときの更新確認。6 時間のクールダウン付き（失敗しても画面は落とさない）。
-        UpdateManager.checkNow(applicationContext, force = false)
+        // 6 時間のクールダウン付きの確認（失敗しても画面は落とさない）。
+        if (NayutaSettings.autoUpdateCheckEnabled) {
+            UpdateManager.checkNow(applicationContext, force = false)
+        }
     }
 
     // ------------------------------------------------------------------
@@ -723,6 +748,12 @@ class SettingsActivity : AppCompatActivity() {
 
                 addView(ui.divider())
                 addView(
+                    ui.switchRow(
+                        "アップデートを自動確認して通知",
+                        NayutaSettings.autoUpdateCheckEnabled,
+                    ) { enabled -> onAutoUpdateCheckChanged(enabled) },
+                )
+                addView(
                     ui.caption(
                         "更新版は Releases ページからダウンロードし、画面の案内に従って" +
                             "インストールしてください。",
@@ -731,6 +762,20 @@ class SettingsActivity : AppCompatActivity() {
             },
         )
         renderUpdateSection(UpdateManager.state())
+    }
+
+    /** 自動確認の切り替え。オンにするときは Android 13+ の通知権限も確認する。 */
+    private fun onAutoUpdateCheckChanged(enabled: Boolean) {
+        NayutaSettings.autoUpdateCheckEnabled = enabled
+        if (enabled &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            UpdateScheduler.sync(applicationContext)
+        }
     }
 
     /** リリースページ（GitHub）を外部ブラウザで開く。許可された URL のみ。 */
@@ -784,15 +829,31 @@ class SettingsActivity : AppCompatActivity() {
     /**
      * チュートリアルへ転送すべきか。
      *
-     * チュートリアルから戻ってきた起動（転送ループになる）は除外する。
+     * アップデート通知からの起動（設定を見せたい）と、チュートリアルから
+     * 戻ってきた起動（転送ループになる）は除外する。
      */
     private fun shouldLaunchOnboarding(): Boolean {
         val fromOnboarding =
             intent?.getBooleanExtra(OnboardingActivity.EXTRA_FROM_ONBOARDING, false) == true
         return OnboardingLogic.shouldLaunchOnboarding(
             completed = NayutaSettings.onboardingCompleted,
+            isUpdateNotificationIntent = isUpdateNotificationIntent(intent),
             fromOnboarding = fromOnboarding,
         )
+    }
+
+    /** アップデート通知からの起動か。 */
+    private fun isUpdateNotificationIntent(intent: Intent?): Boolean =
+        intent?.getBooleanExtra(UpdateNotifier.EXTRA_OPEN_UPDATE, false) == true
+
+    /** 通知タップで起動されたら、アップデート画面を開いて再確認する。 */
+    private fun handleUpdateIntent(intent: Intent?) {
+        if (!isUpdateNotificationIntent(intent)) return
+        intent?.removeExtra(UpdateNotifier.EXTRA_OPEN_UPDATE)
+        if (currentScreen != SettingsScreen.UPDATE) {
+            navigateTo(SettingsScreen.UPDATE)
+        }
+        UpdateManager.checkNow(applicationContext, force = true)
     }
 
     /** 学習ステータス（学習回数と重みの大きさ）を表示中の画面に反映する。 */

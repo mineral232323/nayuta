@@ -14,7 +14,7 @@ import org.robolectric.annotation.Config
  * マージ後のマニフェストが「通信はアップデート確認の GET だけ」という設計を守っているか。
  *
  * Play Protect は「ネットから APK を落としてインストールさせる自己更新」と
- * 「再起動後も残る常駐通信」を危険と判定するため、権限が戻っていないことを機械的に見る
+ * 「再起動後も残る常駐通信」を危険と判定するため、その 2 つが戻っていないことを機械的に見る
  * （docs/in-app-update.md §7）。依存ライブラリの更新で Provider や権限が復活したらここで落ちる。
  */
 @RunWith(RobolectricTestRunner::class)
@@ -34,6 +34,10 @@ class ManifestPermissionsTest {
     @Test
     fun `アプリ内インストール用の権限を持たない`() {
         val permissions = requestedPermissions()
+        assertTrue(
+            "権限一覧を読めていない: $permissions",
+            permissions.contains("android.permission.INTERNET"),
+        )
         assertFalse(
             "REQUEST_INSTALL_PACKAGES を持っている（アプリ内更新の導線が復活している）",
             permissions.contains("android.permission.REQUEST_INSTALL_PACKAGES"),
@@ -41,27 +45,26 @@ class ManifestPermissionsTest {
     }
 
     @Test
-    fun `バックグラウンド常駐用の権限を持たない`() {
+    fun `再起動後も残る常駐用の権限を持たない`() {
         val permissions = requestedPermissions()
         assertFalse(
-            "RECEIVE_BOOT_COMPLETED を持っている（再起動後も残るジョブが復活している）",
+            "RECEIVE_BOOT_COMPLETED を持っている（setPersisted のジョブが復活している）",
             permissions.contains("android.permission.RECEIVE_BOOT_COMPLETED"),
         )
-        assertFalse(
-            "POST_NOTIFICATIONS を持っている（更新通知が復活している）",
+    }
+
+    @Test
+    fun `更新通知の権限は持つ`() {
+        val permissions = requestedPermissions()
+        assertTrue(
+            "POST_NOTIFICATIONS が無い（更新通知が出せない）: $permissions",
             permissions.contains("android.permission.POST_NOTIFICATIONS"),
         )
     }
 
     @Test
-    fun `通信権限は INTERNET だけ`() {
-        val permissions = requestedPermissions()
-        // 一覧そのものが読めていることを先に確かめる（空リストで素通りしないように）。
-        assertTrue(
-            "INTERNET が一覧に無い＝権限一覧を読めていない: $permissions",
-            permissions.contains("android.permission.INTERNET"),
-        )
-        val networkPermissions = permissions.filter {
+    fun `通信系の権限は INTERNET だけ`() {
+        val networkPermissions = requestedPermissions().filter {
             it.startsWith("android.permission.") &&
                 (it.contains("NETWORK") || it.contains("INTERNET"))
         }
@@ -87,6 +90,10 @@ class ManifestPermissionsTest {
         assertFalse(
             "ai.onnxruntime.TelemetryInitializer が登録されている: $names",
             names.contains("ai.onnxruntime.TelemetryInitializer"),
+        )
+        assertFalse(
+            "FileProvider が残っている（APK を共有する導線が復活している）: $names",
+            names.contains("androidx.core.content.FileProvider"),
         )
     }
 }

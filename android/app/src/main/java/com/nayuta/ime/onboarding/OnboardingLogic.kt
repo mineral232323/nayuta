@@ -40,12 +40,14 @@ object OnboardingLogic {
      * チュートリアルを起動すべきか。
      *
      * - すでに完了していれば出さない
+     * - アップデート通知から開いたときは設定画面をそのまま見せたいので出さない
      * - チュートリアルから設定画面へ戻ってきたときは出さない（無限ループ防止）
      */
     fun shouldLaunchOnboarding(
         completed: Boolean,
+        isUpdateNotificationIntent: Boolean,
         fromOnboarding: Boolean,
-    ): Boolean = !completed && !fromOnboarding
+    ): Boolean = !completed && !isUpdateNotificationIntent && !fromOnboarding
 
     /**
      * `Settings.Secure.ENABLED_INPUT_METHODS`（`pkg/cls:pkg/cls` 形式）に

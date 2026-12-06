@@ -2,7 +2,8 @@
 
 GitHub Releases で配布している Nayuta の新バージョンを、設定画面から確認できるようにする機能の設計。
 
-**アプリが行うのは「最新リリースの問い合わせ（GET 1 回）」だけ**で、APK のダウンロード・インストール起動・バックグラウンドの定期確認・通知は行わない。
+アプリが行うのは **「最新リリースの問い合わせ（GET）」と「新バージョンの通知」だけ**で、
+APK のダウンロード・署名検証・インストール起動は行わない。
 
 ## 1. 方針と制約
 
@@ -20,8 +21,10 @@ GitHub Releases で配布している Nayuta の新バージョンを、設定�
    - GitHub Releases は `prerelease: true`・タグ名 `v<versionName>-pre`（例: `v0.2.11-pre`）・添付ファイル名 `nayuta-v<versionName>-release.apk` で配布している（[docs/ci-cd.md](ci-cd.md)）。
    - `/releases/latest` は prerelease を返さないため使用せず、`GET https://api.github.com/repos/mineral232323/nayuta/releases?per_page=10` を使う。
 5. **`NayutaDebugApplication` と衝突させない**
-   - `app/src/debug/AndroidManifest.xml` が `android:name=".debug.NayutaDebugApplication"` を差し替えているため、`main` 側には `Application` クラスを追加しない。
-   - 確認の起点は `SettingsActivity.onResume` だけ（起動用の `Application` もジョブも持たない）。
+   - `main` の `Application` は [com.nayuta.ime.NayutaApplication]（プロセス起動時に定期確認ジョブを登録する）。
+   - `app/src/debug/AndroidManifest.xml` は `tools:replace="android:name"` で
+     `NayutaDebugApplication` に差し替える。こちらは `NayutaApplication` を継承しているので、
+     デバッグサーバの起動とジョブ登録の両方が行われる。
 
 ### 1.1 同一バージョンでの再ビルドの検知（issue #31）
 
@@ -48,16 +51,23 @@ UI では 2 のケースを「同じバージョン（`v0.2.18-pre`）の新し�
 
 ## 2. 権限とマニフェスト設計
 
-`android/app/src/main/AndroidManifest.xml` が宣言する権限は次の 1 つだけ。
+`android/app/src/main/AndroidManifest.xml` が宣言する権限は次の 2 つだけ。
 
 - `android.permission.INTERNET`: 更新確認（GitHub Releases API の GET）専用。入力内容は送信しない。
+- `android.permission.POST_NOTIFICATIONS`: 新バージョンの通知用（Android 13+ は実行時許可）。
+  拒否しても設定画面からはいつでも確認できる。
 
-追加コンポーネントは無い（`provider` / `service` を持たない）。
+追加コンポーネントは `.update.UpdateCheckJobService`（`BIND_JOB_SERVICE` / `exported=false`）
+だけで、`FileProvider` は持たない。
 
-> 以前の版は `REQUEST_INSTALL_PACKAGES`（ダウンロードした APK のインストール画面を開く）、
-> `POST_NOTIFICATIONS`（更新通知）、`RECEIVE_BOOT_COMPLETED`（`JobScheduler` の
-> `setPersisted(true)` 維持）、`FileProvider`、`UpdateCheckJobService` を持っていたが、
-> [§7](#7-アプリ内更新をやめた理由) の理由で全て削除した。
+**`RECEIVE_BOOT_COMPLETED` は宣言せず、ジョブも `setPersisted(true)` にしない。**
+端末再起動でジョブは消えるが、`NayutaApplication.onCreate`（IME の起動・設定画面の表示などで
+プロセスが立ち上がったとき）で登録し直す。「再起動後も残る常駐通信」を避けるための意図的な
+トレードオフで、通知が遅れるのは再起動後に一度もアプリが起動していない間だけ。
+
+> 以前の版は `REQUEST_INSTALL_PACKAGES`（ダウンロードした APK のインストール画面を開く）と
+> `FileProvider`、`RECEIVE_BOOT_COMPLETED` + `setPersisted(true)` も持っていたが、
+> [§7](#7-アプリ内更新をやめた理由) の理由で削除した。
 
 ---
 
@@ -73,8 +83,13 @@ com.nayuta.ime.update/
 ├── UpdateUrls.kt            API URL 定数・HTTPS/許可ホスト検証（純 Kotlin）
 ├── GitHubReleaseParser.kt   GitHub Releases JSON パースと最新リリース選定
 ├── UpdateClient.kt          リリース一覧の取得（GET のみ）
+├── UpdateNotifier.kt        新バージョン通知（タップで設定画面の「アップデート」へ）
+├── UpdateScheduler.kt       24 時間周期の確認ジョブ（永続化しない）
+├── UpdateCheckJobService.kt バックグラウンドの確認と通知
 └── UpdateManager.kt         UI と共有する状態機械（画面回転対応）
 ```
+
+`NayutaApplication`（`com.nayuta.ime`）がプロセス起動時に `UpdateScheduler.sync` を呼ぶ。
 
 ### 3.1 バージョン比較（`UpdateVersion.kt`）
 
@@ -179,8 +194,14 @@ sealed class UpdateState {
   - `GitHub Releases を開く`（Filled）: `Intent.ACTION_VIEW` でブラウザを開く。
     開く URL は「検出したリリースの `htmlUrl`（`isAllowedReleasePageUrl` を通ったもの）」、
     無ければ `UpdateUrls.RELEASES_PAGE_URL`。
-- **トップ画面**: 新バージョンがあるときだけバナーとサマリ（`v0.2.21 が利用可能`）を出す。
-- **自動確認**: `onResume` で `checkNow(force = false)`。設定スイッチも通知も持たない。
+- **自動確認スイッチ**: `アップデートを自動確認して通知`（`NayutaSettings.autoUpdateCheckEnabled`）。
+  オンにしたときに Android 13+ で通知権限が未許可なら実行時に要求する。
+- **トップ画面**: 新バージョンがあるときだけバナーとサマリ（`v0.2.22 が利用可能`）を出す。
+- **通知**: 24 時間ごとのバックグラウンド確認で新バージョンを見つけたら
+  `UpdateNotifier` が通知を出す（同じタグ + 同じ APK では 1 回だけ）。
+  タップすると `SettingsActivity` が `EXTRA_OPEN_UPDATE` 付きで起動し、「アップデート」画面を開く。
+- **画面を開いたとき**: `onResume` で、自動確認がオンのときだけ `checkNow(force = false)`
+  （6 時間クールダウン）。
 
 ---
 
@@ -202,14 +223,24 @@ sealed class UpdateState {
    - `GitHubReleaseParser` が `sha256:` の digest を読み、`sha512:` や壊れた値は空にする
 5. `SettingsNavigationTest` / `SettingsActivityTest`（Robolectric）
    - トップのサマリ・バナーが 5 状態（Idle / Checking / UpToDate / Available / Error）で正しいこと
-   - アップデート画面に「GitHub Releases を開く」があり、アプリ内インストールの導線が無いこと
+   - アップデート画面に「GitHub Releases を開く」と自動確認スイッチがあり、
+     アプリ内インストールの導線が無いこと
+   - 通知タップ（`EXTRA_OPEN_UPDATE`）でアップデート画面が開くこと
+6. `UpdateSchedulerTest`（Robolectric）
+   - 登録するジョブが `NETWORK_TYPE_ANY` / 24 時間周期で、**`isPersisted == false`** であること
+   - 自動確認をオフにするとジョブが解除されること
+7. `ManifestPermissionsTest`（Robolectric, マージ後マニフェスト）
+   - `REQUEST_INSTALL_PACKAGES` / `RECEIVE_BOOT_COMPLETED` / `ACCESS_NETWORK_STATE` を持たないこと
+   - `POST_NOTIFICATIONS` を持ち、通信系の権限が `INTERNET` だけであること
+   - `ai.onnxruntime.TelemetryInitializer` と `FileProvider` が無いこと
 
 ---
 
 ## 6. 更新の流れ（ユーザー視点）
 
-1. 設定画面を開く（または「アップデートを確認」を押す）
-2. 新バージョンがあれば「新バージョン v0.2.22-pre があります（85.3 MB）」とリリースノートが出る
+1. 新バージョンが出ると通知が届く（24 時間ごとのバックグラウンド確認）。
+   通知をタップするか、設定 →「アップデート」を開く
+2. 「新バージョン v0.2.22-pre があります（85.3 MB）」とリリースノートが出る
 3. 「GitHub Releases を開く」→ ブラウザで APK をダウンロード
 4. 端末の案内に従って上書きインストール（署名が同じなので上書きできる）
 
@@ -226,7 +257,7 @@ v0.2.20 までは「アプリが APK をダウンロード → 署名検証 → 
 | シグナル | 内容 |
 |---|---|
 | 自己更新（Hostile Downloader 型） | `INTERNET` + `REQUEST_INSTALL_PACKAGES` で APK を取得し、`ACTION_VIEW` + `application/vnd.android.package-archive` でインストールさせる |
-| 再起動後も残る常駐通信 | `RECEIVE_BOOT_COMPLETED` + `JobInfo.setPersisted(true)` の 24 時間周期ジョブ |
+| 再起動後も残る常駐通信 | `RECEIVE_BOOT_COMPLETED` + `JobInfo.setPersisted(true)` の 24 時間周期ジョブ（現在は永続化しないジョブに変更） |
 | IME × ネットワーク | 全入力を読めるキーボードが通信権限を持つ組み合わせ |
 | 署名の評判が無い | Play 配布ではなく証明書の履歴が無いため、クラウド判定が「不明」になりやすい |
 

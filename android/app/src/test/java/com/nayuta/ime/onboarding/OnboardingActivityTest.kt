@@ -182,6 +182,21 @@ class OnboardingActivityTest {
     }
 
     @Test
+    fun settingsStaysWhenOpenedFromUpdateNotification() {
+        NayutaSettings.onboardingCompleted = false
+        val intent = android.content.Intent(
+            RuntimeEnvironment.getApplication(),
+            SettingsActivity::class.java,
+        ).putExtra(com.nayuta.ime.update.UpdateNotifier.EXTRA_OPEN_UPDATE, true)
+        val activity = Robolectric.buildActivity(SettingsActivity::class.java, intent)
+            .create()
+            .get()
+
+        assertNull(shadowOf(activity).nextStartedActivity)
+        assertFalse(activity.isFinishing)
+    }
+
+    @Test
     fun settingsStaysWhenOnboardingAlreadyCompleted() {
         NayutaSettings.onboardingCompleted = true
         val activity = Robolectric.buildActivity(SettingsActivity::class.java).create().get()

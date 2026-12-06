@@ -6,16 +6,16 @@ BERT 採点つきの日本語 IME 本体（Kotlin）。プロジェクト全体�
 - `InputMethodService` ベース。キーボードは**自前 View で描画**（フリック判定・候補バー・配色も自前）
 - 変換は端末内で完結（ラティス + Viterbi + BERT 再ランク + bigram）
 - 設定画面だけ Material 3（`MaterialCardView` / `ExposedDropdownMenu` など）を使っている
-- ネットワークを使うのは「設定画面を開いたときのアップデート確認」だけ
+- ネットワークを使うのはアップデート確認（GitHub Releases の GET）だけ
   （[設計](../docs/in-app-update.md)）。入力・変換は完全に端末内で完結し、
   入力内容は外部送信しない
 
 ## 権限と通信
 
-宣言している権限は `INTERNET` だけ。GitHub Releases の更新確認（GET 1 回）にのみ使い、
-入力内容を送る通信は無い。APK のダウンロード・インストール起動は行わないので
-`REQUEST_INSTALL_PACKAGES` は持たず、通知・定期チェックも無いため
-`POST_NOTIFICATIONS` / `RECEIVE_BOOT_COMPLETED` も宣言しない
+宣言している権限は `INTERNET` と `POST_NOTIFICATIONS` だけ。通信は GitHub Releases の
+更新確認にのみ使い、入力内容を送る通信は無い。APK のダウンロード・インストール起動は
+行わないので `REQUEST_INSTALL_PACKAGES` は持たず、24 時間周期の確認ジョブは
+`setPersisted(true)` を使わないため `RECEIVE_BOOT_COMPLETED` も宣言しない
 （理由は [設計](../docs/in-app-update.md) の 7 節）。
 
 ## ビルド

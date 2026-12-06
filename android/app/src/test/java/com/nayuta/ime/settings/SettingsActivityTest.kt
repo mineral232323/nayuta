@@ -13,6 +13,7 @@ import com.google.android.material.button.MaterialButton
 import com.nayuta.ime.converter.dict.UserDictionary
 import com.nayuta.ime.NayutaSettings
 import com.nayuta.ime.SettingsActivity
+import com.nayuta.ime.update.UpdateNotifier
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -192,6 +193,25 @@ class SettingsActivityTest {
         findButton(activity, "アップデートを確認")
         assertNull(findAnyText(activity, "インストール画面を開く"))
         assertNull(findAnyText(activity, "提供元不明のアプリ"))
+        // 新バージョンの通知は残す（自動確認のオン・オフも設定画面から）。
+        assertNotNull(findTextView(activity, "アップデートを自動確認して通知"))
+    }
+
+    @Test
+    fun updateNotificationOpensUpdateScreen() {
+        // 初回チュートリアル未完了でも、通知タップなら設定画面を開く。
+        NayutaSettings.onboardingCompleted = false
+        val intent = Intent(RuntimeEnvironment.getApplication(), SettingsActivity::class.java)
+            .putExtra(UpdateNotifier.EXTRA_OPEN_UPDATE, true)
+
+        val activity = Robolectric.buildActivity(SettingsActivity::class.java, intent)
+            .create()
+            .get()
+
+        assertEquals(SettingsScreen.UPDATE, activity.currentScreenForTest())
+        assertEquals("アップデート", toolbarTitle(activity))
+        assertNull(shadowOf(activity).nextStartedActivity)
+        assertFalse(activity.isFinishing)
     }
 
     // ------------------------------------------------------------------
