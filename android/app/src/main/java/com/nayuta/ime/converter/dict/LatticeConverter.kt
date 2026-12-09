@@ -7,6 +7,7 @@ import com.nayuta.ime.converter.Segment
 import com.nayuta.ime.converter.bert.BertScorer
 import com.nayuta.ime.converter.bert.OnlineLearner
 import com.nayuta.ime.Logging
+import com.nayuta.ime.converter.bert.RefinerPathRequest
 import com.nayuta.ime.converter.bert.SurfaceRefiner
 
 /**
@@ -78,6 +79,8 @@ class LatticeConverter(
                 "NayutaDict",
                 "loaded readings=${d.readingCount} entries=${d.entryTotal} in ${System.currentTimeMillis() - t0}ms",
             )
+            // 旧バージョンの自動丸暗記でユーザー辞書に入り込んだ既存辞書語を一度だけ掃除する
+            userDictionary().pruneOnceIf(USER_DICT_PRUNED_V1) { r, s -> isKnownSystemWord(d, r, s) }
             dict = d
             return d
         }
@@ -104,11 +107,11 @@ class LatticeConverter(
         }
     }
 
-    /** 端末内オンライン学習の重み。 */
+    /** 端末内オンライン学習の重み。モデル更新時は古い重みを自動リセットする。 */
     private fun learner(s: BertScorer): OnlineLearner =
-        learner ?: synchronized(this) {
+        (learner ?: synchronized(this) {
             learner ?: OnlineLearner.get(appContext, s.hidden).also { learner = it }
-        }
+        }).also { it.syncModelSignature(s.modelSignature) }
 
     /** カタカナ外来語 → 英単語（あんどろいど → Android）。 */
     private fun englishLexicon(): EnglishLexicon? {
@@ -152,8 +155,8 @@ class LatticeConverter(
     }
 
     /** 探索 + BERT 再ランク。変換と単語分割の両方で使う共通処理。 */
-    private fun rankedPaths(reading: String, context: String): List<List<Arc>> =
-        rankedPathsWithLogp(reading, context).paths
+    private fun rankedPaths(reading: String, context: String, rightContext: String = ""): List<List<Arc>> =
+        rankedPathsWithLogp(reading, context, rightContext).paths
 
     /** 探索の結果（並べ替え済み経路 + 各スパンの `logP`）。 */
     private class RankedPaths(
@@ -170,7 +173,11 @@ class LatticeConverter(
      * [convert] と [segments] で同じ並びを得るために 1 本化してある。
      * `logP` も返すので、単語モードの候補列はライブ変換と完全に同じスコアで並ぶ。
      */
-    private fun rankedPathsWithLogp(reading: String, context: String): RankedPaths {
+    private fun rankedPathsWithLogp(
+        reading: String,
+        context: String,
+        rightContext: String = "",
+    ): RankedPaths {
         val d = dictionary()
         val lattice = buildLattice(
             read = reading,
@@ -194,17 +201,20 @@ class LatticeConverter(
         if (paths.isEmpty()) return RankedPaths(emptyList(), null)
         val s = scorerOrNull() ?: return RankedPaths(paths, null)
         return try {
-            rerankPaths(s, context, reading, paths)
+            rerankPaths(s, context, rightContext, reading, paths)
         } catch (e: Throwable) {
             Log.e("NayutaBert", "rerank failed", e)
             RankedPaths(paths, null)
         }
     }
 
-    override fun convert(reading: String, context: String): List<String> {
+    override fun convert(reading: String, context: String): List<String> =
+        convert(reading, context, "")
+
+    override fun convert(reading: String, context: String, rightContext: String): List<String> {
         if (reading.isEmpty()) return emptyList()
         val t0 = System.currentTimeMillis()
-        val ranked = rankedPaths(reading, context)
+        val ranked = rankedPaths(reading, context, rightContext)
 
         val out = LinkedHashSet<String>()
         for (p in ranked) {
@@ -225,9 +235,12 @@ class LatticeConverter(
         return out.toList()
     }
 
-    override fun segments(reading: String, context: String): List<Segment> {
+    override fun segments(reading: String, context: String): List<Segment> =
+        segments(reading, context, "")
+
+    override fun segments(reading: String, context: String, rightContext: String): List<Segment> {
         if (reading.isEmpty()) return emptyList()
-        val ranked = rankedPathsWithLogp(reading, context)
+        val ranked = rankedPathsWithLogp(reading, context, rightContext)
         val best = ranked.paths.firstOrNull() ?: return emptyList()
         if (best.isEmpty()) return emptyList()
         val source = dictionarySource(dictionary(), MAX_CANDIDATES)
@@ -296,9 +309,29 @@ class LatticeConverter(
      * 採点対象は [buildSpanSurfaces]（仮説の表記優先 + 辞書 top-8 埋め）。
      * これで学習時の分布（辞書 top-8 全候補での `log_softmax`）と揃う。
      */
+    private fun isKnownSystemWord(d: Dictionary, reading: String, surface: String): Boolean {
+        if (reading.isEmpty() || surface.isEmpty() || surface == reading) return true
+        if (Numeral.parseCompound(reading) == surface) return true
+        if (englishLexicon()?.lookup(reading) == surface) return true
+        val idx = d.indexOfReading(reading, 0, reading.length)
+        if (idx >= 0) {
+            val cnt = d.surfaceCountOf(idx)
+            for (k in 0 until cnt) {
+                if (d.surfaceOf(idx, k) == surface) return true
+            }
+        }
+        return false
+    }
+
+    override fun shouldAutoLearnUserWord(reading: String, surface: String): Boolean {
+        if (reading.isEmpty() || surface.isEmpty()) return false
+        return !isKnownSystemWord(dictionary(), reading, surface)
+    }
+
     private fun rerankPaths(
         s: BertScorer,
         context: String,
+        rightContext: String,
         reading: String,
         paths: List<List<Arc>>,
     ): RankedPaths {
@@ -312,8 +345,13 @@ class LatticeConverter(
                 spans[key]!!,
             )
         }
-        // BERT の元スコア + オンライン学習した薄い層の補正
-        val raw = s.score(context, reading, reqs, MAX_CANDIDATES, learner(s).w)
+        // オンライン学習が有効なときだけ薄い層の補正を足す
+        val onlineW = if (com.nayuta.ime.NayutaSettings.onlineLearningEnabled) {
+            learner(s).w
+        } else {
+            FloatArray(s.hidden)
+        }
+        val raw = s.score(context, reading, reqs, MAX_CANDIDATES, onlineW)
         val logp = HashMap<Long, HashMap<String, Float>>(keys.size)
         for ((i, key) in keys.withIndex()) {
             val surfaces = spans[key]!!
@@ -333,71 +371,113 @@ class LatticeConverter(
         val refiner = surfaceRefinerOrNull() ?: return RankedPaths(stage1.map { it.second }, logp)
         return try {
             val t0 = System.currentTimeMillis()
-            val best = stage1.firstOrNull()?.second ?: return RankedPaths(emptyList(), logp)
-            if (best.isEmpty()) return RankedPaths(stage1.map { it.second }, logp)
+            val topPaths = stage1.take(TOPK_PATHS).filter { it.second.isNotEmpty() }
+            if (topPaths.isEmpty()) return RankedPaths(stage1.map { it.second }, logp)
 
-            // 1 位経路の各文節について辞書候補と局所スコア s1_local を組み立てる
             val source = dictionarySource(d, MAX_CANDIDATES)
-            val spanCands = best.map { a ->
-                val spanRead = reading.substring(a.start, a.end)
-                val baseCands = source.candidates(reading, a.start, a.end).orEmpty()
-                val numSurf = if (spanRead.length >= 2) Numeral.parseCompound(spanRead) else null
-                val withNum = if (
-                    numSurf != null &&
-                    baseCands.size < refiner.maxCandidates &&
-                    baseCands.none { it.surface == numSurf }
-                ) {
-                    baseCands + ArcCandidate(numSurf, Numeral.DEFAULT_NUMERAL_COST)
-                } else {
-                    baseCands
+            val pathSpanCands = ArrayList<List<List<ArcCandidate>>>(topPaths.size)
+            val pathS1Scores = ArrayList<List<FloatArray>>(topPaths.size)
+            val pathReqs = ArrayList<RefinerPathRequest>(topPaths.size)
+
+            for ((_, candPath) in topPaths) {
+                val spanCands = candPath.map { a ->
+                    val spanRead = reading.substring(a.start, a.end)
+                    val baseCands = source.candidates(reading, a.start, a.end).orEmpty()
+                    val numSurf = if (spanRead.length >= 2) Numeral.parseCompound(spanRead) else null
+                    val withNum = if (
+                        numSurf != null &&
+                        baseCands.size < refiner.maxCandidates &&
+                        baseCands.none { it.surface == numSurf }
+                    ) {
+                        baseCands + ArcCandidate(numSurf, Numeral.DEFAULT_NUMERAL_COST)
+                    } else {
+                        baseCands
+                    }
+                    buildRefinerSpanCandidates(
+                        chosen = a,
+                        dictCandidates = withNum,
+                        maxCandidates = refiner.maxCandidates,
+                    )
                 }
-                buildRefinerSpanCandidates(
-                    chosen = a,
-                    dictCandidates = withNum,
-                    maxCandidates = refiner.maxCandidates,
+                val s1 = computeSpanLocalScores(
+                    path = candPath,
+                    spanCands = spanCands,
+                    lm = lm,
+                    logp = logp,
+                    beta = BETA,
+                )
+                pathSpanCands.add(spanCands)
+                pathS1Scores.add(s1)
+                pathReqs.add(
+                    RefinerPathRequest(
+                        surfaces = candPath.map { it.surface },
+                        spanReadings = candPath.map { reading.substring(it.start, it.end) },
+                        candidates = spanCands.map { c -> c.map { it.surface } },
+                    ),
                 )
             }
-            val s1 = computeSpanLocalScores(
-                path = best,
-                spanCands = spanCands,
-                lm = lm,
-                logp = logp,
-                beta = BETA,
-            )
-            val out = refiner.refine(
+
+            // Phase C: 上位経路を 1 回のバッチ forward で評価する
+            val outs = refiner.refineBatch(
                 context = context,
-                surfaces = best.map { it.surface },
-                candidates = spanCands.map { c -> c.map { it.surface } },
-            )
-            val applied = applySurfaceRefiner(
-                path = best,
-                spanCands = spanCands,
-                s1Scores = s1,
-                errProbs = out.errProbs,
-                candLogits = out.candLogits,
-                gammaCand = refiner.gammaCand,
-                userCost = USER_COST,
+                rightContext = rightContext,
+                paths = pathReqs,
             )
 
-            // 修正経路を先頭に置き、同一表記の経路は重複させない
+            var bestIdx = 0
+            var bestScore = Float.NEGATIVE_INFINITY
+            var bestApplied: RefinerApplyResult? = null
+            for (idx in topPaths.indices) {
+                val (costCenti, candPath) = topPaths[idx]
+                val out = outs[idx]
+                val applied = applySurfaceRefiner(
+                    path = candPath,
+                    spanCands = pathSpanCands[idx],
+                    s1Scores = pathS1Scores[idx],
+                    errProbs = out.errProbs,
+                    candLogits = out.candLogits,
+                    gammaCand = refiner.gammaCand,
+                    userCost = USER_COST,
+                )
+                val sc = fusePathScore(
+                    path = candPath,
+                    spanCands = pathSpanCands[idx],
+                    errLogits = out.errLogits,
+                    candLogits = out.candLogits,
+                    baseCost = costCenti / 100f,
+                    pathLogit = out.pathLogit,
+                    wCost = refiner.pathWCost,
+                    wHead = refiner.pathWHead,
+                    wErr = refiner.pathWErr,
+                    wCand = refiner.pathWCand,
+                )
+                if (bestApplied == null || sc > bestScore) {
+                    bestScore = sc
+                    bestIdx = idx
+                    bestApplied = applied
+                }
+            }
+            val winner = bestApplied!!
+
+            // 最良経路（修正反映済み）を先頭に置き、同一表記の経路は重複させない
             val merged = ArrayList<List<Arc>>(stage1.size + 1)
             val seen = HashSet<String>(stage1.size * 2)
             fun add(p: List<Arc>) {
                 val key = buildString { for (a in p) append(a.surface) }
                 if (seen.add(key)) merged.add(p)
             }
-            if (applied.repairedCount > 0) add(applied.path)
+            if (bestIdx > 0 || winner.repairedCount > 0) add(winner.path)
             for ((_, p) in stage1) add(p)
 
-            if (applied.repairedCount > 0) {
+            if (bestIdx > 0 || winner.repairedCount > 0) {
                 Log.d(
                     "NayutaSurface",
-                    "refiner repaired=${applied.repairedCount} reading=$reading " +
-                        "best=${buildString { for (a in applied.path) append(a.surface) }} " +
+                    "refiner winner=$bestIdx/${topPaths.size} repaired=${winner.repairedCount} reading=$reading " +
+                        "best=${buildString { for (a in winner.path) append(a.surface) }} " +
                         "elapsed=${System.currentTimeMillis() - t0}ms",
                 )
             }
-            RankedPaths(merged, logp, applied)
+            RankedPaths(merged, logp, winner)
         } catch (e: Throwable) {
             Log.e("NayutaSurface", "stage 2 refiner failed; using stage 1", e)
             RankedPaths(stage1.map { it.second }, logp)
@@ -409,7 +489,8 @@ class LatticeConverter(
      * 1 回の forward（W=1）で phi を取り、softmax 確率との差で w を SGD 更新する。
      */
     override fun learn(context: String, reading: String, candidates: List<String>, chosen: Int) {
-        if (reading.isEmpty() || candidates.isEmpty() || chosen !in candidates.indices) return
+        if (!com.nayuta.ime.NayutaSettings.onlineLearningEnabled) return
+        if (reading.isEmpty() || candidates.size < 2 || chosen !in candidates.indices) return
         if (candidates.size > MAX_CANDIDATES) return
         val s = scorerOrNull() ?: return
         val l = learner(s)
@@ -491,6 +572,12 @@ class LatticeConverter(
          * {0.3, 0.5} 外なので 0.5 を採用する。
          */
         private const val BETA = 0.5f
+
+        /** 2 段目 Phase C で 1 バッチ比較する上位経路数。 */
+        private const val TOPK_PATHS = 4
+
+        /** 旧自動丸暗記で混入した辞書内一般語を 1 回だけ掃除するフラグ。 */
+        private const val USER_DICT_PRUNED_V1 = "pruned_auto_homophones_v1"
 
         /**
          * ユーザー辞書の候補コスト。0 なので通常の辞書より必ず優先され、

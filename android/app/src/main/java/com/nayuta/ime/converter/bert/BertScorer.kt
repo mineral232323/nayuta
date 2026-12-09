@@ -39,8 +39,12 @@ class BertScorer(context: Context) {
     /** 学習する薄い層の次元（モデルの w 入力から取る）。 */
     val hidden: Int
 
+    /** 搭載モデルの世代識別子（モデル差し替え時のオンライン学習重みリセット用）。 */
+    val modelSignature: String
+
     init {
         val bytes = context.assets.open(ASSET).use { it.readBytes() }
+        modelSignature = "scorer-${bytes.size}"
         val opts = OrtSession.SessionOptions().apply {
             setIntraOpNumThreads(2)
             setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)

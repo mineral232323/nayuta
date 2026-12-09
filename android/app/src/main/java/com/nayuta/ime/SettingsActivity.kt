@@ -659,6 +659,13 @@ class SettingsActivity : AppCompatActivity() {
                 onlineStatus = ui.caption("")
                 addView(onlineStatus)
                 addView(
+                    ui.switchRow(
+                        "変換結果の自動パーソナライズ",
+                        NayutaSettings.onlineLearningEnabled,
+                    ) { on -> NayutaSettings.onlineLearningEnabled = on },
+                )
+                addView(ui.divider())
+                addView(
                     ui.outlinedButton("学習データをエクスポート") {
                         exportLearnerLauncher.launch("nayuta-online.json")
                     },

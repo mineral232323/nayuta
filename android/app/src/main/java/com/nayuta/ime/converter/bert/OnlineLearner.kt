@@ -30,6 +30,18 @@ class OnlineLearner private constructor(
     }
 
     private fun load() {
+        val savedAlgo = prefs.getInt(KEY_ALGO_VERSION, 0)
+        if (savedAlgo != ALGO_VERSION) {
+            // 旧世代（LR=3.0 時代やモデル更新前）の偏った重みはアップグレード時にリセットする。
+            for (i in w.indices) w[i] = 0f
+            updateCount = 0
+            prefs.edit()
+                .putString(KEY_W, "")
+                .putInt(KEY_COUNT, 0)
+                .putInt(KEY_ALGO_VERSION, ALGO_VERSION)
+                .apply()
+            return
+        }
         val raw = prefs.getString(KEY_W, "").orEmpty()
         if (raw.isNotEmpty()) {
             val parts = raw.split(',')
@@ -40,13 +52,42 @@ class OnlineLearner private constructor(
         updateCount = prefs.getInt(KEY_COUNT, 0)
     }
 
+    /**
+     * 搭載中の `scorer.onnx` 世代（署名）と照合し、モデルが差し替わっていれば重みをリセットする。
+     * 旧モデルの特徴空間で学習した `w` が新モデルのスコアを歪めるのを防ぐため。
+     */
+    fun syncModelSignature(signature: String) {
+        if (signature.isEmpty()) return
+        val saved = prefs.getString(KEY_MODEL_SIG, "").orEmpty()
+        if (saved == signature) return
+        if (saved.isNotEmpty() && (updateCount > 0 || w.any { it != 0f })) {
+            for (i in w.indices) w[i] = 0f
+            updateCount = 0
+            prefs.edit()
+                .putString(KEY_W, "")
+                .putInt(KEY_COUNT, 0)
+                .putInt(KEY_ALGO_VERSION, ALGO_VERSION)
+                .putString(KEY_MODEL_SIG, signature)
+                .apply()
+        } else {
+            prefs.edit()
+                .putInt(KEY_ALGO_VERSION, ALGO_VERSION)
+                .putString(KEY_MODEL_SIG, signature)
+                .apply()
+        }
+    }
+
     private fun persist() {
         val sb = StringBuilder(w.size * 8)
         for (i in w.indices) {
             if (i > 0) sb.append(',')
             sb.append(w[i])
         }
-        prefs.edit().putString(KEY_W, sb.toString()).putInt(KEY_COUNT, updateCount).apply()
+        prefs.edit()
+            .putString(KEY_W, sb.toString())
+            .putInt(KEY_COUNT, updateCount)
+            .putInt(KEY_ALGO_VERSION, ALGO_VERSION)
+            .apply()
     }
 
     /**
@@ -109,15 +150,20 @@ class OnlineLearner private constructor(
         private const val PREFS = "nayuta_online"
         private const val KEY_W = "w"
         private const val KEY_COUNT = "count"
+        private const val KEY_ALGO_VERSION = "algo_version"
+        private const val KEY_MODEL_SIG = "model_sig"
 
-        /** 学習率。 */
-        private const val LR = 3.0f
+        /** アルゴリズム世代。旧版（0/未保存）から上がったら重みを自動初期化する。 */
+        private const val ALGO_VERSION = 2
+
+        /** 学習率（旧 3.0f から抑えて暴走・過学習を防ぐ）。 */
+        private const val LR = 0.1f
 
         /** L2 正則化。 */
-        private const val WEIGHT_DECAY = 1e-4f
+        private const val WEIGHT_DECAY = 1e-3f
 
         /** 重みの絶対値の上限。 */
-        private const val MAX_ABS = 5f
+        private const val MAX_ABS = 1.0f
 
         @Volatile
         private var cached: OnlineLearner? = null

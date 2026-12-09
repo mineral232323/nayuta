@@ -614,10 +614,11 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         val executor = convertExecutor ?: return
         val generation = ++convertGeneration
         val contextBefore = contextBeforeCursor()
+        val contextAfter = contextAfterCursor()
 
         executor.execute {
             val segs = try {
-                engine.segments(target, contextBefore)
+                engine.segments(target, contextBefore, contextAfter)
             } catch (e: Exception) {
                 // 例外そのものは常に残すが、入力中の読みは debug ビルドだけに出す
                 android.util.Log.e("NayutaIme", "live segments failed", e)
@@ -633,7 +634,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
                 }.ifEmpty { target }
             } else {
                 val fallback = try {
-                    engine.convert(target, contextBefore)
+                    engine.convert(target, contextBefore, contextAfter)
                 } catch (e: Exception) {
                     android.util.Log.e("NayutaIme", "live convert failed", e)
                     Logging.d("NayutaIme") { "live convert failed: $target" }
@@ -940,10 +941,11 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         val executor = convertExecutor ?: return
         val gen = ++segGeneration
         val ctx = contextBeforeCursor()
+        val rightCtx = contextAfterCursor()
 
         executor.execute {
             val segs = try {
-                engine.segments(target, ctx)
+                engine.segments(target, ctx, rightCtx)
             } catch (e: Exception) {
                 emptyList()
             }
@@ -1246,10 +1248,11 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
             prefixSurfaces = prefixSurfaces,
             maxLength = CONTEXT_MAX_LENGTH,
         )
+        val rightCtx = contextAfterCursor()
 
         executor.execute {
             val tailSegs = try {
-                engine.segments(suffixReading, prefixContext)
+                engine.segments(suffixReading, prefixContext, rightCtx)
             } catch (e: Exception) {
                 android.util.Log.e("NayutaSeg", "resplit suffix failed", e)
                 Logging.d("NayutaSeg") { "resplit suffix failed: $suffixReading" }
@@ -1355,28 +1358,36 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         // 別に見る必要がある（パスワード欄でも「かな」キーで KANA モードに切り替えられる）。
         val learnable = !alphabetController.editorContext.privateOrNoSuggestions
 
-        // 1) 手で直した語だけユーザー辞書に覚える（丸暗記）
+        // 1) 辞書に無い未知語・独自表記を手で選んだ場合だけユーザー辞書に覚える
+        //    （システム辞書に既存の同音異義語は丸暗記せず、AI の文脈判定を残す）
         if (learnable) {
             val ud = UserDictionary.get(applicationContext)
             for (i in segCands.indices) {
                 if (!segTouched.getOrElse(i) { false }) continue
                 val r = segReading.substring(segBounds[i], segBounds[i + 1])
                 val s = segCands[i].getOrNull(segSel[i]) ?: continue
-                if (r.isNotEmpty() && s.isNotEmpty()) ud.add(r, s)
+                if (r.isNotEmpty() && s.isNotEmpty() && converter?.shouldAutoLearnUserWord(r, s) != false) {
+                    ud.add(r, s)
+                }
             }
         }
 
-        // 2) 薄い層のオンライン更新。確定した語すべてについて、
-        //    「選んだ表記の確率を上げる」方向に w を動かす（メインスレッドを塞がない）
+        // 2) 薄い層のオンライン更新（設定で有効なときだけ LatticeConverter 側で反映）。
+        //    先行文節の確定表記を逐次コンテキストへ足しながら渡す。
         val engine = converter
         val executor = convertExecutor
         if (learnable && engine != null && executor != null) {
             executor.execute {
+                var runCtx = ctx
                 for ((r, cands, chosen) in snapshot) {
                     try {
-                        engine.learn(ctx, r, cands, chosen)
+                        engine.learn(runCtx, r, cands, chosen)
                     } catch (e: Exception) {
                         android.util.Log.e("NayutaOnline", "learn failed", e)
+                    }
+                    val chosenSurf = cands.getOrNull(chosen).orEmpty()
+                    if (chosenSurf.isNotEmpty()) {
+                        runCtx = (runCtx + chosenSurf).takeLast(CONTEXT_MAX_LENGTH)
                     }
                 }
             }
@@ -1544,10 +1555,11 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         val engine = converter ?: return
         val generation = ++convertGeneration
         val contextBefore = contextBeforeCursor()
+        val contextAfter = contextAfterCursor()
 
         executor.execute {
             val result = try {
-                engine.convert(target, contextBefore)
+                engine.convert(target, contextBefore, contextAfter)
             } catch (e: Exception) {
                 android.util.Log.e("NayutaIme", "convert() failed", e)
                 Logging.d("NayutaIme") { "convert() failed: $target" }
@@ -1627,6 +1639,14 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         } else {
             before.takeLast(maxLength)
         }
+    }
+
+    /** カーソル直後の確定済み右文脈（改行まで・機密入力欄では空文字）。 */
+    private fun contextAfterCursor(maxLength: Int = RIGHT_CONTEXT_MAX_LENGTH): String {
+        if (alphabetController.editorContext.privateOrNoSuggestions) return ""
+        val ic = currentInputConnection ?: return ""
+        val after = ic.getTextAfterCursor(maxLength, 0)?.toString() ?: return ""
+        return after.substringBefore('\n').substringBefore('\r').take(maxLength)
     }
 
     // ------------------------------------------------------------------
@@ -2130,6 +2150,9 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
     private companion object {
         /** BERT に渡す文脈の最大文字数（設計書 §5.1: 直前 64 文字）。 */
         const val CONTEXT_MAX_LENGTH = 64
+
+        /** Refiner に渡す右文脈の最大文字数（カーソル直後 32 文字）。 */
+        const val RIGHT_CONTEXT_MAX_LENGTH = 32
 
         /** 入力が止まってからライブ変換を発火するまでの時間。 */
         const val LIVE_CONVERT_DELAY_MS = 500L

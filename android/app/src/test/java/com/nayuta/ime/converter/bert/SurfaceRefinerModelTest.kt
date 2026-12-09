@@ -31,6 +31,11 @@ class SurfaceRefinerModelTest {
         private lateinit var env: OrtEnvironment
         private lateinit var session: OrtSession
         private lateinit var vocab: RefinerVocabLike
+        private var hasReadingEmb = false
+        private var maxReadLen = SurfaceRefiner.DEFAULT_MAX_READ_LEN
+        private var midNoSep = false
+        private var maxRightCtx = SurfaceRefiner.DEFAULT_MAX_RIGHT_CTX
+        private var hasPathHead = false
 
         /** リポジトリ内のアセットを探す（Gradle のテスト作業ディレクトリは android/app）。 */
         private fun findAsset(name: String): File? {
@@ -63,7 +68,17 @@ class SurfaceRefinerModelTest {
                 setIntraOpNumThreads(1)
             }
             session = env.createSession(model!!.readBytes(), opts)
-            vocab = loadVocab(session.metadata.customMetadata)
+            val meta = session.metadata.customMetadata
+            vocab = loadVocab(meta)
+            hasReadingEmb = meta["has_reading_emb"]?.trim() == "1" ||
+                ("read_ids" in session.inputNames && "read_mask" in session.inputNames)
+            maxReadLen = meta["max_read_len"]?.toIntOrNull()?.takeIf { it > 0 }
+                ?: SurfaceRefiner.DEFAULT_MAX_READ_LEN
+            midNoSep = meta["mid_no_sep"]?.trim() == "1"
+            maxRightCtx = meta["max_right_ctx"]?.toIntOrNull()?.takeIf { it > 0 }
+                ?: SurfaceRefiner.DEFAULT_MAX_RIGHT_CTX
+            hasPathHead = meta["has_path_head"]?.trim() == "1" ||
+                ("path_logits" in session.outputNames)
         }
 
         /**
@@ -112,7 +127,10 @@ class SurfaceRefinerModelTest {
         surfaces: List<String>,
         candidates: List<List<String>>,
         maxCtx: Int = EXPECTED_MAX_CTX,
+        spanReadings: List<String> = emptyList(),
+        rightContext: String = "",
     ): Pair<FloatArray, Array<FloatArray>> {
+        val readLen = if (hasReadingEmb) maxReadLen else 0
         val enc = encodeRefinerInput(
             context = context,
             surfaces = surfaces,
@@ -126,6 +144,12 @@ class SurfaceRefinerModelTest {
             pad = vocab.pad,
             encodeCtx = vocab::encodeCtx,
             encodeText = vocab::encode,
+            rightContext = rightContext,
+            maxRightCtx = maxRightCtx,
+            midNoSep = midNoSep,
+            spanReadings = if (hasReadingEmb) spanReadings else emptyList(),
+            maxReadLen = readLen,
+            encodeRightCtx = vocab::encodeRightCtx,
         )
         val seqShape = longArrayOf(1L, enc.seqLen.toLong())
         val spanShape = longArrayOf(1L, enc.spanCount.toLong())
@@ -137,16 +161,29 @@ class SurfaceRefinerModelTest {
         val ends = OnnxTensor.createTensor(env, LongBuffer.wrap(enc.ends), spanShape)
         val candIds = OnnxTensor.createTensor(env, LongBuffer.wrap(enc.candIds), candShape)
         val candMask = OnnxTensor.createTensor(env, LongBuffer.wrap(enc.candMask), candShape)
-        val inputs = mapOf(
-            "input_ids" to ids,
-            "attention_mask" to mask,
-            "starts" to starts,
-            "ends" to ends,
-            "cand_ids" to candIds,
-            "cand_mask" to candMask,
-        )
+        val inputs = HashMap<String, OnnxTensor>(8)
+        inputs["input_ids"] = ids
+        inputs["attention_mask"] = mask
+        inputs["starts"] = starts
+        inputs["ends"] = ends
+        inputs["cand_ids"] = candIds
+        inputs["cand_mask"] = candMask
+        var readIds: OnnxTensor? = null
+        var readMask: OnnxTensor? = null
+        if (hasReadingEmb) {
+            val readShape = longArrayOf(1L, enc.spanCount.toLong(), readLen.toLong())
+            readIds = OnnxTensor.createTensor(env, LongBuffer.wrap(enc.readIds), readShape)
+            readMask = OnnxTensor.createTensor(env, LongBuffer.wrap(enc.readMask), readShape)
+            inputs["read_ids"] = readIds
+            inputs["read_mask"] = readMask
+        }
+        val reqOut = if (hasPathHead) {
+            setOf("err_logits", "cand_logits", "path_logits")
+        } else {
+            setOf("err_logits", "cand_logits")
+        }
         try {
-            session.run(inputs, setOf("err_logits", "cand_logits")).use { out ->
+            session.run(inputs, reqOut).use { out ->
                 val err = (out.get("err_logits").get() as OnnxTensor).floatBuffer
                 val cand = (out.get("cand_logits").get() as OnnxTensor).floatBuffer
                 assertEquals("err_logits の要素数は文節数と一致する", enc.spanCount, err.limit())
@@ -155,6 +192,11 @@ class SurfaceRefinerModelTest {
                     enc.spanCount * EXPECTED_K,
                     cand.limit(),
                 )
+                if (hasPathHead) {
+                    val pathBuf = (out.get("path_logits").get() as OnnxTensor).floatBuffer
+                    assertEquals("path_logits はバッチ数 B=1", 1, pathBuf.limit())
+                    assertTrue("path_logits が有限値でない", pathBuf.get(0).isFinite())
+                }
                 val errLogits = FloatArray(enc.spanCount) { err.get(it) }
                 val probs = FloatArray(errLogits.size) { sigmoid(errLogits[it]) }
                 val logits = Array(enc.spanCount) { w ->
@@ -169,6 +211,8 @@ class SurfaceRefinerModelTest {
             ends.close()
             candIds.close()
             candMask.close()
+            readIds?.close()
+            readMask?.close()
         }
     }
 
@@ -237,6 +281,7 @@ class SurfaceRefinerModelTest {
         val context = "あ".repeat(64)
         val surfaces = listOf("変換", "の")
         val candidates = listOf(listOf("変換", "返還"), listOf("の"))
+        val readLen = if (hasReadingEmb) maxReadLen else 0
         val enc = encodeRefinerInput(
             context = context,
             surfaces = surfaces,
@@ -250,22 +295,125 @@ class SurfaceRefinerModelTest {
             pad = vocab.pad,
             encodeCtx = vocab::encodeCtx,
             encodeText = vocab::encode,
+            midNoSep = midNoSep,
+            maxRightCtx = maxRightCtx,
+            maxReadLen = readLen,
+            encodeRightCtx = vocab::encodeRightCtx,
         )
-        // 契約: [CLS](1) + 文脈 id 列 + [SEP](1) + 全文節の id 列 + [SEP](1)
-        // 文脈は文字語彙なら 32 文字、サブワード語彙なら 32 トークンに切り詰められる
+        // 契約: [CLS](1) + 文脈 id 列 (+ mid_sep) + 全文節の id 列 + [SEP](1)
         val ctxIds = vocab.encodeCtx(context, EXPECTED_MAX_CTX)
         val segLen = surfaces.sumOf { vocab.encode(it).size }
+        val midSepCount = if (midNoSep) 0 else 1
         assertEquals(
-            "[CLS] + 文脈 + [SEP] + 文節 + [SEP]",
-            1 + ctxIds.size + 1 + segLen + 1,
+            "[CLS] + 文脈 (+ [SEP]) + 文節 + [SEP]",
+            1 + ctxIds.size + midSepCount + segLen + 1,
             enc.seqLen,
         )
-        assertEquals("文節の直前までが文脈 + [SEP]", 2 + ctxIds.size, enc.starts[0].toInt())
+        assertEquals("文節の開始位置", 1 + ctxIds.size + midSepCount, enc.starts[0].toInt())
 
-        val (probs, logits) = runRefiner(context, surfaces, candidates)
+        val (probs, logits) = runRefiner(context, surfaces, candidates, spanReadings = listOf("へんかん", "の"))
         assertEquals(surfaces.size, probs.size)
         assertTrue(probs.all { it > 0f && it < 1f })
         assertTrue(logits.all { row -> row.all { it.isFinite() } })
+    }
+
+    /** Phase C バッチ推論（B=2）で正しい表記の方が `path_logits` が高いこと。 */
+    @Test
+    fun phaseCBatchScoresCorrectSentenceHigherThanErroneous() {
+        assumeTrue("Phase C path_head モデルでないためスキップ", hasPathHead)
+        val readLen = if (hasReadingEmb) maxReadLen else 0
+        val encGood = encodeRefinerInput(
+            context = "",
+            surfaces = listOf("民意", "の", "尊重"),
+            candidates = listOf(listOf("民意"), listOf("の"), listOf("尊重", "村長")),
+            maxCtx = EXPECTED_MAX_CTX,
+            maxCandidates = EXPECTED_K,
+            maxCandLen = EXPECTED_CAND_LEN,
+            cls = vocab.cls,
+            sep = vocab.sep,
+            unk = vocab.unk,
+            pad = vocab.pad,
+            encodeCtx = vocab::encodeCtx,
+            encodeText = vocab::encode,
+            midNoSep = midNoSep,
+            maxRightCtx = maxRightCtx,
+            spanReadings = listOf("みんい", "の", "そんちょう"),
+            maxReadLen = readLen,
+            encodeRightCtx = vocab::encodeRightCtx,
+        )
+        val encBad = encodeRefinerInput(
+            context = "",
+            surfaces = listOf("民意", "の", "村長"),
+            candidates = listOf(listOf("民意"), listOf("の"), listOf("村長", "尊重")),
+            maxCtx = EXPECTED_MAX_CTX,
+            maxCandidates = EXPECTED_K,
+            maxCandLen = EXPECTED_CAND_LEN,
+            cls = vocab.cls,
+            sep = vocab.sep,
+            unk = vocab.unk,
+            pad = vocab.pad,
+            encodeCtx = vocab::encodeCtx,
+            encodeText = vocab::encode,
+            midNoSep = midNoSep,
+            maxRightCtx = maxRightCtx,
+            spanReadings = listOf("みんい", "の", "そんちょう"),
+            maxReadLen = readLen,
+            encodeRightCtx = vocab::encodeRightCtx,
+        )
+        val batch = com.nayuta.ime.converter.bert.collateRefinerBatch(
+            entries = listOf(encGood, encBad),
+            maxCandidates = EXPECTED_K,
+            maxCandLen = EXPECTED_CAND_LEN,
+            maxReadLen = readLen,
+            pad = vocab.pad,
+        )
+        val b = batch.batchSize.toLong()
+        val seqShape = longArrayOf(b, batch.maxSeqLen.toLong())
+        val spanShape = longArrayOf(b, batch.maxSpans.toLong())
+        val candShape = longArrayOf(b, batch.maxSpans.toLong(), EXPECTED_K.toLong(), EXPECTED_CAND_LEN.toLong())
+        val ids = OnnxTensor.createTensor(env, LongBuffer.wrap(batch.inputIds), seqShape)
+        val mask = OnnxTensor.createTensor(env, LongBuffer.wrap(batch.attentionMask), seqShape)
+        val starts = OnnxTensor.createTensor(env, LongBuffer.wrap(batch.starts), spanShape)
+        val ends = OnnxTensor.createTensor(env, LongBuffer.wrap(batch.ends), spanShape)
+        val candIds = OnnxTensor.createTensor(env, LongBuffer.wrap(batch.candIds), candShape)
+        val candMask = OnnxTensor.createTensor(env, LongBuffer.wrap(batch.candMask), candShape)
+        val inputs = HashMap<String, OnnxTensor>(8)
+        inputs["input_ids"] = ids
+        inputs["attention_mask"] = mask
+        inputs["starts"] = starts
+        inputs["ends"] = ends
+        inputs["cand_ids"] = candIds
+        inputs["cand_mask"] = candMask
+        var readIds: OnnxTensor? = null
+        var readMask: OnnxTensor? = null
+        if (hasReadingEmb) {
+            val readShape = longArrayOf(b, batch.maxSpans.toLong(), batch.maxReadLen.toLong())
+            readIds = OnnxTensor.createTensor(env, LongBuffer.wrap(batch.readIds), readShape)
+            readMask = OnnxTensor.createTensor(env, LongBuffer.wrap(batch.readMask), readShape)
+            inputs["read_ids"] = readIds
+            inputs["read_mask"] = readMask
+        }
+        try {
+            session.run(inputs, setOf("err_logits", "cand_logits", "path_logits")).use { out ->
+                val pathBuf = (out.get("path_logits").get() as OnnxTensor).floatBuffer
+                assertEquals(2, pathBuf.limit())
+                val goodScore = pathBuf.get(0)
+                val badScore = pathBuf.get(1)
+                assertTrue(
+                    "正解経路 ($goodScore) > 誤り経路 ($badScore)",
+                    goodScore > badScore,
+                )
+            }
+        } finally {
+            ids.close()
+            mask.close()
+            starts.close()
+            ends.close()
+            candIds.close()
+            candMask.close()
+            readIds?.close()
+            readMask?.close()
+        }
     }
 
     /**

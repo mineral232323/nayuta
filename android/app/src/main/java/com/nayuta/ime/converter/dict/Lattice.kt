@@ -608,6 +608,67 @@ internal fun applySurfaceRefiner(
     )
 }
 
+/** `log(sigmoid(x))` を数値安定に計算する（Python `F.logsigmoid` と同一）。 */
+internal fun logSigmoid(x: Float): Float =
+    if (x >= 0f) {
+        -kotlin.math.ln(1.0 + kotlin.math.exp(-x.toDouble())).toFloat()
+    } else {
+        x - kotlin.math.ln(1.0 + kotlin.math.exp(x.toDouble())).toFloat()
+    }
+
+/**
+ * 1 経路の Phase C 融合スコアを計算する（Python `surface_refiner.fuse_path_scores` と同一）。
+ *
+ * ```
+ * score = -wCost * baseCost + wHead * pathLogit
+ *       + wErr * Σ_w log σ(-errLogits[w])
+ *       + wCand * Σ_{w: validCount>=2} log p(candPred[w])
+ * ```
+ */
+internal fun fusePathScore(
+    path: List<Arc>,
+    spanCands: List<List<ArcCandidate>>,
+    errLogits: FloatArray,
+    candLogits: Array<FloatArray>,
+    baseCost: Float,
+    pathLogit: Float = 0f,
+    wCost: Float = 1.0f,
+    wHead: Float = 1.0f,
+    wErr: Float = 0.5f,
+    wCand: Float = 0.5f,
+): Float {
+    var sErr = 0.0
+    var sCand = 0.0
+    for (w in path.indices) {
+        if (w < errLogits.size) {
+            sErr += logSigmoid(-errLogits[w]).toDouble()
+        }
+        val cands = spanCands.getOrElse(w) { emptyList() }
+        val logits = candLogits.getOrNull(w) ?: continue
+        val k = logits.size
+        val validIdx = ArrayList<Int>(k)
+        for (j in 0 until minOf(cands.size, k)) {
+            if (cands[j].surface.isNotBlank()) validIdx.add(j)
+        }
+        if (validIdx.size < 2) continue
+        val predIdx = cands.indexOfFirst { it.surface == path[w].surface }
+        if (predIdx !in validIdx) continue
+
+        var maxLogit = Double.NEGATIVE_INFINITY
+        for (j in validIdx) {
+            val v = logits[j].toDouble()
+            if (v > maxLogit) maxLogit = v
+        }
+        var sumExp = 0.0
+        for (j in validIdx) {
+            sumExp += kotlin.math.exp(logits[j].toDouble() - maxLogit)
+        }
+        val logSumExp = maxLogit + kotlin.math.ln(sumExp)
+        sCand += logits[predIdx].toDouble() - logSumExp
+    }
+    return -wCost * baseCost + wHead * pathLogit + wErr * sErr.toFloat() + wCand * sCand.toFloat()
+}
+
 // ----------------------------------------------------------------------
 // 単語ごとの変換モード（候補列の組み立て・曖昧さの評価・巡回ナビゲーション）
 // ----------------------------------------------------------------------
