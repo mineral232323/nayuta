@@ -53,13 +53,17 @@ from train.evaluate_v2 import OnnxScorer, gold_info, load_rows  # noqa: E402
 from train.surface_refiner import (  # noqa: E402
     MAX_CAND_LEN,
     MAX_K,
+    MAX_READ_LEN,
     REFINER_MAX_CTX,
+    REFINER_MAX_RIGHT_CTX,
     PRETRAINED_NAME,
     RefinerSample,
     RefinerVocabLike,
     average_precision,
     build_surface_refiner,
+    collate_samples,
     encode_sample,
+    fuse_path_scores,
     fuse_scores_np,
     load_refiner_vocab,
     prf_at_threshold,
@@ -213,10 +217,43 @@ def compute_mask_rounds(
 # ---------------------------------------------------------------------------
 
 
-class OnnxRefinerRunner:
-    """int8/fp32 ONNX を CPU で回す（端末 proxy）。"""
+def _meta_float(meta: Mapping[str, Any], key: str, default: float) -> float:
+    """メタデータ（文字列）から float を読む。無い / 壊れている場合は ``default``。"""
+    try:
+        return float(meta[key])
+    except (KeyError, TypeError, ValueError):
+        return float(default)
 
-    def __init__(self, onnx_path: str, vocab_path: str, threads: int = 2):
+
+class OnnxRefinerRunner:
+    """int8/fp32 ONNX を CPU で回す（端末 proxy）。
+
+    ONNX メタデータから推論フォーマットを復元する（Phase B）:
+
+    - ``has_reading_emb``（``1``/``0``）: 読み埋め込みありなら 8 入力で推論する
+    - ``max_read_len``: ``read_ids`` / ``read_mask`` の ``R``
+    - ``mid_no_sep``（``1``/``0``）: 文途中の ``[SEP]`` を省くエンコード
+    - ``max_right_ctx``: 右文脈の最大トークン数
+
+    Phase C（多分割パス比較）:
+
+    - ``has_path_head``（``1``/``0``）: 3 出力（``path_logits`` 付き）かどうか
+    - ``path_w_cost`` / ``path_w_head`` / ``path_w_err`` / ``path_w_cand``: 融合重み。
+      無い ONNX（従来モデル）では既定式（1.0 / 1.0 / 0.5 / 0.5）を使う
+    - :meth:`run_batch` で複数経路を 1 回の推論でまとめて処理できる
+
+    ``mid_no_sep`` を明示指定するとメタデータより優先する（``--mid-no-sep`` の上書き用）。
+    ``None``（既定）ならメタデータに従うので、既存の ONNX はそのまま従来動作になる。
+    """
+
+    def __init__(
+        self,
+        onnx_path: str,
+        vocab_path: str,
+        threads: int = 2,
+        *,
+        mid_no_sep: Optional[bool] = None,
+    ):
         import onnxruntime as ort
 
         opts = ort.SessionOptions()
@@ -242,32 +279,98 @@ class OnnxRefinerRunner:
         self.cand_len = (
             int(meta["cand_len"]) if str(meta.get("cand_len", "")).isdigit() else MAX_CAND_LEN
         )
+        # Phase B: 推論時フォーマット（読み埋め込み / 文途中 </s> 制御 / 右文脈長）
+        self.has_reading_emb = str(meta.get("has_reading_emb", "0")).strip() == "1"
+        self.max_read_len = (
+            int(meta["max_read_len"])
+            if str(meta.get("max_read_len", "")).isdigit()
+            else MAX_READ_LEN
+        )
+        meta_mid_no_sep = str(meta.get("mid_no_sep", "0")).strip() == "1"
+        self.mid_no_sep = meta_mid_no_sep if mid_no_sep is None else bool(mid_no_sep)
+        self.max_right_ctx = (
+            int(meta["max_right_ctx"])
+            if str(meta.get("max_right_ctx", "")).isdigit()
+            else REFINER_MAX_RIGHT_CTX
+        )
+        # Phase C: 経路スコアヘッドの有無と融合重み（無ければ既定式）
+        self.has_path_head = str(meta.get("has_path_head", "0")).strip() == "1"
+        self.path_w_cost = _meta_float(meta, "path_w_cost", 1.0)
+        self.path_w_head = _meta_float(meta, "path_w_head", 1.0)
+        self.path_w_err = _meta_float(meta, "path_w_err", 0.5)
+        self.path_w_cand = _meta_float(meta, "path_w_cand", 0.5)
         self.path = onnx_path
 
-    def run(self, sample: RefinerSample) -> Tuple[np.ndarray, np.ndarray]:
-        enc = encode_sample(
-            self.vocab, sample, max_ctx=self.max_ctx, max_k=self.k, max_cand_len=self.cand_len
+    def run_batch(
+        self, samples: Sequence[RefinerSample]
+    ) -> Tuple[List[np.ndarray], List[np.ndarray], np.ndarray]:
+        """複数経路を 1 回で推論し ``(err_list, cand_list, path_logits)`` を返す。
+
+        ``err_list`` / ``cand_list`` はサンプルごとの ``(W,)`` / ``(W, K)``（パディングは
+        切り落とす）。``path_logits`` は ``(B,)`` で、2 出力の既存モデルでは ``zeros(B)``。
+        """
+        bt = collate_samples(
+            samples,
+            self.vocab,
+            max_ctx=self.max_ctx,
+            max_k=self.k,
+            max_cand_len=self.cand_len,
+            max_right_ctx=self.max_right_ctx,
+            mid_no_sep=self.mid_no_sep,
+            max_read_len=self.max_read_len,
         )
         feed = {
-            "input_ids": enc["input_ids"][None, :],
-            "attention_mask": enc["attention_mask"][None, :],
-            "starts": enc["starts"][None, :],
-            "ends": enc["ends"][None, :],
-            "cand_ids": enc["cand_ids"][None, :],
-            "cand_mask": enc["cand_mask"][None, :],
+            "input_ids": bt["input_ids"].numpy(),
+            "attention_mask": bt["attention_mask"].numpy(),
+            "starts": bt["starts"].numpy(),
+            "ends": bt["ends"].numpy(),
+            "cand_ids": bt["cand_ids"].numpy(),
+            "cand_mask": bt["cand_mask"].numpy(),
         }
+        if self.has_reading_emb:
+            # 読み埋め込みありの ONNX（8 入力）。R は ``max_read_len`` 固定
+            feed["read_ids"] = bt["read_ids"].numpy()
+            feed["read_mask"] = bt["read_mask"].numpy()
         out = self.sess.run(None, feed)
-        W = len(enc["starts"])
-        return (
-            np.asarray(out[0], dtype=np.float32).reshape(-1)[:W],
-            np.asarray(out[1], dtype=np.float32).reshape(-1, out[1].shape[-1])[:W],
+        n = len(samples)
+        err_all = np.asarray(out[0], dtype=np.float32)
+        cand_all = np.asarray(out[1], dtype=np.float32)
+        widths = [int(s.num_spans) for s in samples]
+        err_list = [err_all[i, : widths[i]] for i in range(n)]
+        cand_list = [cand_all[i, : widths[i]] for i in range(n)]
+        path_logits = (
+            np.asarray(out[2], dtype=np.float32).reshape(-1)
+            if len(out) > 2
+            else np.zeros((n,), dtype=np.float32)
         )
+        return err_list, cand_list, path_logits
+
+    def run(self, sample: RefinerSample) -> Tuple[np.ndarray, np.ndarray]:
+        """1 経路ぶんの ``(err_logits (W,), cand_logits (W, K))`` を返す。"""
+        errs, cands, _path_logits = self.run_batch([sample])
+        return errs[0], cands[0]
 
 
 class TorchRefinerRunner:
-    """PyTorch チェックポイント（教師 12L の上限測定用）。"""
+    """PyTorch チェックポイント（教師 12L の上限測定用）。
 
-    def __init__(self, ckpt_path: str, vocab_path: str, *, threads: int = 4):
+    Phase B の設定（``use_reading_emb`` / ``max_read_len`` / ``mid_no_sep`` /
+    ``max_right_ctx``）はチェックポイントから読み、ONNX ランナーと同じフォーマットで
+    推論する（``mid_no_sep`` を明示指定するとチェックポイントより優先）。
+
+    Phase C の ``use_path_head`` / ``path_w_*`` もチェックポイントから復元し、
+    :meth:`run_batch` で複数経路を 1 回の forward で処理できる（2 出力モデルは
+    ``path_logits = zeros``）。
+    """
+
+    def __init__(
+        self,
+        ckpt_path: str,
+        vocab_path: str,
+        *,
+        threads: int = 4,
+        mid_no_sep: Optional[bool] = None,
+    ):
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         torch.set_num_threads(max(int(threads), 1))
         ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
@@ -284,6 +387,17 @@ class TorchRefinerRunner:
         self.max_ctx = int(ck.get("max_ctx", REFINER_MAX_CTX))
         self.k = int(ck.get("k", MAX_K))
         self.cand_len = int(ck.get("cand_len", MAX_CAND_LEN))
+        self.has_reading_emb = bool(ck.get("use_reading_emb", False))
+        self.max_read_len = int(ck.get("max_read_len", MAX_READ_LEN))
+        meta_mid_no_sep = bool(ck.get("mid_no_sep", False))
+        self.mid_no_sep = meta_mid_no_sep if mid_no_sep is None else bool(mid_no_sep)
+        self.max_right_ctx = int(ck.get("max_right_ctx", REFINER_MAX_RIGHT_CTX))
+        # Phase C: 経路スコアヘッドと融合重み（無ければ既定式）
+        self.has_path_head = bool(ck.get("use_path_head", False))
+        self.path_w_cost = float(ck.get("path_w_cost", 1.0))
+        self.path_w_head = float(ck.get("path_w_head", 1.0))
+        self.path_w_err = float(ck.get("path_w_err", 0.5))
+        self.path_w_cand = float(ck.get("path_w_cand", 0.5))
         self.model = build_surface_refiner(
             ck.get("arch", "teacher-12l"),
             vocab_size=int(ck.get("vocab_size", self.vocab.size)),
@@ -293,33 +407,54 @@ class TorchRefinerRunner:
             span_dropout=float(ck.get("span_dropout", 0.0)),
             cand_emb_norm=bool(ck.get("cand_emb_norm", False)),
             mask_token_id=int(ck.get("mask_token_id", ck.get("mask_id", 4))),
+            use_reading_emb=self.has_reading_emb,
+            max_read_len=self.max_read_len,
+            use_path_head=self.has_path_head,
         )
         self.model.load_state_dict(ck["model"])
         self.model.to(self.device).eval()
         self.path = ckpt_path
 
     @torch.no_grad()
+    def run_batch(
+        self, samples: Sequence[RefinerSample]
+    ) -> Tuple[List[np.ndarray], List[np.ndarray], np.ndarray]:
+        """複数経路を 1 回の forward で処理し ``(err_list, cand_list, path_logits)`` を返す。"""
+        bt = collate_samples(
+            samples,
+            self.vocab,
+            max_ctx=self.max_ctx,
+            max_k=self.k,
+            max_cand_len=self.cand_len,
+            max_right_ctx=self.max_right_ctx,
+            mid_no_sep=self.mid_no_sep,
+            max_read_len=self.max_read_len,
+        )
+        args = [
+            bt[name].to(self.device)
+            for name in ("input_ids", "attention_mask", "starts", "ends", "cand_ids", "cand_mask")
+        ]
+        if self.has_reading_emb:
+            args += [bt["read_ids"].to(self.device), bt["read_mask"].to(self.device)]
+        out = self.model.forward_with_path(*args) if self.has_path_head else self.model(*args)
+        err_all = np.asarray(out[0].float().cpu())
+        cand_all = np.asarray(out[1].float().cpu())
+        n = len(samples)
+        widths = [int(s.num_spans) for s in samples]
+        err_list = [err_all[i, : widths[i]] for i in range(n)]
+        cand_list = [cand_all[i, : widths[i]] for i in range(n)]
+        path_logits = (
+            np.asarray(out[2].float().cpu()).reshape(-1)
+            if len(out) > 2
+            else np.zeros((n,), dtype=np.float32)
+        )
+        return err_list, cand_list, path_logits
+
+    @torch.no_grad()
     def run(self, sample: RefinerSample) -> Tuple[np.ndarray, np.ndarray]:
-        enc = encode_sample(
-            self.vocab, sample, max_ctx=self.max_ctx, max_k=self.k, max_cand_len=self.cand_len
-        )
-
-        def t(x: np.ndarray) -> torch.Tensor:
-            return torch.from_numpy(x)[None, :].to(self.device)
-
-        err, cand = self.model(
-            t(enc["input_ids"]),
-            t(enc["attention_mask"]),
-            t(enc["starts"]),
-            t(enc["ends"]),
-            t(enc["cand_ids"]),
-            t(enc["cand_mask"]),
-        )
-        W = len(enc["starts"])
-        return (
-            err.float().cpu().numpy().reshape(-1)[:W],
-            cand.float().cpu().numpy().reshape(-1, cand.shape[-1])[:W],
-        )
+        """1 経路ぶんの ``(err_logits (W,), cand_logits (W, K))`` を返す。"""
+        errs, cands, _path_logits = self.run_batch([sample])
+        return errs[0], cands[0]
 
 
 # ---------------------------------------------------------------------------
@@ -327,7 +462,23 @@ class TorchRefinerRunner:
 # ---------------------------------------------------------------------------
 
 
-def build_path_cache(
+def path_base_cost(path: Sequence[Any], lm: lattice_v4.BinBigramLM) -> float:
+    """経路の 1 段目ベースコスト（bigram + 辞書。Stage B/C の採点項を含まない）。
+
+    ``stage1_convert_with_costs`` が返す ``s1_cost`` は ``-beta * logp`` を含む
+    Cost-Fused スコアなので、``--use-base-cost`` で「素の言語モデルコスト」に
+    切り替えたいときにこの関数を使う。
+    """
+    total = 0.0
+    prev: Optional[str] = None
+    for a in path:
+        conn = lm.conn(prev, a.cand.surface, 0.0)
+        total += a.cost if conn is None else conn
+        prev = a.cand.surface
+    return float(total)
+
+
+def build_path_entry(
     *,
     ctx: str,
     read: str,
@@ -341,12 +492,10 @@ def build_path_cache(
     max_k: int,
     beta: float,
 ) -> Optional[Dict[str, Any]]:
-    """1 経路ぶんの Refiner 推論結果（Pass 1 + 遅延評価の Mask-Predict）をキャッシュする。
+    """1 経路ぶんの入力を組み立てる（Refiner 推論はまだ走らせない）。
 
-    Mask-Predict は ``--mask-rounds`` と ``gamma`` / ``tau_mask`` / ``tau_err_apply`` /
-    ``tau_margin`` に依存するので、キャッシュ時には走らせず、
-    ``mask_fn(rounds, gamma, tau_mask, tau_err_apply, tau_margin) ->
-    ([(文節, cand_logits (K,)), ...], ms)`` として遅延評価する（結果はパラメータごとにメモ化する）。
+    :func:`run_entries` で複数経路をまとめて 1 回推論し、:func:`fill_entry` で
+    ``err`` / ``cand`` / ``path_logits`` を埋める（Phase C の多分割パス比較用）。
     """
     segments = align_segments(
         ctx, read, path, lex, lm, stage1_scorer, words=words, beta=beta
@@ -355,16 +504,55 @@ def build_path_cache(
         return None
     sample = segments_to_sample(ctx, segments, max_k=max_k, read=read, gold=gold)
     enc = encode_sample(
-        runner.vocab, sample, max_ctx=runner.max_ctx, max_k=runner.k, max_cand_len=runner.cand_len
+        runner.vocab,
+        sample,
+        max_ctx=runner.max_ctx,
+        max_k=runner.k,
+        max_cand_len=runner.cand_len,
+        # Phase B の推論フォーマットはランナー（ONNX メタデータ / チェックポイント）に合わせる
+        max_right_ctx=int(getattr(runner, "max_right_ctx", REFINER_MAX_RIGHT_CTX)),
+        mid_no_sep=bool(getattr(runner, "mid_no_sep", False)),
+        max_read_len=int(getattr(runner, "max_read_len", MAX_READ_LEN)),
     )
-    valid = enc["valid_cand_mask"]
-    s1 = np.asarray(enc["s1_scores"], dtype=np.float32)
+    W = len(enc["starts"])
+    return {
+        "segments": segments,
+        "sample": sample,
+        "surfaces": list(sample.surfaces),
+        "cands": [list(c) for c in sample.cands],
+        "s1": np.asarray(enc["s1_scores"], dtype=np.float32),
+        "valid": np.asarray(enc["valid_cand_mask"]),
+        "pred_idx": list(sample.pred_idx),
+        "gold_idx": list(sample.gold_idx),
+        "is_err": list(sample.is_err),
+        "sup_err": list(sample.supervise_err),
+        "err": np.zeros((W,), dtype=np.float32),
+        "cand": np.zeros((W, int(getattr(runner, "k", MAX_K))), dtype=np.float32),
+        "p_err": np.zeros((W,), dtype=np.float64),
+        "path_logit": 0.0,
+        "ms": 0.0,
+        "mask_fn": None,
+    }
 
-    t0 = time.perf_counter()
-    err, cand = runner.run(sample)
-    ms = (time.perf_counter() - t0) * 1000.0
 
-    p_err = 1.0 / (1.0 + np.exp(-err.astype(np.float64)))
+def fill_entry(
+    entry: Dict[str, Any],
+    err: np.ndarray,
+    cand: np.ndarray,
+    path_logit: float,
+    runner: Any,
+) -> None:
+    """1 経路の推論結果を ``entry`` に書き込む（Mask-Predict の遅延評価も用意する）。"""
+    entry["err"] = np.asarray(err, dtype=np.float32).reshape(-1)
+    W = entry["err"].shape[0]
+    entry["cand"] = np.asarray(cand, dtype=np.float32).reshape(W, -1)
+    entry["path_logit"] = float(path_logit)
+    p_err = 1.0 / (1.0 + np.exp(-entry["err"].astype(np.float64)))
+    entry["p_err"] = p_err
+
+    sample = entry["sample"]
+    valid = entry["valid"]
+    s1 = entry["s1"]
     memo: Dict[Tuple[int, float, float, float, float], Tuple[List[Tuple[int, np.ndarray]], float]] = {}
 
     def mask_fn(
@@ -386,21 +574,120 @@ def build_path_cache(
             )
         return memo[key]
 
-    return {
-        "surfaces": list(sample.surfaces),
-        "cands": [list(c) for c in sample.cands],
-        "s1": s1,
-        "valid": valid,
-        "pred_idx": list(sample.pred_idx),
-        "gold_idx": list(sample.gold_idx),
-        "is_err": list(sample.is_err),
-        "sup_err": list(sample.supervise_err),
-        "err": err,
-        "cand": cand,
-        "p_err": p_err,
-        "mask_fn": mask_fn,
-        "ms": ms,
-    }
+    entry["mask_fn"] = mask_fn
+
+
+def run_entries(runner: Any, entries: Sequence[Optional[Dict[str, Any]]]) -> None:
+    """複数経路の ``entry`` を ``run_batch`` でまとめて 1 回推論し、in-place で埋める。
+
+    推論時間は先頭の entry にだけ記録する（1 文あたりの Pass 1 コストは経路数に
+    よらず「1 回のバッチ推論」なので、平均を取ると過小評価になるため）。
+    """
+    live = [e for e in entries if e is not None]
+    if not live:
+        return
+    t0 = time.perf_counter()
+    errs, cands, path_logits = runner.run_batch([e["sample"] for e in live])
+    ms = (time.perf_counter() - t0) * 1000.0
+    for i, e in enumerate(live):
+        pl = float(path_logits[i]) if i < len(path_logits) else 0.0
+        fill_entry(e, errs[i], cands[i], pl, runner)
+        e["ms"] = ms if i == 0 else 0.0
+
+
+# ---------------------------------------------------------------------------
+# 多分割パス比較（Phase C）
+# ---------------------------------------------------------------------------
+
+# 経路融合重み ``(cost, head, err, cand)``
+PathWeights = Tuple[float, float, float, float]
+DEFAULT_PATH_WEIGHTS: PathWeights = (1.0, 1.0, 0.5, 0.5)
+
+
+def path_weights_from(runner: Any, args: Any) -> PathWeights:
+    """モデルの融合重み（無ければ既定式）に CLI の上書きを適用した重みを返す。
+
+    ``--path-w-*`` が未指定（``None``）ならモデル側の値（ONNX メタデータ /
+    チェックポイント。どちらも無ければ 1.0 / 1.0 / 0.5 / 0.5）を使う。
+    """
+    base = (
+        float(getattr(runner, "path_w_cost", DEFAULT_PATH_WEIGHTS[0])),
+        float(getattr(runner, "path_w_head", DEFAULT_PATH_WEIGHTS[1])),
+        float(getattr(runner, "path_w_err", DEFAULT_PATH_WEIGHTS[2])),
+        float(getattr(runner, "path_w_cand", DEFAULT_PATH_WEIGHTS[3])),
+    )
+    override = (
+        getattr(args, "path_w_cost", None),
+        getattr(args, "path_w_head", None),
+        getattr(args, "path_w_err", None),
+        getattr(args, "path_w_cand", None),
+    )
+    return tuple(
+        float(o) if o is not None else b for o, b in zip(override, base)
+    )  # type: ignore[return-value]
+
+
+def score_entry(entry: Mapping[str, Any], base_cost: float, weights: PathWeights) -> float:
+    """1 経路の融合スコア（学習側 :func:`fuse_path_scores` と同じ式）。"""
+    err = torch.as_tensor(np.asarray(entry["err"], dtype=np.float32)[None, :])
+    cand = torch.as_tensor(np.asarray(entry["cand"], dtype=np.float32)[None, :, :])
+    W = int(err.shape[1])
+    pred = torch.as_tensor(np.asarray(entry["pred_idx"], dtype=np.int64)[None, :W])
+    valid = torch.as_tensor(np.asarray(entry["valid"], dtype=np.int64)[None, :W, :])
+    span = torch.ones((1, W), dtype=torch.float32)
+    path_logits = torch.tensor([float(entry.get("path_logit", 0.0))], dtype=torch.float32)
+    w_cost, w_head, w_err, w_cand = weights
+    score = fuse_path_scores(
+        err,
+        cand,
+        pred,
+        valid,
+        span,
+        torch.tensor([float(base_cost)], dtype=torch.float32),
+        path_logits=path_logits,
+        w_cost=w_cost,
+        w_head=w_head,
+        w_err=w_err,
+        w_cand=w_cand,
+    )
+    return float(score[0])
+
+
+def condition_surface_topk(
+    entries: Sequence[Mapping[str, Any]],
+    costs: Sequence[float],
+    weights: PathWeights,
+    *,
+    gamma: float,
+    use_mask: bool,
+    tau_mask: float,
+    tau_err_apply: float,
+    tau_margin: float,
+    mask_rounds: int = 1,
+) -> Tuple[str, bool, int]:
+    """複数経路に :func:`condition_surface` を適用し、融合スコア最良の 1 本を選ぶ。
+
+    Returns:
+        ``(選んだ経路の表記文, Mask が発火したか, 選んだ経路の index)``。
+        ``entries`` が空なら ``("", False, -1)``。
+    """
+    best: Optional[Tuple[float, str, bool, int]] = None
+    for i, entry in enumerate(entries):
+        surf, fired = condition_surface(
+            entry,
+            gamma=gamma,
+            use_mask=use_mask,
+            tau_mask=tau_mask,
+            tau_err_apply=tau_err_apply,
+            tau_margin=tau_margin,
+            mask_rounds=mask_rounds,
+        )
+        sc = score_entry(entry, float(costs[i]) if i < len(costs) else 0.0, weights)
+        if best is None or sc > best[0]:
+            best = (sc, surf, fired, i)
+    if best is None:
+        return "", False, -1
+    return best[1], best[2], best[3]
 
 
 # ---------------------------------------------------------------------------
@@ -489,8 +776,17 @@ def evaluate_dataset(
     sweep_taus_err: Sequence[float],
     sweep_taus_margin: Sequence[float],
     mask_rounds: int = 1,
+    topk_paths: int = 1,
+    path_weights: PathWeights = DEFAULT_PATH_WEIGHTS,
+    use_base_cost: bool = False,
 ) -> Dict[str, Any]:
-    """1 評価セットを 6 条件で比較する（Pass 1 は文ごとに 1 回だけ走らせる）。"""
+    """1 評価セットを 6 条件で比較する（Pass 1 は文ごとに 1 回だけ走らせる）。
+
+    ``topk_paths > 1`` のときは Stage 1 の表層重複除去後 top-K 経路を
+    :func:`run_entries` で 1 回の推論にまとめ、各経路を条件付けしたうえで
+    :func:`score_entry`（学習した融合重み）で最良経路を選ぶ。``topk_paths == 1``
+    （既定）は従来どおり top-1 経路だけを使う。
+    """
     cache: List[Dict[str, Any]] = []
     for rec in rows:
         ctx = rec.get("ctx", "")
@@ -502,25 +798,55 @@ def evaluate_dataset(
         dedup = dedup_scored_paths(scored)
         if not dedup:
             continue
-        top1_surf, _cost, top1_path = dedup[0]
+        top1_surf = dedup[0][0]
 
-        base = build_path_cache(
-            ctx=ctx,
-            read=read,
-            gold=gold,
-            words=words,
-            path=top1_path,
-            lex=lex,
-            lm=lm,
-            stage1_scorer=stage1_scorer,
-            runner=runner,
-            max_k=max_k,
-            beta=beta,
+        # 同じ表記の経路を二度推論しないよう、表記文字列で entry をメモ化する
+        memo: Dict[str, Optional[Dict[str, Any]]] = {}
+
+        def _entries_for(
+            items: Sequence[Tuple[str, float, Sequence[Any]]]
+        ) -> Tuple[List[Dict[str, Any]], List[float]]:
+            """``(表記, コスト, 経路)`` 列の entry を作り、まとめて 1 回で推論する。"""
+            fresh = [it for it in items if it[0] not in memo]
+            if fresh:
+                built = [
+                    build_path_entry(
+                        ctx=ctx,
+                        read=read,
+                        gold=gold,
+                        words=words,
+                        path=path,
+                        lex=lex,
+                        lm=lm,
+                        stage1_scorer=stage1_scorer,
+                        runner=runner,
+                        max_k=max_k,
+                        beta=beta,
+                    )
+                    for _surf, _cost, path in fresh
+                ]
+                run_entries(runner, built)
+                for (surf, _cost, _path), entry in zip(fresh, built):
+                    memo[surf] = entry
+            out_e: List[Dict[str, Any]] = []
+            out_c: List[float] = []
+            for surf, cost, path in items:
+                entry = memo.get(surf)
+                if entry is None:
+                    continue
+                out_e.append(entry)
+                out_c.append(float(path_base_cost(path, lm)) if use_base_cost else float(cost))
+            return out_e, out_c
+
+        k = max(1, int(topk_paths))
+        base_entries, base_costs = _entries_for(
+            [(surf, float(cost), path) for surf, cost, path in dedup[:k]]
         )
-        if base is None:
+        if not base_entries:
             continue
 
-        p1 = None
+        p1_entries: Optional[List[Dict[str, Any]]] = None
+        p1_costs: List[float] = []
         p1_surf = ""
         if phase1 is not None:
             head = [(s, float(c)) for s, c, _ in dedup[:top_k]]
@@ -534,29 +860,17 @@ def evaluate_dataset(
                         np.argmin([c - g * float(sc) for (s, c), sc in zip(head, scores)])
                     )
             chosen_surf = head[chosen_idx][0] if head else top1_surf
-            chosen_path = top1_path
+            chosen_cost = head[chosen_idx][1] if head else float(dedup[0][1])
+            chosen_path = dedup[0][2]
             for surf, _c, path in dedup[:top_k]:
                 if surf == chosen_surf:
                     chosen_path = path
                     break
             p1_surf = chosen_surf
-            # Phase 1 の 1 位が 1 段目と同じならキャッシュをそのまま再利用する
-            if chosen_surf == top1_surf:
-                p1 = base
-            else:
-                p1 = build_path_cache(
-                    ctx=ctx,
-                    read=read,
-                    gold=gold,
-                    words=words,
-                    path=chosen_path,
-                    lex=lex,
-                    lm=lm,
-                    stage1_scorer=stage1_scorer,
-                    runner=runner,
-                    max_k=max_k,
-                    beta=beta,
-                )
+            # Phase 1 の 1 位が既に推論済み（同じ表記）ならメモ化で再利用される
+            p1_entries, p1_costs = _entries_for([(chosen_surf, chosen_cost, chosen_path)])
+            if not p1_entries:
+                p1_entries = None
 
         cache.append(
             {
@@ -564,8 +878,10 @@ def evaluate_dataset(
                 "gold": gold,
                 "stage1": top1_surf,
                 "ed1": edit_distance(top1_surf, gold),
-                "base": base,
-                "p1": p1,
+                "base_paths": base_entries,
+                "base_costs": base_costs,
+                "p1_paths": p1_entries,
+                "p1_costs": p1_costs,
                 "p1_surf": p1_surf,
             }
         )
@@ -602,8 +918,42 @@ def evaluate_dataset(
         _stats(lambda it: it["stage1"]), gain_pt=0.0, mask_fire_rate=0.0
     )
 
+    def _pick_surface(
+        item: Mapping[str, Any],
+        entry_key: str,
+        cost_key: str,
+        use_mask: bool,
+        tau_mask_v: Optional[float] = None,
+        tau_err_v: Optional[float] = None,
+        tau_margin_v: Optional[float] = None,
+    ) -> Tuple[str, bool, float]:
+        """条件適用後の表記文と Mask 発火、Pass 1 の実測時間 (ms) を返す。
+
+        ``topk_paths > 1`` では全経路を条件付けして融合式で最良を選ぶ。
+        1 本だけなら従来どおりその経路の結果をそのまま使う。
+        ``tau_*`` を渡すとゲート掃引用に閾値だけ差し替える。
+        """
+        entries = item[entry_key] or []
+        costs = item[cost_key] or []
+        if not entries:
+            return item["stage1"], False, 0.0
+        ms_pass1 = float(entries[0]["ms"])
+        kw: Dict[str, Any] = dict(
+            gamma=gamma,
+            use_mask=use_mask,
+            tau_mask=tau_mask if tau_mask_v is None else float(tau_mask_v),
+            tau_err_apply=tau_err_apply if tau_err_v is None else float(tau_err_v),
+            tau_margin=tau_margin if tau_margin_v is None else float(tau_margin_v),
+            mask_rounds=mask_rounds,
+        )
+        if len(entries) == 1:
+            pred, fired = condition_surface(entries[0], **kw)
+            return pred, fired, ms_pass1
+        pred, fired, _idx = condition_surface_topk(entries, costs, path_weights, **kw)
+        return pred, fired, ms_pass1
+
     def _cond(
-        key: str, use_mask: bool, entry_key: str, base_surface_key: str
+        key: str, use_mask: bool, entry_key: str, cost_key: str, base_surface_key: str
     ) -> Optional[Dict[str, Any]]:
         # Phase 1 を指定していない場合（entry が無い）はその条件を出さない
         usable = [i for i in cache if i[entry_key] is not None]
@@ -613,22 +963,18 @@ def evaluate_dataset(
         ed_sum = 0
         ms_pass1: List[float] = []
         ms_extra: List[float] = []
+        topk_hits = 0
         for item in usable:
-            entry = item[entry_key]
-            pred, did_mask = condition_surface(
-                entry,
-                gamma=gamma,
-                use_mask=use_mask,
-                tau_mask=tau_mask,
-                tau_err_apply=tau_err_apply,
-                tau_margin=tau_margin,
-                mask_rounds=mask_rounds,
-            )
-            ms_pass1.append(float(entry["ms"]))
+            pred, did_mask, pass1 = _pick_surface(item, entry_key, cost_key, use_mask)
+            ms_pass1.append(pass1)
+            if len(item[entry_key] or []) > 1:
+                # 選ばれた経路が Stage 1 の top-1 以外だった回数（多分割比較の効き目）
+                topk_hits += int(pred != item["stage1"])
             extra = 0.0
-            if use_mask and entry.get("mask_fn") is not None:
+            entries = item[entry_key] or []
+            if use_mask and entries and entries[0].get("mask_fn") is not None:
                 # 遅延評価済み（メモ化）なのでここでの再呼び出しは実測値の取り出しだけ
-                _info, extra = entry["mask_fn"](
+                _info, extra = entries[0]["mask_fn"](
                     int(mask_rounds),
                     float(gamma),
                     float(tau_mask),
@@ -661,24 +1007,34 @@ def evaluate_dataset(
             "mask_fire_rate": round(fired / denom, 4),
             "pass1_ms": round(pass1_ms, 2),
             "avg_ms": round(total_ms, 2),
+            "topk_paths": int(topk_paths),
+            "topk_changed_rate": round(topk_hits / denom, 4),
         }
 
-    conditions["phase2_pass1"] = _cond("phase2_pass1", False, "base", "stage1")
-    conditions["phase2_mask"] = _cond("phase2_mask", True, "base", "stage1")
+    conditions["phase2_pass1"] = _cond(
+        "phase2_pass1", False, "base_paths", "base_costs", "stage1"
+    )
+    conditions["phase2_mask"] = _cond(
+        "phase2_mask", True, "base_paths", "base_costs", "stage1"
+    )
     if phase1 is not None:
-        p1_stats = _stats(lambda it: it["p1_surf"] if it["p1"] else it["stage1"])
+        p1_stats = _stats(lambda it: it["p1_surf"] if it["p1_paths"] else it["stage1"])
         conditions["phase1"] = dict(p1_stats, gain_pt=round(100.0 * (p1_stats["em"] - s1_acc), 2))
         conditions["phase1"]["mask_fire_rate"] = 0.0
         conditions["phase1+phase2_pass1"] = _cond(
-            "phase1+phase2_pass1", False, "p1", "p1_surf"
+            "phase1+phase2_pass1", False, "p1_paths", "p1_costs", "p1_surf"
         )
-        conditions["phase1+phase2_mask"] = _cond("phase1+phase2_mask", True, "p1", "p1_surf")
+        conditions["phase1+phase2_mask"] = _cond(
+            "phase1+phase2_mask", True, "p1_paths", "p1_costs", "p1_surf"
+        )
 
     # --- UX 誤り検出指標（p_err） ---
     labels: List[int] = []
     probs: List[float] = []
     for item in cache:
-        base = item["base"]
+        base = (item["base_paths"] or [None])[0]
+        if base is None:
+            continue
         for w in range(len(base["surfaces"])):
             if base["sup_err"][w]:
                 labels.append(int(base["is_err"][w]))
@@ -695,6 +1051,14 @@ def evaluate_dataset(
         "dataset": name,
         "num_sentences": len(cache),
         "mask_rounds": int(mask_rounds),
+        "topk_paths": int(topk_paths),
+        "path_weights": {
+            "cost": float(path_weights[0]),
+            "head": float(path_weights[1]),
+            "err": float(path_weights[2]),
+            "cand": float(path_weights[3]),
+        },
+        "use_base_cost": bool(use_base_cost),
         "stage1_acc": round(s1_acc, 4),
         "conditions": {k: v for k, v in conditions.items() if v is not None},
         "ux": ux,
@@ -708,22 +1072,11 @@ def evaluate_dataset(
                 for tg in sweep_taus_margin:
                     ok_p = ok_m = fired = 0
                     for item in cache:
-                        pred_p, _f = condition_surface(
-                            item["base"],
-                            gamma=gamma,
-                            use_mask=False,
-                            tau_mask=tm,
-                            tau_err_apply=te,
-                            tau_margin=tg,
+                        pred_p, _f, _ms = _pick_surface(
+                            item, "base_paths", "base_costs", False, tm, te, tg
                         )
-                        pred_m, f = condition_surface(
-                            item["base"],
-                            gamma=gamma,
-                            use_mask=True,
-                            tau_mask=tm,
-                            tau_err_apply=te,
-                            tau_margin=tg,
-                            mask_rounds=mask_rounds,
+                        pred_m, f, _ms2 = _pick_surface(
+                            item, "base_paths", "base_costs", True, tm, te, tg
                         )
                         ok_p += int(pred_p == item["gold"])
                         ok_m += int(pred_m == item["gold"])
@@ -775,9 +1128,59 @@ def main() -> None:
     ap.add_argument("--sweep-taus-margin", default="0.0,0.5,1.0")
     ap.add_argument("--top-k", type=int, default=8, help="Phase 1 で採点する上位候補数")
     ap.add_argument("--max-k", type=int, default=MAX_K, help="Refiner の候補本数")
+    ap.add_argument(
+        "--topk-paths",
+        type=int,
+        default=1,
+        help=(
+            "Stage 1 表層重複除去後の上位 K 経路を Refiner で比較する（既定 1 = 従来動作）。"
+            "2 以上で多分割パス比較（Phase C）"
+        ),
+    )
+    ap.add_argument(
+        "--use-base-cost",
+        action="store_true",
+        help=(
+            "経路スコアのコスト項に Stage 1 のベースコスト（bigram + 辞書）を使う。"
+            "省略時は Stage 1 の Cost-Fused コスト（s1_cost）を使う"
+        ),
+    )
+    ap.add_argument(
+        "--path-w-cost",
+        type=float,
+        default=None,
+        help="経路スコアの base_cost 重み（省略時はモデル値 / 既定 1.0）",
+    )
+    ap.add_argument(
+        "--path-w-head",
+        type=float,
+        default=None,
+        help="経路スコアの path_logits 重み（省略時はモデル値 / 既定 1.0）",
+    )
+    ap.add_argument(
+        "--path-w-err",
+        type=float,
+        default=None,
+        help="経路スコアの誤り確率項の重み（省略時はモデル値 / 既定 0.5）",
+    )
+    ap.add_argument(
+        "--path-w-cand",
+        type=float,
+        default=None,
+        help="経路スコアの候補対数確率項の重み（省略時はモデル値 / 既定 0.5）",
+    )
     ap.add_argument("--beta", type=float, default=0.5)
     ap.add_argument("--limit", type=int, default=300, help="各評価セットの文数上限（0=全件）")
     ap.add_argument("--threads", type=int, default=2)
+    ap.add_argument(
+        "--mid-no-sep",
+        action="store_true",
+        default=None,
+        help=(
+            "文途中の [SEP] を省くエンコードを強制する（省略時は ONNX メタデータ / "
+            "チェックポイントの mid_no_sep に従う）"
+        ),
+    )
     ap.add_argument("--out-json", default="")
     args = ap.parse_args()
 
@@ -789,15 +1192,26 @@ def main() -> None:
     stage1_scorer = OnnxScorer(args.onnx, args.vocab, threads=max(args.threads, 1))
 
     if args.refiner_onnx:
-        runner: Any = OnnxRefinerRunner(args.refiner_onnx, args.vocab, threads=args.threads)
+        runner: Any = OnnxRefinerRunner(
+            args.refiner_onnx, args.vocab, threads=args.threads, mid_no_sep=args.mid_no_sep
+        )
     else:
-        runner = TorchRefinerRunner(args.refiner_ckpt, args.vocab, threads=args.threads)
+        runner = TorchRefinerRunner(
+            args.refiner_ckpt, args.vocab, threads=args.threads, mid_no_sep=args.mid_no_sep
+        )
     gamma = float(args.gamma_cand) if args.gamma_cand >= 0 else float(runner.gamma_cand)
+    path_weights = path_weights_from(runner, args)
     print(
         f"refiner: {runner.path} gamma_cand={gamma:.4f} "
         f"max_ctx={runner.max_ctx} k={runner.k} cand_len={runner.cand_len} "
         f"vocab_type={runner.vocab_type or 'char'} vocab={runner.vocab_src} "
-        f"mask_rounds={args.mask_rounds}",
+        f"mid_no_sep={runner.mid_no_sep} has_reading_emb={runner.has_reading_emb} "
+        f"max_read_len={runner.max_read_len} max_right_ctx={runner.max_right_ctx} "
+        f"mask_rounds={args.mask_rounds} has_path_head={runner.has_path_head} "
+        f"topk_paths={args.topk_paths} "
+        f"path_w=(cost={path_weights[0]:.4f}, head={path_weights[1]:.4f}, "
+        f"err={path_weights[2]:.4f}, cand={path_weights[3]:.4f}) "
+        f"use_base_cost={bool(args.use_base_cost)}",
         flush=True,
     )
 
@@ -818,45 +1232,58 @@ def main() -> None:
         dedup = dedup_scored_paths(scored)
         if not dedup:
             continue
-        top1_surf, _c, top1_path = dedup[0]
-        base = build_path_cache(
-            ctx=ctx,
-            read=read,
-            gold=gold,
-            words=None,
-            path=top1_path,
-            lex=lex,
-            lm=lm,
-            stage1_scorer=stage1_scorer,
-            runner=runner,
-            max_k=args.max_k,
-            beta=args.beta,
-        )
-        if base is None:
+        top1_surf = dedup[0][0]
+        # 定性例も --topk-paths に従う（既定 1 は従来どおり top-1 経路だけ）
+        kq = max(1, int(args.topk_paths))
+        entries = [
+            build_path_entry(
+                ctx=ctx,
+                read=read,
+                gold=gold,
+                words=None,
+                path=path,
+                lex=lex,
+                lm=lm,
+                stage1_scorer=stage1_scorer,
+                runner=runner,
+                max_k=args.max_k,
+                beta=args.beta,
+            )
+            for _surf, _cost, path in dedup[:kq]
+        ]
+        run_entries(runner, entries)
+        picked_entries = [e for e in entries if e is not None]
+        costs_q = [
+            float(path_base_cost(path, lm)) if args.use_base_cost else float(cost)
+            for (_surf, cost, path), e in zip(dedup[:kq], entries)
+            if e is not None
+        ]
+        if not picked_entries:
             continue
-        pass1, _ = condition_surface(
-            base,
+        base = picked_entries[0]
+        kw: Dict[str, Any] = dict(
             gamma=gamma,
-            use_mask=False,
             tau_mask=args.tau_mask,
             tau_err_apply=args.tau_err_apply,
             tau_margin=args.tau_margin,
             mask_rounds=args.mask_rounds,
         )
-        masked, fired = condition_surface(
-            base,
-            gamma=gamma,
-            use_mask=True,
-            tau_mask=args.tau_mask,
-            tau_err_apply=args.tau_err_apply,
-            tau_margin=args.tau_margin,
-            mask_rounds=args.mask_rounds,
-        )
+        if len(picked_entries) == 1:
+            pass1, _ = condition_surface(base, use_mask=False, **kw)
+            masked, fired = condition_surface(base, use_mask=True, **kw)
+        else:
+            pass1, _, _ip = condition_surface_topk(
+                picked_entries, costs_q, path_weights, use_mask=False, **kw
+            )
+            masked, fired, _im = condition_surface_topk(
+                picked_entries, costs_q, path_weights, use_mask=True, **kw
+            )
         p_err = float(np.max(base["p_err"])) if len(base["p_err"]) else 0.0
         mark = "OK" if masked == gold else ("P1" if pass1 == gold else "NG")
         print(
             f"  [{mark}] {read}: 1段目={top1_surf} -> pass1={pass1} -> mask={masked} "
-            f"(gold={gold}, mask_fired={fired}, max_p_err={p_err:.3f})",
+            f"(gold={gold}, mask_fired={fired}, max_p_err={p_err:.3f}, "
+            f"paths={len(picked_entries)})",
             flush=True,
         )
         qualitative.append(
@@ -868,6 +1295,7 @@ def main() -> None:
                 "phase2_mask": masked,
                 "mask_fired": fired,
                 "max_p_err": round(p_err, 4),
+                "paths": len(picked_entries),
             }
         )
 
@@ -882,6 +1310,15 @@ def main() -> None:
             "tau_margin": args.tau_margin,
             "mask_rounds": args.mask_rounds,
             "limit": args.limit,
+            "has_path_head": bool(runner.has_path_head),
+            "topk_paths": int(args.topk_paths),
+            "use_base_cost": bool(args.use_base_cost),
+            "path_weights": {
+                "cost": float(path_weights[0]),
+                "head": float(path_weights[1]),
+                "err": float(path_weights[2]),
+                "cand": float(path_weights[3]),
+            },
         },
         "qualitative": qualitative,
         "datasets": {},
@@ -913,6 +1350,9 @@ def main() -> None:
             sweep_taus_err=sweep_taus_err,
             sweep_taus_margin=sweep_taus_margin,
             mask_rounds=args.mask_rounds,
+            topk_paths=args.topk_paths,
+            path_weights=path_weights,
+            use_base_cost=bool(args.use_base_cost),
         )
         results["datasets"][name] = res
 
@@ -926,12 +1366,19 @@ def main() -> None:
             row = res["conditions"].get(cond)
             if row is None:
                 continue
+            topk_note = (
+                f" paths={int(row.get('topk_paths', 1))}"
+                f" changed={row.get('topk_changed_rate', 0.0)*100:5.1f}%"
+                if int(row.get("topk_paths", 1)) > 1
+                else ""
+            )
             print(
                 f"  {cond:22s} {row['em']*100:6.2f}% {row.get('gain_pt', 0.0):+7.2f}pt "
                 f"{row.get('cer', 0.0):7.4f} "
                 f"{('+' + str(row['fixed']) + '/-' + str(row['broken']) + '/' + str(row['changed'])):>14s} "
                 f"{row.get('mask_fire_rate', 0.0)*100:5.1f}% "
-                f"{row.get('pass1_ms', 0.0):6.2f}ms {row.get('avg_ms', 0.0):6.2f}ms",
+                f"{row.get('pass1_ms', 0.0):6.2f}ms {row.get('avg_ms', 0.0):6.2f}ms"
+                f"{topk_note}",
                 flush=True,
             )
         ux = res["ux"]

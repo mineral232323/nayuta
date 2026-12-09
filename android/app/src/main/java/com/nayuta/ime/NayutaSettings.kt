@@ -16,6 +16,7 @@ object NayutaSettings {
     const val KEY_ENGLISH = "english_convert"
     const val KEY_SURFACE_RERANK = "surface_rerank"
     const val KEY_AMBIGUOUS_FOCUS_BETA = "ambiguous_focus_beta"
+    const val KEY_ONLINE_LEARNING = "online_learning"
     const val KEY_KEY_HEIGHT = "key_height"
     const val KEY_VIBRATE = "vibrate"
     const val KEY_THEME = "theme"
@@ -42,6 +43,7 @@ object NayutaSettings {
     const val DEFAULT_ENGLISH = true
     const val DEFAULT_SURFACE_RERANK = true
     const val DEFAULT_AMBIGUOUS_FOCUS_BETA = true
+    const val DEFAULT_ONLINE_LEARNING = false
     const val DEFAULT_KEY_HEIGHT = 2        // 0=小 / 1=中 / 2=大
     const val DEFAULT_VIBRATE = true
     const val DEFAULT_THEME = 0             // 0=システム / 1=ライト / 2=ダーク
@@ -145,6 +147,15 @@ object NayutaSettings {
         get() = p()?.getBoolean(KEY_AMBIGUOUS_FOCUS_BETA, DEFAULT_AMBIGUOUS_FOCUS_BETA)
             ?: DEFAULT_AMBIGUOUS_FOCUS_BETA
         set(value) = p()?.edit()?.putBoolean(KEY_AMBIGUOUS_FOCUS_BETA, value)?.apply() ?: Unit
+
+    /**
+     * 確定結果からのオンライン線形重み学習を有効にするか（既定はオフ）。
+     * 旧バージョンで精度歪みの原因になりやすかったため明示オンにする。
+     */
+    var onlineLearningEnabled: Boolean
+        get() = p()?.getBoolean(KEY_ONLINE_LEARNING, DEFAULT_ONLINE_LEARNING)
+            ?: DEFAULT_ONLINE_LEARNING
+        set(value) = p()?.edit()?.putBoolean(KEY_ONLINE_LEARNING, value)?.apply() ?: Unit
 
     /** キーの高さの段階（0=小 / 1=中 / 2=大）。 */
     var keyHeightIndex: Int

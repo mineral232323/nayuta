@@ -21,6 +21,10 @@ package com.nayuta.ime.converter
 interface Converter {
     fun convert(reading: String, context: String): List<String>
 
+    /** 右文脈付きの候補変換。対応していない実装は従来どおり [convert] へ委譲する。 */
+    fun convert(reading: String, context: String, rightContext: String): List<String> =
+        convert(reading, context)
+
     /**
      * 読みを単語単位に区切り、各語の候補を返す（単語ごとの変換モード用）。
      *
@@ -29,8 +33,18 @@ interface Converter {
      */
     fun segments(reading: String, context: String): List<Segment>
 
+    /** 右文脈付きの文節分割。対応していない実装は従来どおり [segments] へ委譲する。 */
+    fun segments(reading: String, context: String, rightContext: String): List<Segment> =
+        segments(reading, context)
+
     /** 読み 1 語分の表記候補（区切りを手動で変えたときの引き直しに使う）。 */
     fun candidatesFor(reading: String): List<String>
+
+    /**
+     * 手動選択した表記をユーザー辞書へ自動登録してよいか。
+     * システム辞書や英単語辞書に既存の一般語は false を返し、同音異義語の強制固定を防ぐ。
+     */
+    fun shouldAutoLearnUserWord(reading: String, surface: String): Boolean = true
 
     /**
      * 確定した内容から「薄い層」をオンライン更新する。

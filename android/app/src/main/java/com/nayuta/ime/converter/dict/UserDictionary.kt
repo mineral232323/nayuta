@@ -98,6 +98,32 @@ class UserDictionary private constructor(
         persist()
     }
 
+    /**
+     * アップグレード時に 1 回だけ条件に合うエントリを整理する。
+     * 過去に誤って自動登録されたシステム辞書内の一般語（同音異義語）だけを除き、
+     * 未知語・固有名詞などの独自登録は残す用途に使う。
+     */
+    fun pruneOnceIf(flagKey: String, shouldRemove: (String, String) -> Boolean): Int {
+        if (prefs.getBoolean(flagKey, false)) return 0
+        var removed = 0
+        val iter = cache.entries.iterator()
+        while (iter.hasNext()) {
+            val (reading, surfaces) = iter.next()
+            val surfIter = surfaces.iterator()
+            while (surfIter.hasNext()) {
+                val s = surfIter.next()
+                if (shouldRemove(reading, s)) {
+                    surfIter.remove()
+                    removed++
+                }
+            }
+            if (surfaces.isEmpty()) iter.remove()
+        }
+        prefs.edit().putBoolean(flagKey, true).apply()
+        if (removed > 0) persist()
+        return removed
+    }
+
     private fun persist() {
         val sb = StringBuilder()
         for ((reading, surfaces) in cache) {

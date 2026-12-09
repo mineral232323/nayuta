@@ -10,6 +10,27 @@
 
     [CLS] 確定済み文脈（末尾最大 32 文字） [SEP] s_0 ... s_{W-1} [SEP]
 
+Phase B（既定はすべて従来挙動）:
+
+- 文途中の ``</s>`` 制御（``mid_no_sep``）と右文脈（``right_ctx``）: 文を
+  「左文脈 / 対象 / 右文脈」に分けて入れられるようにする
+- 前後文脈 3 分割拡張（``augment_context_slice``）と CMLM 可変マスク
+  （``augment_cmlm_masks``・マスク率 15〜80%）
+- スパン単位 ReadingSpanEmb（``use_reading_emb``。``read_ids`` / ``read_mask`` を
+  追加入力に取る。ONNX は 6 入力 → 8 入力になる）
+- 対照マージン損失（``refiner_losses(margin_weight=..., margin=...)``）
+
+Phase C（多分割パス比較。既定はすべて従来挙動）:
+
+- 経路スコア用の ``PathHead``（``use_path_head``）。``[CLS]`` 表現と有効スパン平均を
+  結合して経路 1 本につき 1 スカラー ``path_logits`` を出す。最終層はゼロ初期化
+  するので、学習ステップ 0 では ``path_logits = 0``（= 従来の融合式と一致）
+- 学習可能な融合重み ``log_path_w_cost`` / ``log_path_w_head`` / ``log_path_w_err`` /
+  ``log_path_w_cand``（``path_w_*`` プロパティは ``torch.exp``）
+- ``forward_with_path`` は ``(err_logits, cand_logits, path_logits)`` の 3 値を返す
+  （``forward`` は従来どおり 2 値なので後方互換）
+- 経路の融合スコアは :func:`fuse_path_scores` に閉じる（学習・評価で共用）
+
 設計書は ``docs/surface-refiner.md``。学習・評価・書き出しは
 ``train/train_surface_refiner.py`` / ``train/eval_surface_refiner.py`` /
 ``train/export_refiner_onnx.py`` から使う。
@@ -39,6 +60,12 @@ from train.surface_reranker import (
 
 # 文脈の最大文字数（設計書 §2.1。ONNX メタデータにも保存する）
 REFINER_MAX_CTX = 32
+# 文末とみなす文字（``mid_no_sep`` のときに ``[SEP]`` を戻す判定に使う）
+SENT_END_CHARS = frozenset("。！？!?…\n」』）】")
+# 読み（``span_reads``）の最大トークン数（スパンあたり）
+MAX_READ_LEN = 16
+# 右文脈（``right_ctx``）の最大トークン数。左文脈と違い **先頭** を残す
+REFINER_MAX_RIGHT_CTX = 16
 # 候補の本数と 1 候補あたりの文字数（scorer.onnx の cand 軸と同一）
 MAX_K = 8
 MAX_CAND_LEN = 12
@@ -208,12 +235,33 @@ def load_refiner_vocab(
     return RefinerVocab(src)
 
 
+def encode_right_ctx(
+    vocab: RefinerVocabLike, right_ctx: str, max_right_ctx: int = REFINER_MAX_RIGHT_CTX
+) -> List[int]:
+    """右文脈を **先頭** ``max_right_ctx`` トークンぶんだけ符号化する。
+
+    左文脈（``encode_ctx``）は末尾を残すが、右文脈は文の続きなので先頭を残す。
+    サブワード語彙では端切れを避けるため、文字側で多めに切ってからトークンで切り直す。
+    """
+    if not right_ctx or max_right_ctx <= 0:
+        return []
+    if getattr(vocab, "is_subword", False):
+        head = right_ctx[: max(2 * max_right_ctx, max_right_ctx)]
+        return list(vocab.encode(head)[:max_right_ctx])
+    return list(vocab.encode(right_ctx)[:max_right_ctx])
+
+
 def encode_refiner_input(
     vocab: RefinerVocabLike,
     ctx: str,
     seg_surfaces: Sequence[str],
     mask_span_idx: Optional[int] = None,
     max_ctx: int = REFINER_MAX_CTX,
+    *,
+    mask_spans: Optional[Sequence[int]] = None,
+    right_ctx: str = "",
+    max_right_ctx: int = REFINER_MAX_RIGHT_CTX,
+    mid_no_sep: bool = False,
 ) -> Tuple[List[int], List[int], List[int]]:
     """1 文の入力を組み立て ``(input_ids, starts, ends)`` を返す。
 
@@ -224,18 +272,43 @@ def encode_refiner_input(
     ``[MASK]`` を長さ 1 に統一するのは、誤表記の文字長（例: ``同機`` 2 文字 vs
     ``動機`` 2 文字など）がリークするのを防ぐため（設計書 §2.3）。
 
+    Phase B の拡張（すべて既定値は従来挙動）:
+
+    - ``mask_spans``: 複数文節をまとめて ``[MASK]`` 化する（CMLM ビュー）。
+      指定時は ``mask_span_idx`` より優先する。``starts`` / ``ends`` は常に
+      対象スパン列（マスクした文節も長さ 1 の区間として）を指す。
+    - ``right_ctx``: 表記列の後ろに置く右文脈（文の続き）。先頭 ``max_right_ctx``
+      トークンだけを使う。
+    - ``mid_no_sep``: 文途中の左文脈のとき ``[SEP]`` を挟まず直結する
+      （``</s>`` を文途中に置かず、事前学習の BOS/EOS の使い方に寄せる）。
+      左文脈が空、または左文脈が文末文字で終わる場合は ``[SEP]`` を残す。
+      右文脈側も同じ規則で ``[SEP]`` を挟むか決める。
+
     Returns:
         ``input_ids``: 長さ ``L`` の id 列。``starts`` / ``ends``: 各文節の
         半開区間 ``[starts[w], ends[w])``（``1 <= starts[w] < ends[w] <= L-1``）。
     """
+    # マスク対象の文節集合（``mask_spans`` があればそちらを優先する）
+    if mask_spans is not None:
+        mask_set = {int(w) for w in mask_spans}
+    elif mask_span_idx is not None:
+        mask_set = {int(mask_span_idx)}
+    else:
+        mask_set = set()
+
     # char 語彙は末尾 max_ctx 文字、サブワード語彙は末尾 max_ctx トークンに切り詰める
-    ctx_ids = vocab.encode_ctx(ctx, max_ctx) if ctx else []
-    seq: List[int] = [vocab.cls] + list(ctx_ids) + [vocab.sep]
+    left_ids = vocab.encode_ctx(ctx, max_ctx) if ctx else []
+    seq: List[int] = [vocab.cls] + list(left_ids)
+    left_tail = ctx.rstrip()
+    left_is_sent_end = bool(left_tail) and left_tail[-1] in SENT_END_CHARS
+    if (not mid_no_sep) or (not left_ids) or left_is_sent_end:
+        seq.append(vocab.sep)
+
     starts: List[int] = []
     ends: List[int] = []
     for w, surf in enumerate(seg_surfaces):
         starts.append(len(seq))
-        if mask_span_idx is not None and w == mask_span_idx:
+        if w in mask_set:
             seq.append(vocab.mask)
         else:
             ids = vocab.encode(surf or "")
@@ -244,8 +317,43 @@ def encode_refiner_input(
                 ids = [vocab.unk]
             seq.extend(ids)
         ends.append(len(seq))
+
+    if right_ctx:
+        right_ids = encode_right_ctx(vocab, right_ctx, max_right_ctx)
+        right_head = right_ctx.lstrip()
+        if (not mid_no_sep) or (bool(right_head) and right_head[0] in SENT_END_CHARS):
+            seq.append(vocab.sep)
+        seq.extend(right_ids)
     seq.append(vocab.sep)
     return seq, starts, ends
+
+
+def encode_span_reads(
+    vocab: RefinerVocabLike,
+    span_reads: Optional[Sequence[str]],
+    max_read_len: int = MAX_READ_LEN,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """各文節の読みを ``(read_ids (W, R), read_mask (W, R))`` にする。
+
+    ``span_reads`` が ``None`` のときは ``W=0`` の空配列を返す（読み埋め込みを
+    使わないサンプル）。``""`` の要素はパディング扱い（マスク 0）にする。
+    """
+    R = int(max_read_len)
+    if span_reads is None:
+        return (
+            np.zeros((0, R), dtype=np.int64),
+            np.zeros((0, R), dtype=np.int64),
+        )
+    W = len(span_reads)
+    read_ids = np.zeros((W, R), dtype=np.int64)
+    read_mask = np.zeros((W, R), dtype=np.int64)
+    for w, read in enumerate(span_reads):
+        ids = list(vocab.encode(read or ""))[:R]
+        if not ids:
+            continue
+        read_ids[w, : len(ids)] = ids
+        read_mask[w, : len(ids)] = 1
+    return read_ids, read_mask
 
 
 def encode_candidates(
@@ -302,10 +410,25 @@ class RefinerSample:
     mask_span: Optional[int] = None
     read: str = ""
     gold: str = ""
+    # Phase B: 文節ごとの読み（読み埋め込み用・``max_read_len`` で切る）
+    span_reads: Optional[List[str]] = None
+    # Phase B: 右文脈（表記列の後ろに続く文。先頭 ``max_right_ctx`` トークンを使う）
+    right_ctx: str = ""
+    # Phase B: CMLM ビューでまとめて ``[MASK]`` 化する文節 index（``mask_span`` より優先）
+    mask_spans: Optional[List[int]] = None
 
     @property
     def num_spans(self) -> int:
         return len(self.surfaces)
+
+    @property
+    def mask_span_indices(self) -> List[int]:
+        """実際に ``[MASK]`` 化する文節 index の列（``mask_spans`` 優先・後方互換）。"""
+        if self.mask_spans:
+            return [int(w) for w in self.mask_spans]
+        if self.mask_span is not None:
+            return [int(self.mask_span)]
+        return []
 
 
 def valid_cand_indices(sample: RefinerSample, w: int, max_k: int = MAX_K) -> List[int]:
@@ -331,6 +454,7 @@ def segments_to_sample(
     is_err: List[int] = []
     sup_err: List[bool] = []
     sup_cand: List[bool] = []
+    span_reads: List[str] = []
     for w, seg in enumerate(segments):
         surfaces.append(str(seg["pred"]))
         cands.append([str(c) for c in seg["cands"]])
@@ -341,6 +465,8 @@ def segments_to_sample(
         is_err.append(int(seg["is_err"]))
         sup_err.append(bool(seg["supervise_err"]))
         sup_cand.append(bool(seg["supervise_cand"]))
+        # 読み（CMLM / 読み埋め込み用）。無いレコードでも空文字で埋めて W を揃える
+        span_reads.append(str(seg.get("read", "") or ""))
     return RefinerSample(
         ctx=ctx,
         surfaces=surfaces,
@@ -353,6 +479,7 @@ def segments_to_sample(
         supervise_cand=sup_cand,
         read=read,
         gold=gold,
+        span_reads=span_reads,
     )
 
 
@@ -363,14 +490,32 @@ def encode_sample(
     max_ctx: int = REFINER_MAX_CTX,
     max_k: int = MAX_K,
     max_cand_len: int = MAX_CAND_LEN,
+    right_ctx: Optional[str] = None,
+    max_right_ctx: int = REFINER_MAX_RIGHT_CTX,
+    mid_no_sep: bool = False,
+    max_read_len: int = MAX_READ_LEN,
 ) -> Dict[str, np.ndarray]:
-    """1 文分のサンプルをテンソル化前の dict にする（``(W, ...)`` 形状）。"""
+    """1 文分のサンプルをテンソル化前の dict にする（``(W, ...)`` 形状）。
+
+    ``right_ctx`` を省略すると ``sample.right_ctx`` を使う（``""`` なら右文脈なし）。
+    ``read_ids`` / ``read_mask`` は ``sample.span_reads`` から作り、
+    ``span_reads`` が ``None`` のときは ``(0, max_read_len)`` の空配列になる。
+    """
     input_ids, starts, ends = encode_refiner_input(
-        vocab, sample.ctx, sample.surfaces, mask_span_idx=sample.mask_span, max_ctx=max_ctx
+        vocab,
+        sample.ctx,
+        sample.surfaces,
+        mask_span_idx=sample.mask_span,
+        max_ctx=max_ctx,
+        mask_spans=sample.mask_spans,
+        right_ctx=sample.right_ctx if right_ctx is None else right_ctx,
+        max_right_ctx=max_right_ctx,
+        mid_no_sep=mid_no_sep,
     )
     cand_ids, cand_mask, valid = encode_candidates(
         vocab, sample.cands, max_k=max_k, max_cand_len=max_cand_len
     )
+    read_ids, read_mask = encode_span_reads(vocab, sample.span_reads, max_read_len=max_read_len)
     W = sample.num_spans
     s1 = np.zeros((W, max_k), dtype=np.float32)
     src = np.asarray(sample.s1_scores, dtype=np.float32)
@@ -385,6 +530,8 @@ def encode_sample(
         "cand_ids": cand_ids,
         "cand_mask": cand_mask,
         "valid_cand_mask": valid,
+        "read_ids": read_ids,
+        "read_mask": read_mask,
         "s1_scores": s1,
         "err_labels": np.asarray(sample.is_err, dtype=np.float32),
         "err_weight": np.asarray([1.0 if s else 0.0 for s in sample.supervise_err], dtype=np.float32),
@@ -406,20 +553,36 @@ def collate_samples(
     max_ctx: int = REFINER_MAX_CTX,
     max_k: int = MAX_K,
     max_cand_len: int = MAX_CAND_LEN,
+    right_ctx: Optional[str] = None,
+    max_right_ctx: int = REFINER_MAX_RIGHT_CTX,
+    mid_no_sep: bool = False,
+    max_read_len: int = MAX_READ_LEN,
 ) -> Dict[str, torch.Tensor]:
     """複数文をパディングして 1 バッチの Tensor dict にする。
 
     戻り値のキーは :func:`encode_sample` と同じに ``span_mask``（``W`` 方向の有効
     マスク）を加えたもの。``starts`` / ``ends`` のパディングは 0 で埋めるが、
     ``span_mask`` で損失・指標から除外するので値そのものは使われない。
+    ``read_ids`` / ``read_mask`` は ``(B, W, max_read_len)`` で 0 埋めする。
     """
     encoded = [
-        encode_sample(vocab, s, max_ctx=max_ctx, max_k=max_k, max_cand_len=max_cand_len)
+        encode_sample(
+            vocab,
+            s,
+            max_ctx=max_ctx,
+            max_k=max_k,
+            max_cand_len=max_cand_len,
+            right_ctx=right_ctx,
+            max_right_ctx=max_right_ctx,
+            mid_no_sep=mid_no_sep,
+            max_read_len=max_read_len,
+        )
         for s in samples
     ]
     B = len(encoded)
     L = max((len(e["input_ids"]) for e in encoded), default=1)
     W = max((len(e["starts"]) for e in encoded), default=1)
+    R = int(max_read_len)
 
     input_ids = np.full((B, L), vocab.pad, dtype=np.int64)
     attention_mask = np.zeros((B, L), dtype=np.int64)
@@ -428,6 +591,8 @@ def collate_samples(
     cand_ids = np.full((B, W, max_k, max_cand_len), vocab.pad, dtype=np.int64)
     cand_mask = np.zeros((B, W, max_k, max_cand_len), dtype=np.int64)
     valid = np.zeros((B, W, max_k), dtype=np.int64)
+    read_ids = np.zeros((B, W, R), dtype=np.int64)
+    read_mask = np.zeros((B, W, R), dtype=np.int64)
     s1 = np.zeros((B, W, max_k), dtype=np.float32)
     err_labels = np.zeros((B, W), dtype=np.float32)
     err_weight = np.zeros((B, W), dtype=np.float32)
@@ -445,6 +610,10 @@ def collate_samples(
         cand_ids[b, :w] = e["cand_ids"]
         cand_mask[b, :w] = e["cand_mask"]
         valid[b, :w] = e["valid_cand_mask"]
+        nr = min(len(e["read_ids"]), W, R)
+        if nr:
+            read_ids[b, :nr, :] = e["read_ids"][:nr]
+            read_mask[b, :nr, :] = e["read_mask"][:nr]
         s1[b, :w] = e["s1_scores"]
         err_labels[b, :w] = e["err_labels"]
         err_weight[b, :w] = e["err_weight"]
@@ -463,6 +632,8 @@ def collate_samples(
         "cand_ids": t(cand_ids),
         "cand_mask": t(cand_mask),
         "valid_cand_mask": t(valid),
+        "read_ids": t(read_ids),
+        "read_mask": t(read_mask),
         "s1_scores": t(s1, torch.float32),
         "err_labels": t(err_labels, torch.float32),
         "err_weight": t(err_weight, torch.float32),
@@ -566,6 +737,123 @@ def augment_mask(
     return w
 
 
+def gold_surface(sample: RefinerSample, w: int) -> str:
+    """文節 ``w`` の正解表記（``gold_idx`` が無効なら現在の表記）を返す。"""
+    g = int(sample.gold_idx[w]) if w < len(sample.gold_idx) else -1
+    if 0 <= g < len(sample.cands[w]):
+        return sample.cands[w][g]
+    return sample.surfaces[w]
+
+
+def augment_context_slice(
+    sample: RefinerSample,
+    rng: random.Random,
+    *,
+    p_slice: float = 0.40,
+    p_drop_left: float = 0.25,
+    p_keep_right: float = 0.25,
+    min_spans: int = 4,
+) -> bool:
+    """文を文節境界で 3 分割し、真ん中だけを対象にした学習ビューを作る（Phase B）。
+
+    長い文をそのまま入れると「左文脈なし・右文脈なし」の形しか学べないので、
+    文を ``[0, a)``（左文脈）/ ``[a, b)``（対象）/ ``[b, W)``（右文脈）に切り、
+    対象区間だけを 1 サンプルとして扱う。左文脈は正解表記を連結して ``ctx`` の
+    末尾に足す（誤り表記を文脈に入れると文脈側から誤りが漏れるため正解を使う）。
+    ``p_drop_left`` で左文脈を落とし（文頭）、``p_keep_right`` で右文脈を残す。
+    これにより「文頭/文途中 × 右文脈あり/なし」の 4 通りが自然に混ざる。
+
+    対象区間は **複数候補を持つ文節を 1 つ以上含む** ように選ぶ（候補再採点の
+    教師が消えると学習信号が無くなるため）。``sample`` は破壊的に更新される。
+
+    Returns:
+        適用したら ``True``（``num_spans < min_spans`` や確率で外れたら ``False``）。
+    """
+    W = sample.num_spans
+    if W < max(int(min_spans), 3):
+        return False
+    if rng.random() >= float(p_slice):
+        return False
+
+    # (a, b) の候補列挙（b - a >= 2 かつ複数候補スパンを 1 つ以上含む）
+    choices: List[Tuple[int, int]] = []
+    for a in range(0, W - 1):
+        for b in range(a + 2, W + 1):
+            if any(len(valid_cand_indices(sample, w)) >= 2 for w in range(a, b)):
+                choices.append((a, b))
+    if not choices:
+        return False
+    a, b = rng.choice(choices)
+
+    # 左文脈は正解表記を連結する（末尾に足す = 直前の文脈になる）
+    left_text = "".join(gold_surface(sample, w) for w in range(0, a))
+    right_text = "".join(gold_surface(sample, w) for w in range(b, W))
+
+    src_s1 = np.asarray(sample.s1_scores, dtype=np.float32)
+    sample.surfaces = list(sample.surfaces[a:b])
+    sample.cands = [list(c) for c in sample.cands[a:b]]
+    sample.s1_scores = src_s1[a:b].copy()
+    sample.pred_idx = list(sample.pred_idx[a:b])
+    sample.gold_idx = list(sample.gold_idx[a:b])
+    sample.is_err = list(sample.is_err[a:b])
+    sample.supervise_err = list(sample.supervise_err[a:b])
+    sample.supervise_cand = list(sample.supervise_cand[a:b])
+    if sample.span_reads:
+        sample.span_reads = [str(x) for x in sample.span_reads[a:b]]
+    # 文節 index が変わるのでマスク指定は必ず捨てる
+    sample.mask_span = None
+    sample.mask_spans = None
+    # 読み・正解文は対象区間に合わせる（``span_reads`` が無ければ元のまま残す）
+    sample.gold = "".join(gold_surface(sample, w) for w in range(sample.num_spans))
+    if sample.span_reads:
+        sample.read = "".join(sample.span_reads)
+
+    sample.ctx = (sample.ctx or "") + left_text
+    if rng.random() < float(p_drop_left):
+        sample.ctx = ""
+    sample.right_ctx = right_text if rng.random() < float(p_keep_right) else ""
+    return True
+
+
+def augment_cmlm_masks(
+    sample: RefinerSample,
+    rng: random.Random,
+    *,
+    p_cmlm: float = 0.60,
+    min_ratio: float = 0.15,
+    max_ratio: float = 0.80,
+    max_k: int = MAX_K,
+) -> List[int]:
+    """CMLM ビュー（可変マスク率 15〜80%）を適用し、マスクした文節 index を返す。
+
+    複数候補を持つ文節群から ``Uniform(min_ratio, max_ratio)`` の割合をランダムに
+    選んで ``sample.mask_spans`` に設定し、選ばれた文節は ``supervise_err = False``
+    にする（``[MASK]`` は推論時の問い合わせトークンなので真偽ラベルを持たない）。
+    ``span_dropout >= 1.0`` の :meth:`SurfaceRefiner.forward` は ``<mask>`` を含む
+    スパンの ``h_mask`` だけを残すので、複数マスクでも問い合わせ表現がそのまま
+    使われる（``cand_loss`` だけを計算させる）。
+
+    Returns:
+        マスクした文節 index（昇順）。適用しなかった場合は ``[]``。
+    """
+    multi = [
+        w for w in range(sample.num_spans) if len(valid_cand_indices(sample, w, max_k)) >= 2
+    ]
+    if not multi:
+        return []
+    if rng.random() >= float(p_cmlm):
+        return []
+    ratio = rng.uniform(float(min_ratio), float(max_ratio))
+    k = int(round(ratio * len(multi)))
+    k = max(1, min(len(multi), k))
+    chosen = sorted(rng.sample(multi, k))
+    sample.mask_spans = chosen
+    sample.mask_span = None
+    for w in chosen:
+        sample.supervise_err[w] = False
+    return chosen
+
+
 def deterministic_mask_sample(
     sample: RefinerSample, max_k: int = MAX_K
 ) -> Optional[RefinerSample]:
@@ -623,6 +911,9 @@ class SurfaceRefiner(nn.Module):
         span_dropout: float = 0.0,
         mask_token_id: int = 4,
         cand_emb_norm: bool = False,
+        use_reading_emb: bool = False,
+        max_read_len: int = MAX_READ_LEN,
+        use_path_head: bool = False,
     ):
         super().__init__()
         self.encoder = encoder
@@ -632,6 +923,10 @@ class SurfaceRefiner(nn.Module):
         self.span_dropout = float(span_dropout)
         # Mask-Predict の問い合わせトークン id（span_dropout=1.0 のとき h_mask を残す判定に使う）
         self.mask_token_id = int(mask_token_id)
+        # 読み埋め込み（スパン単位 ReadingSpanEmb）を使うか。False ならパラメータを作らない
+        # ので、既存チェックポイントの state_dict と完全に互換のまま。
+        self.use_reading_emb = bool(use_reading_emb)
+        self.max_read_len = int(max_read_len)
         # 候補埋め込みのスケールを h_ctx と揃える（ModernBERT の tok_embeddings は norm≈0.28 で
         # そのままだと cand_head([hs, c, hs*c]) で hs が c を ~70 倍圧倒してしまう）
         self.cand_emb_norm: Optional[nn.LayerNorm] = (
@@ -666,9 +961,73 @@ class SurfaceRefiner(nn.Module):
             torch.tensor(float(np.log(max(init_gamma, 1e-6))), dtype=torch.float32)
         )
 
+        # (3) スパン単位 ReadingSpanEmb: 読み（かな）の埋め込みをプーリングして
+        # h_ctx に加算する。位置埋め込み・ゲート・射影はすべてゼロ初期化するので、
+        # 学習開始直後の出力はベースラインと厳密に一致する（後方互換）。
+        if self.use_reading_emb:
+            self.read_pos_emb = nn.Embedding(self.max_read_len, self.hidden)
+            nn.init.zeros_(self.read_pos_emb.weight)
+            self.read_pos_gate = nn.Embedding(self.max_read_len, 1)
+            nn.init.zeros_(self.read_pos_gate.weight)
+            self.read_proj = nn.Linear(self.hidden, self.hidden)
+            nn.init.zeros_(self.read_proj.weight)
+            nn.init.zeros_(self.read_proj.bias)
+
+        # (4) 経路スコアヘッド（Phase C）: [CLS] 表現と有効スパン平均から経路 1 本の
+        # 良し悪しを 1 スカラーで出す。``use_path_head=False``（既定）ならパラメータを
+        # 作らないので、既存チェックポイントの state_dict と完全に互換のまま。
+        self.use_path_head = bool(use_path_head)
+        if self.use_path_head:
+            self.path_head = nn.Sequential(
+                nn.Linear(2 * self.hidden, self.hidden),
+                nn.GELU(),
+                nn.Dropout(dropout),
+                nn.Linear(self.hidden, 1),
+            )
+            # 最終層をゼロ初期化するので、学習ステップ 0 では path_logits = 0 になる
+            # （= 従来の Cost-Fused 融合式と厳密に一致し、そこから差分だけを学ぶ）。
+            nn.init.zeros_(self.path_head[3].weight)
+            nn.init.zeros_(self.path_head[3].bias)
+            # 融合重みは log 空間で持ち、exp で正値にする（初期値 cost=1.0 / head=1.0 /
+            # err=0.5 / cand=0.5。『経路スコアの形』を学習で微調整できるようにする）。
+            self.log_path_w_cost = nn.Parameter(
+                torch.tensor(float(np.log(1.0)), dtype=torch.float32)
+            )
+            self.log_path_w_head = nn.Parameter(
+                torch.tensor(float(np.log(1.0)), dtype=torch.float32)
+            )
+            self.log_path_w_err = nn.Parameter(
+                torch.tensor(float(np.log(0.5)), dtype=torch.float32)
+            )
+            self.log_path_w_cand = nn.Parameter(
+                torch.tensor(float(np.log(0.5)), dtype=torch.float32)
+            )
+
     @property
     def gamma_cand(self) -> torch.Tensor:
         return torch.exp(self.log_gamma_cand)
+
+    # -- 経路融合重み（``use_path_head=True`` のときだけ実体がある） -----------
+
+    @property
+    def path_w_cost(self) -> torch.Tensor:
+        """``base_cost`` 項の重み（``exp(log_path_w_cost)``、初期値 1.0）。"""
+        return torch.exp(self.log_path_w_cost)
+
+    @property
+    def path_w_head(self) -> torch.Tensor:
+        """``path_logits`` 項の重み（初期値 1.0）。"""
+        return torch.exp(self.log_path_w_head)
+
+    @property
+    def path_w_err(self) -> torch.Tensor:
+        """スパン誤り確率項の重み（初期値 0.5）。"""
+        return torch.exp(self.log_path_w_err)
+
+    @property
+    def path_w_cand(self) -> torch.Tensor:
+        """スパン候補対数確率項の重み（初期値 0.5）。"""
+        return torch.exp(self.log_path_w_cand)
 
     # -- プーリング ---------------------------------------------------------
 
@@ -726,9 +1085,32 @@ class SurfaceRefiner(nn.Module):
             return self.cand_emb_norm(pooled)
         return pooled
 
+    def read_embed(self, read_ids: torch.Tensor, read_mask: torch.Tensor) -> torch.Tensor:
+        """``(B, W, R)`` の読み id からスパン単位の読み埋め込み ``(B, W, D)`` を作る。
+
+        ``cand_embed`` と同じく位置埋め込みと位置重み（``sigmoid``）で非可換に
+        プーリングする（``しゅうこう`` と ``こうしゅう`` を区別する）。
+        ``cand_emb_norm`` が有効なら同じ LayerNorm を通し、``h_ctx`` とスケールを揃える。
+        パディング位置だけのスパンはマスク和が 0 になるので ``clamp(min=1.0)`` で
+        ゼロベクトルになる（``read_proj`` はゼロ初期化なので出力に影響しない）。
+        """
+        re = self.emb(read_ids)
+        m = read_mask.unsqueeze(-1).to(re.dtype)
+        R = read_ids.shape[-1]
+        pos = torch.arange(R, device=read_ids.device)
+        re = re + self.read_pos_emb(pos).to(re.dtype)
+        w = torch.sigmoid(self.read_pos_gate(pos).to(re.dtype)).view(
+            *([1] * (re.dim() - 2)), R, 1
+        )
+        m = m * w
+        pooled = (re * m).sum(-2) / m.sum(-2).clamp(min=1.0)
+        if self.cand_emb_norm is not None:
+            return self.cand_emb_norm(pooled)
+        return pooled
+
     # -- forward ------------------------------------------------------------
 
-    def forward(
+    def _encode_and_score(
         self,
         input_ids: torch.Tensor,
         attention_mask: torch.Tensor,
@@ -736,8 +1118,14 @@ class SurfaceRefiner(nn.Module):
         ends: torch.Tensor,
         cand_ids: torch.Tensor,
         cand_mask: torch.Tensor,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """``(err_logits (B, W), cand_logits (B, W, K))`` を返す。"""
+        read_ids: Optional[torch.Tensor] = None,
+        read_mask: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """``(err_logits, cand_logits, hidden)`` を返す（forward 系の共通本体）。
+
+        ``hidden`` を返すのは Phase C の ``forward_with_path`` が ``[CLS]`` 表現と
+        有効スパン平均を使うため。``forward`` は 2 値だけ返して後方互換を保つ。
+        """
         hidden = self.encoder(
             input_ids=input_ids, attention_mask=attention_mask
         ).last_hidden_state
@@ -767,9 +1155,11 @@ class SurfaceRefiner(nn.Module):
             h_span_ctx = h_span * drop_mask
         else:
             h_span_ctx = h_span
-        h_ctx = self.cand_norm(
-            F.gelu(self.cand_proj(torch.cat([h_left, h_right, h_span_ctx], dim=-1)))
-        )  # (B, W, D)
+        h_ctx = F.gelu(self.cand_proj(torch.cat([h_left, h_right, h_span_ctx], dim=-1)))
+        # スパン単位の読み埋め込みを加算してから LayerNorm する（read_proj はゼロ初期化）
+        if self.use_reading_emb and read_ids is not None and read_mask is not None:
+            h_ctx = h_ctx + self.read_proj(self.read_embed(read_ids, read_mask))
+        h_ctx = self.cand_norm(h_ctx)  # (B, W, D)
         c = self.cand_embed(cand_ids, cand_mask)  # (B, W, K, D)
         K = cand_ids.shape[2]
         # 有効候補が 1 件も無いスロットは -1e4 で潰す（bool の Where は使わない）
@@ -780,19 +1170,7 @@ class SurfaceRefiner(nn.Module):
         # べき等マスク（複数回マスクしても -1e4 が加算重複しない。bool の Where は使わない）
         vm = valid.squeeze(-1)
         cand_logits = cand_logits * vm + (1.0 - vm) * INVALID_LOGIT
-        return err_logits, cand_logits
-
-
-class InferenceRefiner(nn.Module):
-    """ONNX 書き出し用の薄いラッパー（入出力契約を固定する）。
-
-    ``(input_ids, attention_mask, starts, ends, cand_ids, cand_mask) ->
-    (err_logits, cand_logits)`` をそのまま :class:`SurfaceRefiner` に委譲する。
-    """
-
-    def __init__(self, refiner: SurfaceRefiner):
-        super().__init__()
-        self.refiner = refiner
+        return err_logits, cand_logits, hidden
 
     def forward(
         self,
@@ -802,8 +1180,155 @@ class InferenceRefiner(nn.Module):
         ends: torch.Tensor,
         cand_ids: torch.Tensor,
         cand_mask: torch.Tensor,
+        read_ids: Optional[torch.Tensor] = None,
+        read_mask: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        return self.refiner(input_ids, attention_mask, starts, ends, cand_ids, cand_mask)
+        """``(err_logits (B, W), cand_logits (B, W, K))`` を返す。
+
+        ``use_reading_emb=True`` のときだけ ``read_ids`` / ``read_mask``
+        （``(B, W, R)``）を使う。``None`` を渡した場合は読み埋め込みを足さない
+        （学習の無効化や後方互換のための逃げ道）。
+
+        戻り値は従来どおり 2 値に固定する（既存の学習・評価・ONNX 書き出しの
+        契約を壊さないため）。経路スコアも要るときは ``forward_with_path`` を使う。
+        """
+        err_logits, cand_logits, _hidden = self._encode_and_score(
+            input_ids, attention_mask, starts, ends, cand_ids, cand_mask, read_ids, read_mask
+        )
+        return err_logits, cand_logits
+
+    def forward_with_path(
+        self,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor,
+        starts: torch.Tensor,
+        ends: torch.Tensor,
+        cand_ids: torch.Tensor,
+        cand_mask: torch.Tensor,
+        read_ids: Optional[torch.Tensor] = None,
+        read_mask: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """``(err_logits (B, W), cand_logits (B, W, K), path_logits (B,))`` を返す。
+
+        ``path_logits`` は経路 1 本（= 1 サンプル）の良し悪しを表す 1 スカラー。
+
+        - 有効スパン（``cand_mask`` に 1 文字でも入っているスパン）だけで
+          ``h_span`` を平均し、``[CLS]`` 表現 ``hidden[:, 0, :]`` と結合して
+          ``path_head`` に通す。パディングスパンは平均に入らないので、
+          バッチ内の他サンプルのスパン数に汚染されない
+        - ``use_path_head=False`` のモデルでは ``zeros((B,))`` を返す（呼び出し側を
+          分岐させないための互換パス）
+
+        opset 17 の制約に合わせ、bool の ``Where`` は使わず比較結果を
+        ``.to(dtype)`` した積和だけで書く。
+        """
+        err_logits, cand_logits, hidden = self._encode_and_score(
+            input_ids, attention_mask, starts, ends, cand_ids, cand_mask, read_ids, read_mask
+        )
+        if not self.use_path_head:
+            return err_logits, cand_logits, hidden.new_zeros((hidden.shape[0],))
+
+        # 有効スパン判定（bool の Where を使わないので float マスクの積和で平均する）
+        span_valid = (cand_mask.sum(dim=(-1, -2)) > 0).to(hidden.dtype)  # (B, W)
+        h_span = self.pool_spans(hidden, starts, ends)  # (B, W, D)
+        denom = span_valid.sum(dim=-1).clamp(min=1.0).unsqueeze(-1)  # (B, 1)
+        h_mean = (h_span * span_valid.unsqueeze(-1)).sum(dim=1) / denom  # (B, D)
+        h_cls = hidden[:, 0, :]  # (B, D)
+        path_logits = self.path_head(torch.cat([h_cls, h_mean], dim=-1)).squeeze(-1)  # (B,)
+        return err_logits, cand_logits, path_logits
+
+
+class InferenceRefiner(nn.Module):
+    """ONNX 書き出し用の薄いラッパー（入出力契約を固定する）。
+
+    ``(input_ids, attention_mask, starts, ends, cand_ids, cand_mask) ->
+    (err_logits, cand_logits)`` をそのまま :class:`SurfaceRefiner` に委譲する。
+
+    ``use_reading_emb=True`` のモデルでは末尾に ``read_ids`` / ``read_mask`` を
+    足した 8 引数で呼ぶ（:class:`InferenceRefinerWithRead` と同じ）。既定は
+    ラッパー先の ``refiner.use_reading_emb`` に従うので、従来どおり
+    ``InferenceRefiner(model)`` の 6 引数のままで後方互換。
+
+    ``use_path_head=True`` のモデル（Phase C）では ``path_logits`` を足した
+    **3 出力**を返す。2 出力の既存モデルはそのまま 2 出力なので、既存の
+    書き出し・テストの契約は変わらない。
+    """
+
+    def __init__(self, refiner: SurfaceRefiner, use_reading_emb: Optional[bool] = None):
+        super().__init__()
+        self.refiner = refiner
+        self.use_reading_emb = (
+            bool(getattr(refiner, "use_reading_emb", False))
+            if use_reading_emb is None
+            else bool(use_reading_emb)
+        )
+        # 経路スコアヘッドの有無（3 出力にするかどうかの判定に使う）
+        self.use_path_head = bool(getattr(refiner, "use_path_head", False))
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor,
+        starts: torch.Tensor,
+        ends: torch.Tensor,
+        cand_ids: torch.Tensor,
+        cand_mask: torch.Tensor,
+        read_ids: Optional[torch.Tensor] = None,
+        read_mask: Optional[torch.Tensor] = None,
+    ) -> Union[Tuple[torch.Tensor, torch.Tensor], Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+        args: Tuple[torch.Tensor, ...] = (
+            (input_ids, attention_mask, starts, ends, cand_ids, cand_mask, read_ids, read_mask)
+            if self.use_reading_emb
+            else (input_ids, attention_mask, starts, ends, cand_ids, cand_mask)
+        )
+        if self.use_path_head:
+            return self.refiner.forward_with_path(*args)  # type: ignore[arg-type]
+        return self.refiner(*args)  # type: ignore[arg-type]
+
+
+class InferenceRefinerWithRead(InferenceRefiner):
+    """読み埋め込み付きモデル専用の 8 入力ラッパー（ONNX の入力を固定する）。
+
+    ONNX では入力名と個数を固定したいので、``read_ids`` / ``read_mask`` を
+    必須引数として明示する。opset 17 の制約（bool の ``Where`` を使わない）は
+    :class:`SurfaceRefiner` 側で守っているので、ここでは素通しするだけ。
+
+    ``use_path_head=True`` のモデルでは :class:`InferenceRefiner` と同じく
+    3 出力（``path_logits`` 付き）になる。
+    """
+
+    def forward(  # type: ignore[override]
+        self,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor,
+        starts: torch.Tensor,
+        ends: torch.Tensor,
+        cand_ids: torch.Tensor,
+        cand_mask: torch.Tensor,
+        read_ids: torch.Tensor,
+        read_mask: torch.Tensor,
+    ) -> Union[Tuple[torch.Tensor, torch.Tensor], Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+        if self.use_path_head:
+            return self.refiner.forward_with_path(
+                input_ids,
+                attention_mask,
+                starts,
+                ends,
+                cand_ids,
+                cand_mask,
+                read_ids,
+                read_mask,
+            )
+        return self.refiner(
+            input_ids,
+            attention_mask,
+            starts,
+            ends,
+            cand_ids,
+            cand_mask,
+            read_ids,
+            read_mask,
+        )
 
 
 def resolve_model_name(arch: str, model_name: str = "") -> str:
@@ -831,6 +1356,9 @@ def build_surface_refiner(
     span_dropout: float = 0.0,
     cand_emb_norm: bool = False,
     mask_token_id: Optional[int] = None,
+    use_reading_emb: bool = False,
+    max_read_len: int = MAX_READ_LEN,
+    use_path_head: bool = False,
 ) -> SurfaceRefiner:
     """``arch`` からモデルを構築する。
 
@@ -842,6 +1370,11 @@ def build_surface_refiner(
 
     ``mask_token_id`` は Mask-Predict の ``<mask>`` id。省略時は ModernBERT-ja なら
     ``5``（``<mask>``）、char-BERT なら ``4``（``[MASK]``）を使う。
+    ``use_reading_emb=True`` のときはスパン単位の読み埋め込み（``read_ids`` /
+    ``read_mask`` 入力）を持つ。``False``（既定）ならパラメータが増えないので
+    既存チェックポイントと完全に互換。
+    ``use_path_head=True`` のときは Phase C の経路スコアヘッド（``path_head`` と
+    ``log_path_w_*``）を持つ。``False``（既定）ならパラメータが増えない。
     """
     if arch == "scratch-tiny":
         from transformers import BertConfig, BertModel
@@ -896,6 +1429,9 @@ def build_surface_refiner(
         span_dropout=span_dropout,
         mask_token_id=mask_token_id,
         cand_emb_norm=cand_emb_norm,
+        use_reading_emb=use_reading_emb,
+        max_read_len=max_read_len,
+        use_path_head=use_path_head,
     )
 
 
@@ -1000,9 +1536,18 @@ def apply_teacher_init(
         "cand_pos_emb.",
         "cand_pos_gate.",
         "cand_emb_norm.",
+        "read_pos_emb.",
+        "read_pos_gate.",
+        "read_proj.",
+        "path_head.",
     )
     for k, v in s_state.items():
-        if not (k.startswith(head_prefixes) or k == "log_gamma_cand"):
+        if not (
+            k.startswith(head_prefixes)
+            or k == "log_gamma_cand"
+            # Phase C の融合重み（``use_path_head=True`` のときだけ存在する）
+            or k.startswith("log_path_w_")
+        ):
             continue
         if k in t_state and tuple(t_state[k].shape) == tuple(v.shape):
             new_state[k] = t_state[k].clone()
@@ -1023,6 +1568,59 @@ def apply_cand_mask(cand_logits: torch.Tensor, valid_cand_mask: torch.Tensor) ->
     """無効候補スロットを ``-1e4`` でべき等に潰す（bool の Where は使わない）。"""
     m = valid_cand_mask.to(cand_logits.dtype)
     return cand_logits * m + (1.0 - m) * INVALID_LOGIT
+
+
+def fuse_path_scores(
+    err_logits: torch.Tensor,
+    cand_logits: torch.Tensor,
+    cand_pred: torch.Tensor,
+    valid_cand_mask: torch.Tensor,
+    span_mask: torch.Tensor,
+    base_cost: torch.Tensor,
+    *,
+    path_logits: Optional[torch.Tensor] = None,
+    w_cost: Union[float, torch.Tensor] = 1.0,
+    w_head: Union[float, torch.Tensor] = 1.0,
+    w_err: Union[float, torch.Tensor] = 0.5,
+    w_cand: Union[float, torch.Tensor] = 0.5,
+) -> torch.Tensor:
+    """経路の融合スコア ``(P,)`` を計算する（Phase C。学習・評価で共用）。
+
+    ``score[p] = -w_cost * base_cost[p] + w_head * path_logits[p]
+                 + w_err * Σ_w log σ(-err_logits[p, w])
+                 + w_cand * Σ_w log p(cand_pred[p, w])``
+
+    - ``err`` 項: 経路の全スパンの「誤りでない確率」の対数和（大きいほど良い）
+    - ``cand`` 項: 経路が選んだ候補の ``log_softmax(cand_logits)``。
+      ``valid_cand_mask`` の有効候補が 2 件以上あるスパンだけを対象にする
+      （候補が 1 件しかないスパンは情報量ゼロなので除く）
+    - ``span_mask`` でパディングスパンを除外する
+    - ``path_logits`` を省略すると経路スコアヘッド項を落とす（2 出力モデル用）
+
+    重みは ``float`` / ``torch.Tensor``（学習可能パラメータ）のどちらでもよい。
+    """
+
+    def _w(x: Union[float, torch.Tensor], dtype: torch.dtype) -> torch.Tensor:
+        return x.to(dtype) if isinstance(x, torch.Tensor) else torch.tensor(float(x), dtype=dtype)
+
+    dtype = err_logits.dtype
+    sm = span_mask.to(dtype)
+    # 誤りでない確率の対数和（学習側の listwise 目的関数と式を 1:1 で一致させる）
+    s_err = (F.logsigmoid(-err_logits) * sm).sum(dim=-1)  # (P,)
+
+    logp = F.log_softmax(apply_cand_mask(cand_logits, valid_cand_mask), dim=-1)
+    K = logp.shape[-1]
+    pred = cand_pred.clamp(min=0, max=max(K - 1, 0)).unsqueeze(-1)
+    lp = torch.gather(logp, -1, pred).squeeze(-1)  # (P, W)
+    num_valid = valid_cand_mask.to(dtype).sum(dim=-1)  # (P, W)
+    cand_w = (num_valid >= 2.0).to(dtype) * sm
+    s_cand = (lp * cand_w).sum(dim=-1)  # (P,)
+
+    score = -_w(w_cost, dtype) * base_cost.to(dtype) + _w(w_err, dtype) * s_err
+    score = score + _w(w_cand, dtype) * s_cand
+    if path_logits is not None:
+        score = score + _w(w_head, dtype) * path_logits.to(dtype)
+    return score
 
 
 def fuse_scores_np(
@@ -1050,13 +1648,21 @@ def refiner_losses(
     err_pos_weight: float = 3.0,
     gamma_cand: Union[float, torch.Tensor] = 1.0,
     cand_raw_weight: float = 0.3,
+    margin_weight: float = 0.0,
+    margin: float = 1.0,
 ) -> Dict[str, torch.Tensor]:
-    """基本損失（``L_err`` / ``L_cand_fused`` / ``L_cand_raw``）を計算する。
+    """基本損失（``L_err`` / ``L_cand_fused`` / ``L_cand_raw`` / ``L_margin``）を計算する。
 
     - ``L_err``: 有効スパンの ``BCEWithLogitsLoss(pos_weight=err_pos_weight)``
     - ``L_cand_fused``: ``s1_scores + gamma_cand * cand_logits`` 上の ``CrossEntropyLoss``
       （無効候補は ``-1e4`` マスク、``supervise_cand`` スパンのみ）
     - ``L_cand_raw``: ``cand_logits`` 単体の ``CrossEntropyLoss``（重み ``cand_raw_weight``）
+    - ``L_margin``: 対照マージン損失（``margin_weight`` 倍して ``total`` に加算）。
+      ``fused`` ロジット上で「正解ロジット − 正解以外の最大（最難負例）ロジット」が
+      ``margin`` 以上になるよう ``relu(margin - (z_gold - z_hard_neg))`` を課す。
+      有効候補が 2 件以上あり ``cand_weight > 0`` のスパンだけを対象にする。
+
+    戻り値の ``"margin"`` は重みを掛ける前の ``L_margin`` そのもの（ログ用）。
     """
     err_labels = batch["err_labels"]
     err_weight = batch["err_weight"]
@@ -1090,12 +1696,34 @@ def refiner_losses(
     ce_raw = ce_raw.view_as(cand_weight)
     loss_raw = (ce_raw * cand_weight).sum() / cand_weight.sum().clamp(min=1.0)
 
-    total = loss_err + loss_fused + float(cand_raw_weight) * loss_raw
+    # --- 対照マージン損失（正解 vs 最難負例） ---
+    # bool の Where を使わないため、正解位置を one-hot で潰して最大値を取る
+    gold_logit = torch.gather(fused, -1, labels.unsqueeze(-1)).squeeze(-1)  # (B, W)
+    gold_onehot = torch.zeros_like(fused).scatter_(-1, labels.unsqueeze(-1), 1.0)
+    hard_neg = (fused - gold_onehot * 1e4).max(dim=-1).values  # (B, W)
+    num_valid = valid.sum(-1)  # (B, W) の有効候補数
+    # 正解スロット自体が有効な候補であることも要求する（辞書外の正解を除外）
+    gold_valid = torch.gather(valid, -1, labels.unsqueeze(-1)).squeeze(-1)
+    m_weight = (
+        cand_weight
+        * (num_valid >= 2.0).to(cand_weight.dtype)
+        * gold_valid.to(cand_weight.dtype)
+    )
+    hinge = F.relu(float(margin) - (gold_logit - hard_neg))
+    loss_margin = (hinge * m_weight).sum() / m_weight.sum().clamp(min=1.0)
+
+    total = (
+        loss_err
+        + loss_fused
+        + float(cand_raw_weight) * loss_raw
+        + float(margin_weight) * loss_margin
+    )
     return {
         "total": total,
         "err": loss_err,
         "cand_fused": loss_fused,
         "cand_raw": loss_raw,
+        "margin": loss_margin,
     }
 
 

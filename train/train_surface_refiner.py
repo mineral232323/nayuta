@@ -12,6 +12,14 @@
 データ拡張は学習時のみ動的に適用する（合成誤り置換 + 選択的 Mask-Predict）。
 dev は Pass 1 そのままに加えて、決定的な 1-span Mask ビューも別途評価する。
 
+Phase B のフラグ（既定値は従来挙動のまま）:
+
+- ``--p-ctx-slice``: 前後文脈 3 分割拡張の確率（``--p-drop-left`` / ``--p-keep-right``）
+- ``--p-cmlm``: CMLM 可変マスクの確率（``--cmlm-min-ratio`` / ``--cmlm-max-ratio``）
+- ``--mid-no-sep`` / ``--max-right-ctx``: 文途中の ``</s>`` 制御と右文脈長
+- ``--use-reading-emb`` / ``--max-read-len``: スパン単位 ReadingSpanEmb
+- ``--margin-weight`` / ``--margin``: 対照マージン損失
+
 シャッフルと分割は **必ず ``random.Random(seed)`` で行う**（Phase 1 v1 では末尾 N 件を
 dev にしたため、データが発生順に並んでいると dev が特定ドメインに偏った）。
 
@@ -47,12 +55,16 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from train.surface_refiner import (  # noqa: E402
     MAX_CAND_LEN,
     MAX_K,
+    MAX_READ_LEN,
     MODERNBERT_ARCHS,
     REFINER_MAX_CTX,
+    REFINER_MAX_RIGHT_CTX,
     RefinerSample,
     RefinerVocabLike,
     apply_cand_mask,
     apply_teacher_init,
+    augment_cmlm_masks,
+    augment_context_slice,
     augment_corrupt,
     augment_mask,
     build_surface_refiner,
@@ -138,6 +150,37 @@ def _apply_gate(
     return surfaces
 
 
+def _model_forward(
+    model: nn.Module,
+    batch: Mapping[str, torch.Tensor],
+    device: torch.device,
+    amp_dtype: Optional[torch.dtype] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """``collate_samples`` のバッチをモデルへ流す（読み埋め込みの有無を自動判定）。
+
+    ``model.use_reading_emb`` が True なら末尾に ``read_ids`` / ``read_mask`` を足した
+    8 引数で呼ぶ。False（既定）なら従来どおり 6 引数なので、既存チェックポイント・
+    既存テストの挙動は一切変わらない。
+    """
+    args = [
+        batch["input_ids"].to(device, non_blocking=True),
+        batch["attention_mask"].to(device, non_blocking=True),
+        batch["starts"].to(device, non_blocking=True),
+        batch["ends"].to(device, non_blocking=True),
+        batch["cand_ids"].to(device, non_blocking=True),
+        batch["cand_mask"].to(device, non_blocking=True),
+    ]
+    if bool(getattr(model, "use_reading_emb", False)):
+        args += [
+            batch["read_ids"].to(device, non_blocking=True),
+            batch["read_mask"].to(device, non_blocking=True),
+        ]
+    if amp_dtype is not None and device.type == "cuda":
+        with torch.amp.autocast("cuda", dtype=amp_dtype):
+            return model(*args)
+    return model(*args)
+
+
 @torch.no_grad()
 def _forward_samples(
     model: nn.Module,
@@ -150,6 +193,9 @@ def _forward_samples(
     max_cand_len: int,
     batch_sentences: int,
     amp_dtype: Optional[torch.dtype],
+    mid_no_sep: bool = False,
+    max_right_ctx: int = REFINER_MAX_RIGHT_CTX,
+    max_read_len: int = MAX_READ_LEN,
 ) -> Tuple[List[np.ndarray], List[np.ndarray], List[np.ndarray]]:
     """サンプル列を推論し ``(err_logits, cand_logits, valid_cand_mask)`` を返す。"""
     errs: List[np.ndarray] = []
@@ -159,18 +205,17 @@ def _forward_samples(
         chunk = samples[i : i + batch_sentences]
         if not chunk:
             continue
-        bt = collate_samples(chunk, vocab, max_ctx=max_ctx, max_k=max_k, max_cand_len=max_cand_len)
-        input_ids = bt["input_ids"].to(device)
-        attention_mask = bt["attention_mask"].to(device)
-        starts = bt["starts"].to(device)
-        ends = bt["ends"].to(device)
-        cand_ids = bt["cand_ids"].to(device)
-        cand_mask = bt["cand_mask"].to(device)
-        if amp_dtype is not None and device.type == "cuda":
-            with torch.amp.autocast("cuda", dtype=amp_dtype):
-                err, cand = model(input_ids, attention_mask, starts, ends, cand_ids, cand_mask)
-        else:
-            err, cand = model(input_ids, attention_mask, starts, ends, cand_ids, cand_mask)
+        bt = collate_samples(
+            chunk,
+            vocab,
+            max_ctx=max_ctx,
+            max_k=max_k,
+            max_cand_len=max_cand_len,
+            max_right_ctx=max_right_ctx,
+            mid_no_sep=mid_no_sep,
+            max_read_len=max_read_len,
+        )
+        err, cand = _model_forward(model, bt, device, amp_dtype)
         err = err.float().cpu().numpy()
         cand = cand.float().cpu().numpy()
         valid = bt["valid_cand_mask"].numpy()
@@ -197,6 +242,9 @@ def evaluate_dev(
     tau_err_apply: float,
     tau_margin: float,
     amp_dtype: Optional[torch.dtype],
+    mid_no_sep: bool = False,
+    max_right_ctx: int = REFINER_MAX_RIGHT_CTX,
+    max_read_len: int = MAX_READ_LEN,
 ) -> Dict[str, float]:
     """dev の ``err_auroc`` / ``err_f1`` / ``cand_acc_pass1`` / ``cand_acc_mask`` / ``fused_em``。"""
     if not samples:
@@ -219,6 +267,9 @@ def evaluate_dev(
         max_cand_len=max_cand_len,
         batch_sentences=batch_sentences,
         amp_dtype=amp_dtype,
+        mid_no_sep=mid_no_sep,
+        max_right_ctx=max_right_ctx,
+        max_read_len=max_read_len,
     )
 
     # Mask ビュー（決定的に 1 文節だけ [MASK] 化）は対象がある文だけで評価する
@@ -242,6 +293,9 @@ def evaluate_dev(
             max_cand_len=max_cand_len,
             batch_sentences=batch_sentences,
             amp_dtype=amp_dtype,
+            mid_no_sep=mid_no_sep,
+            max_right_ctx=max_right_ctx,
+            max_read_len=max_read_len,
         )
         for (src, w_target), cand in zip(mask_owner, mc):
             mask_logits[src] = (w_target, cand[w_target])
@@ -329,34 +383,55 @@ def save_checkpoint(
     tokenizer: str = "",
     mask_token_id: int = 4,
     cand_emb_norm: bool = False,
+    mid_no_sep: bool = False,
+    use_reading_emb: bool = False,
+    max_read_len: int = MAX_READ_LEN,
+    max_right_ctx: int = REFINER_MAX_RIGHT_CTX,
+    use_path_head: bool = False,
     metrics: Mapping[str, Any],
 ) -> None:
-    """最良チェックポイントを ``.tmp`` 経由で原子的に保存する。"""
+    """最良チェックポイントを ``.tmp`` 経由で原子的に保存する。
+
+    Phase B の推論時フォーマットに関わる設定（``mid_no_sep`` / ``use_reading_emb`` /
+    ``max_read_len`` / ``max_right_ctx``）も忘れずに残す。書き出し・評価はこれを読む。
+
+    Phase C の ``use_path_head`` が True のときは、経路融合重み
+    ``path_w_cost`` / ``path_w_head`` / ``path_w_err`` / ``path_w_cand``（``exp`` 後）も
+    保存する。評価・書き出しはこの値から融合式を組み立てる。
+    """
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     tmp = path + ".tmp"
-    torch.save(
-        {
-            "arch": arch,
-            "vocab_size": int(vocab_size),
-            "model_name": model_name,
-            "layer_select": layer_select,
-            "max_ctx": int(max_ctx),
-            "sep_id": int(sep_id),
-            "mask_id": int(mask_id),
-            "k": int(k),
-            "cand_len": int(cand_len),
-            "vocab_type": vocab_type,
-            "tokenizer": tokenizer,
-            "span_dropout": float(getattr(model, "span_dropout", 0.0)),
-            "mask_token_id": int(mask_token_id),
-            "cand_emb_norm": bool(cand_emb_norm),
-            "gamma_cand": float(model.gamma_cand.item()),  # type: ignore[attr-defined]
-            "metrics": dict(metrics),
-            "model": model.state_dict(),
-        },
-        tmp,
-    )
+    ck: Dict[str, Any] = {
+        "arch": arch,
+        "vocab_size": int(vocab_size),
+        "model_name": model_name,
+        "layer_select": layer_select,
+        "max_ctx": int(max_ctx),
+        "sep_id": int(sep_id),
+        "mask_id": int(mask_id),
+        "k": int(k),
+        "cand_len": int(cand_len),
+        "vocab_type": vocab_type,
+        "tokenizer": tokenizer,
+        "span_dropout": float(getattr(model, "span_dropout", 0.0)),
+        "mask_token_id": int(mask_token_id),
+        "cand_emb_norm": bool(cand_emb_norm),
+        "mid_no_sep": bool(mid_no_sep),
+        "use_reading_emb": bool(use_reading_emb),
+        "max_read_len": int(max_read_len),
+        "max_right_ctx": int(max_right_ctx),
+        "use_path_head": bool(use_path_head),
+        "gamma_cand": float(model.gamma_cand.item()),  # type: ignore[attr-defined]
+        "metrics": dict(metrics),
+        "model": model.state_dict(),
+    }
+    if bool(use_path_head):
+        # 経路融合重み（``exp`` 後の実数。Android 側と評価スクリプトが直接使う）
+        for name in ("path_w_cost", "path_w_head", "path_w_err", "path_w_cand"):
+            ck[name] = float(getattr(model, name).item())
+    torch.save(ck, tmp)
     os.replace(tmp, path)
+
 
 
 # ---------------------------------------------------------------------------
@@ -508,6 +583,37 @@ def main() -> None:
     )
     ap.add_argument("--init-svd", action="store_true", help="384 次元生徒の埋め込みを SVD で初期化する")
     ap.add_argument("--init-gamma", type=float, default=1.0)
+    # --- Phase B（前後文脈 3 分割 / 文途中 </s> 制御 / CMLM / 読み埋め込み / マージン損失） ---
+    ap.add_argument(
+        "--mid-no-sep",
+        action="store_true",
+        help="文途中の左文脈のときに [SEP] を挟まず直結する（文末文字なら [SEP] を残す）",
+    )
+    ap.add_argument(
+        "--use-reading-emb",
+        action="store_true",
+        help="スパン単位の読み埋め込み（ReadingSpanEmb）を使う。ONNX は 8 入力になる",
+    )
+    ap.add_argument("--max-read-len", type=int, default=MAX_READ_LEN, help="読みの最大トークン数")
+    ap.add_argument(
+        "--max-right-ctx",
+        type=int,
+        default=REFINER_MAX_RIGHT_CTX,
+        help="右文脈の最大トークン数（左と違い先頭を残す）",
+    )
+    ap.add_argument(
+        "--p-ctx-slice",
+        type=float,
+        default=0.0,
+        help="前後文脈 3 分割拡張の確率（0 で無効・既定）",
+    )
+    ap.add_argument("--p-drop-left", type=float, default=0.25, help="3 分割時に左文脈を捨てる確率")
+    ap.add_argument("--p-keep-right", type=float, default=0.25, help="3 分割時に右文脈を残す確率")
+    ap.add_argument("--p-cmlm", type=float, default=0.0, help="CMLM 可変マスクの確率（0 で無効・既定）")
+    ap.add_argument("--cmlm-min-ratio", type=float, default=0.15, help="CMLM マスク率の下限")
+    ap.add_argument("--cmlm-max-ratio", type=float, default=0.80, help="CMLM マスク率の上限")
+    ap.add_argument("--margin-weight", type=float, default=0.0, help="対照マージン損失の重み（0 で無効）")
+    ap.add_argument("--margin", type=float, default=1.0, help="マージン損失の margin")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--log-every", type=int, default=20)
     args = ap.parse_args()
@@ -587,6 +693,8 @@ def main() -> None:
         span_dropout=args.span_dropout,
         cand_emb_norm=bool(args.cand_emb_norm),
         mask_token_id=int(vocab.mask),
+        use_reading_emb=bool(args.use_reading_emb),
+        max_read_len=args.max_read_len,
     )
     if args.init_svd:
         from train.surface_reranker import init_student_embeddings_svd
@@ -633,6 +741,8 @@ def main() -> None:
             span_dropout=float(tck.get("span_dropout", 0.0)),
             cand_emb_norm=bool(tck.get("cand_emb_norm", False)),
             mask_token_id=int(tck.get("mask_token_id", tck.get("mask_id", 4))),
+            use_reading_emb=bool(tck.get("use_reading_emb", False)),
+            max_read_len=int(tck.get("max_read_len", args.max_read_len)),
         )
         teacher.load_state_dict(tck["model"])
         teacher.to(device).eval()
@@ -680,10 +790,11 @@ def main() -> None:
         optimizer.zero_grad(set_to_none=True)
 
         ep_loss = ep_total = 0.0
-        ep_err = ep_fused = ep_raw = ep_distill = 0.0
+        ep_err = ep_fused = ep_raw = ep_distill = ep_margin = 0.0
         n_micro = 0
         corpus_applied = 0
         mask_applied = 0
+        slice_applied = 0
         t0 = time.time()
 
         for i in range(0, len(order), args.batch_sentences):
@@ -693,35 +804,46 @@ def main() -> None:
                 s = record_to_sample(rec, max_k=args.max_k)
                 if s is None:
                     continue
+                # Phase B: 前後文脈 3 分割（対象区間だけを 1 サンプルにする）
+                if args.p_ctx_slice > 0 and augment_context_slice(
+                    s,
+                    rng,
+                    p_slice=args.p_ctx_slice,
+                    p_drop_left=args.p_drop_left,
+                    p_keep_right=args.p_keep_right,
+                ):
+                    slice_applied += 1
                 # 合成誤り置換（ELECTRA 型ハード負例）
                 if augment_corrupt(s, rng, p_corrupt=args.p_corrupt, max_k=args.max_k):
                     corpus_applied += 1
-                # 選択的 Mask-Predict ビュー
-                if augment_mask(s, rng, p_mask=args.p_mask, max_k=args.max_k) is not None:
+                # Phase B: CMLM 可変マスク（有効時のみ）／従来の 1-span Mask-Predict
+                if args.p_cmlm > 0:
+                    if augment_cmlm_masks(
+                        s,
+                        rng,
+                        p_cmlm=args.p_cmlm,
+                        min_ratio=args.cmlm_min_ratio,
+                        max_ratio=args.cmlm_max_ratio,
+                        max_k=args.max_k,
+                    ):
+                        mask_applied += 1
+                elif augment_mask(s, rng, p_mask=args.p_mask, max_k=args.max_k) is not None:
                     mask_applied += 1
                 samples.append(s)
             if not samples:
                 continue
 
             bt = collate_samples(
-                samples, vocab, max_ctx=args.max_ctx, max_k=args.max_k, max_cand_len=args.cand_len
+                samples,
+                vocab,
+                max_ctx=args.max_ctx,
+                max_k=args.max_k,
+                max_cand_len=args.cand_len,
+                max_right_ctx=args.max_right_ctx,
+                mid_no_sep=bool(args.mid_no_sep),
+                max_read_len=args.max_read_len,
             )
-            input_ids = bt["input_ids"].to(device, non_blocking=True)
-            attention_mask = bt["attention_mask"].to(device, non_blocking=True)
-            starts = bt["starts"].to(device, non_blocking=True)
-            ends = bt["ends"].to(device, non_blocking=True)
-            cand_ids = bt["cand_ids"].to(device, non_blocking=True)
-            cand_mask = bt["cand_mask"].to(device, non_blocking=True)
-
-            if amp_dtype is not None and device.type == "cuda":
-                with torch.amp.autocast("cuda", dtype=amp_dtype):
-                    err_logits, cand_logits = model(
-                        input_ids, attention_mask, starts, ends, cand_ids, cand_mask
-                    )
-            else:
-                err_logits, cand_logits = model(
-                    input_ids, attention_mask, starts, ends, cand_ids, cand_mask
-                )
+            err_logits, cand_logits = _model_forward(model, bt, device, amp_dtype)
             err_logits = err_logits.float()
             cand_logits = cand_logits.float()
 
@@ -733,21 +855,15 @@ def main() -> None:
                 # Tensor のまま渡して log_gamma_cand に勾配を通す
                 gamma_cand=model.gamma_cand,
                 cand_raw_weight=args.cand_raw_weight,
+                margin_weight=args.margin_weight,
+                margin=args.margin,
             )
             loss = losses["total"]
 
             distill_total = 0.0
             if teacher is not None:
                 with torch.no_grad():
-                    if amp_dtype is not None and device.type == "cuda":
-                        with torch.amp.autocast("cuda", dtype=amp_dtype):
-                            t_err, t_cand = teacher(
-                                input_ids, attention_mask, starts, ends, cand_ids, cand_mask
-                            )
-                    else:
-                        t_err, t_cand = teacher(
-                            input_ids, attention_mask, starts, ends, cand_ids, cand_mask
-                        )
+                    t_err, t_cand = _model_forward(teacher, bt, device, amp_dtype)
                 d = distill_losses(
                     err_logits,
                     cand_logits,
@@ -772,6 +888,7 @@ def main() -> None:
             ep_err += float(losses["err"].item())
             ep_fused += float(losses["cand_fused"].item())
             ep_raw += float(losses["cand_raw"].item())
+            ep_margin += float(losses["margin"].item())
             ep_distill += distill_total
             n_micro += 1
 
@@ -793,6 +910,7 @@ def main() -> None:
                         f"  ep={ep} step={global_step}/{total_steps} "
                         f"loss={ep_loss/max(n_micro,1):.4f} err={ep_err/max(n_micro,1):.4f} "
                         f"fused={ep_fused/max(n_micro,1):.4f} raw={ep_raw/max(n_micro,1):.4f} "
+                        f"margin={ep_margin/max(n_micro,1):.4f} "
                         f"distill={ep_distill/max(n_micro,1):.4f} "
                         f"gamma={float(model.gamma_cand.item()):.3f} "
                         f"lr={scheduler.get_last_lr()[0]:.2e} ({time.time()-t0:.1f}s)",
@@ -813,10 +931,13 @@ def main() -> None:
             tau_err_apply=args.tau_err_apply,
             tau_margin=args.tau_margin,
             amp_dtype=amp_dtype,
+            mid_no_sep=bool(args.mid_no_sep),
+            max_right_ctx=args.max_right_ctx,
+            max_read_len=args.max_read_len,
         )
         print(
             f"[epoch {ep}] micro={ep_total} loss={ep_loss/max(ep_total,1):.4f} "
-            f"aug(corrupt={corpus_applied}, mask={mask_applied}) "
+            f"aug(corrupt={corpus_applied}, mask={mask_applied}, slice={slice_applied}) "
             f"dev: auroc={dev_m['err_auroc']:.4f} f1={dev_m['err_f1']:.4f} "
             f"cand@pass1={dev_m['cand_acc_pass1']*100:.2f}% "
             f"cand@mask={dev_m['cand_acc_mask']*100:.2f}% "
@@ -849,6 +970,10 @@ def main() -> None:
                 cand_len=args.cand_len,
                 mask_token_id=int(vocab.mask),
                 cand_emb_norm=bool(args.cand_emb_norm),
+                mid_no_sep=bool(args.mid_no_sep),
+                use_reading_emb=bool(args.use_reading_emb),
+                max_read_len=args.max_read_len,
+                max_right_ctx=args.max_right_ctx,
                 metrics=best_metrics,
             )
             print(f"  -> saved best checkpoint to {args.out}", flush=True)
@@ -871,6 +996,10 @@ def main() -> None:
             cand_len=args.cand_len,
             mask_token_id=int(vocab.mask),
             cand_emb_norm=bool(args.cand_emb_norm),
+            mid_no_sep=bool(args.mid_no_sep),
+            use_reading_emb=bool(args.use_reading_emb),
+            max_read_len=args.max_read_len,
+            max_right_ctx=args.max_right_ctx,
             metrics={"note": "dev empty"},
         )
         print(f"saved final checkpoint to {args.out}", flush=True)

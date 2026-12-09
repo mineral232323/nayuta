@@ -45,10 +45,15 @@ from train.analyze_errors_v4 import (  # noqa: E402
     stage1_convert_with_costs,
 )
 from train.conv import kata2hira, normalize  # noqa: E402
-from train.eval_surface_refiner import OnnxRefinerRunner, condition_surface  # noqa: E402
+from train.eval_surface_refiner import (  # noqa: E402
+    DEFAULT_PATH_WEIGHTS,
+    OnnxRefinerRunner,
+    PathWeights,
+    condition_surface,
+    path_weights_from,
+)
 from train.evaluate_rerank import edit_distance  # noqa: E402
 from train.evaluate_v2 import OnnxScorer, path_surface  # noqa: E402
-from train.surface_refiner import MAX_K  # noqa: E402
 
 # 辞書・bigram に存在しない句読点・括弧類（実 IME では確定・リテラル入力されやすい）
 PUNCT_RE = re.compile(r"([、。…「」『』（）]+)")
@@ -73,10 +78,10 @@ def calc_min_cer(refs: Sequence[str], hyp: str) -> Tuple[float, int, int]:
     return best_cer, best_ed, best_len
 
 
-def _run_refiner_on_path(
+def _run_refiner_on_paths(
     ctx: str,
     read: str,
-    path: Sequence[Any],
+    paths: Sequence[Tuple[str, float, Sequence[Any]]],
     lex: lattice_v4.NdictLexicon,
     lm: lattice_v4.BinBigramLM,
     stage1_scorer: OnnxScorer,
@@ -85,64 +90,61 @@ def _run_refiner_on_path(
     beta: float,
     tau_err_apply: float,
     tau_margin: float,
-    use_mask: bool = False,
-    tau_mask: float = 0.25,
-    mask_rounds: int = 1,
+    use_mask: bool,
+    tau_mask: float,
+    mask_rounds: int,
+    topk_paths: int,
+    path_weights: Any,
+    use_base_cost: bool,
 ) -> Tuple[str, List[Dict[str, Any]]]:
-    """1 経路に SurfaceRefiner (Pass 1 / Mask-Predict) を適用し、結果文字列と各文節の詳細を返す。"""
-    from train.build_refiner_data import align_segments
-    from train.eval_surface_refiner import compute_mask_rounds
-    from train.surface_refiner import encode_sample, segments_to_sample
+    """複数経路（``--topk-paths``）に Refiner を当て、融合スコア最良の表記を返す。
 
-    segments = align_segments(
-        ctx, read, path, lex, lm, stage1_scorer, words=None, beta=beta
+    Stage 1 表層重複除去後の上位 K 経路を :func:`build_path_entry` で組み立て、
+    :func:`run_entries` で **1 回の推論** にまとめ、:func:`condition_surface_topk` で
+    学習した融合重み（``path_w_*``）に従って 1 本を選ぶ。``topk_paths <= 1``（既定）
+    なら候補は 1 本だけなので、従来の Pass 1 と同じ結果になる。
+    """
+    from train.eval_surface_refiner import (
+        build_path_entry,
+        condition_surface_topk,
+        path_base_cost,
+        run_entries,
     )
-    if not segments:
-        return path_surface(path), []
-    sample = segments_to_sample(ctx, segments, max_k=MAX_K, read=read, gold="")
-    enc = encode_sample(
-        refiner.vocab,
-        sample,
-        max_ctx=refiner.max_ctx,
-        max_k=refiner.k,
-        max_cand_len=refiner.cand_len,
-    )
-    valid = enc["valid_cand_mask"]
-    s1 = np.asarray(enc["s1_scores"], dtype=np.float32)
-    err, cand = refiner.run(sample)
-    p_err = 1.0 / (1.0 + np.exp(-err.astype(np.float64)))
-    # Mask-Predict は --mask-rounds / gamma / tau_* に依存するので遅延評価＋メモ化する
-    memo: Dict[Any, Any] = {}
 
-    def mask_fn(rounds, gamma, tm, te, tg):
-        key = (int(rounds), float(gamma), float(tm), float(te), float(tg))
-        if key not in memo:
-            memo[key] = compute_mask_rounds(
-                refiner,
-                sample,
-                base_p_err=p_err,
-                s1=s1,
-                valid=valid,
-                gamma=float(gamma),
-                tau_mask=float(tm),
-                tau_err_apply=float(te),
-                tau_margin=float(tg),
-                rounds=int(rounds),
-            )
-        return memo[key]
-
-    entry = {
-        "surfaces": list(sample.surfaces),
-        "cands": [list(c) for c in sample.cands],
-        "s1": s1,
-        "valid": valid,
-        "pred_idx": list(sample.pred_idx),
-        "cand": cand,
-        "p_err": p_err,
-        "mask_fn": mask_fn,
-    }
-    surf, _ = condition_surface(
-        entry,
+    k = max(1, int(topk_paths))
+    items = list(paths[:k])
+    if not items:
+        return "", []
+    entries = [
+        build_path_entry(
+            ctx=ctx,
+            read=read,
+            gold="",
+            words=None,
+            path=path,
+            lex=lex,
+            lm=lm,
+            stage1_scorer=stage1_scorer,
+            runner=refiner,
+            max_k=refiner.k,
+            beta=beta,
+        )
+        for _surf, _cost, path in items
+    ]
+    run_entries(refiner, entries)
+    live: List[Any] = []
+    costs: List[float] = []
+    for entry, (_surf, cost, path) in zip(entries, items):
+        if entry is None:
+            continue
+        live.append(entry)
+        costs.append(float(path_base_cost(path, lm)) if use_base_cost else float(cost))
+    if not live:
+        return path_surface(items[0][2]), []
+    surf, fired, idx = condition_surface_topk(
+        live,
+        costs,
+        path_weights,
         gamma=refiner.gamma_cand,
         use_mask=use_mask,
         tau_mask=tau_mask,
@@ -150,13 +152,14 @@ def _run_refiner_on_path(
         tau_margin=tau_margin,
         mask_rounds=mask_rounds,
     )
+    chosen = live[max(idx, 0)]
     details: List[Dict[str, Any]] = []
-    for w, seg in enumerate(segments):
+    for w, seg in enumerate(chosen.get("segments") or []):
         details.append(
             {
                 "read": seg["read"],
                 "pred": seg["pred"],
-                "p_err": round(float(p_err[w]), 4),
+                "p_err": round(float(chosen["p_err"][w]), 4),
                 "cands": seg["cands"][:4],
             }
         )
@@ -177,8 +180,15 @@ def convert_span(
     use_mask: bool = False,
     tau_mask: float = 0.25,
     mask_rounds: int = 1,
+    topk_paths: int = 1,
+    path_weights: PathWeights = DEFAULT_PATH_WEIGHTS,
+    use_base_cost: bool = False,
 ) -> Dict[str, Any]:
-    """1 つの入力区間を変換し、bigram / stage1 / stage1+2 / nbest を返す。"""
+    """1 つの入力区間を変換し、bigram / stage1 / stage1+2 / nbest を返す。
+
+    ``topk_paths > 1`` のときは Stage 1 表層重複除去後の上位 K 経路を Refiner で
+    比較し（Phase C）、融合式で最良の表記を ``stage2`` に採用する。
+    """
     read = kata2hira(normalize(raw_kana))
     if not read:
         return {
@@ -216,11 +226,11 @@ def convert_span(
             "segments": [],
         }
 
-    top1_surf, _c, top1_path = dedup[0]
-    s2_surf, seg_details = _run_refiner_on_path(
+    top1_surf = dedup[0][0]
+    s2_surf, seg_details = _run_refiner_on_paths(
         ctx,
         read,
-        top1_path,
+        [(surf, float(cost), path) for surf, cost, path in dedup],
         lex,
         lm,
         stage1_scorer,
@@ -231,6 +241,9 @@ def convert_span(
         use_mask=use_mask,
         tau_mask=tau_mask,
         mask_rounds=mask_rounds,
+        topk_paths=topk_paths,
+        path_weights=path_weights,
+        use_base_cost=use_base_cost,
     )
     return {
         "bigram": bigram_surf,
@@ -276,8 +289,15 @@ def convert_item(
     use_mask: bool = False,
     tau_mask: float = 0.25,
     mask_rounds: int = 1,
+    topk_paths: int = 1,
+    path_weights: PathWeights = DEFAULT_PATH_WEIGHTS,
+    use_base_cost: bool = False,
 ) -> Dict[str, Any]:
-    """1 件の評価項目を `mode`（`raw` / `punct` / `chunked`）で変換する。"""
+    """1 件の評価項目を `mode`（`raw` / `punct` / `chunked`）で変換する。
+
+    Phase C の ``topk_paths`` / ``path_weights`` / ``use_base_cost`` は
+    :func:`convert_span` にそのまま渡る（既定は従来動作）。
+    """
     ctx_init = str(item.get("context_text") or "")
     pieces = _split_chunks(item, mode)
 
@@ -295,6 +315,9 @@ def convert_item(
             use_mask=use_mask,
             tau_mask=tau_mask,
             mask_rounds=mask_rounds,
+            topk_paths=topk_paths,
+            path_weights=path_weights,
+            use_base_cost=use_base_cost,
         )
         return {
             "bigram": res["bigram"],
@@ -337,6 +360,9 @@ def convert_item(
             use_mask=use_mask,
             tau_mask=tau_mask,
             mask_rounds=mask_rounds,
+            topk_paths=topk_paths,
+            path_weights=path_weights,
+            use_base_cost=use_base_cost,
         )
         out_bi.append(r_s1["bigram"])
         out_s1.append(r_s1["stage1"])
@@ -360,6 +386,9 @@ def convert_item(
                 use_mask=use_mask,
                 tau_mask=tau_mask,
                 mask_rounds=mask_rounds,
+                topk_paths=topk_paths,
+                path_weights=path_weights,
+                use_base_cost=use_base_cost,
             )
             s2_part = r_s2["stage2"]
             seg_all.extend(r_s2["segments"])
@@ -428,6 +457,9 @@ def evaluate_mode(
     use_mask: bool = False,
     tau_mask: float = 0.25,
     mask_rounds: int = 1,
+    topk_paths: int = 1,
+    path_weights: PathWeights = DEFAULT_PATH_WEIGHTS,
+    use_base_cost: bool = False,
 ) -> Dict[str, Any]:
     t0 = time.time()
     records: List[Dict[str, Any]] = []
@@ -446,6 +478,9 @@ def evaluate_mode(
             use_mask=use_mask,
             tau_mask=tau_mask,
             mask_rounds=mask_rounds,
+            topk_paths=topk_paths,
+            path_weights=path_weights,
+            use_base_cost=use_base_cost,
         )
         rec: Dict[str, Any] = {
             "index": item["index"],
@@ -501,6 +536,56 @@ def main() -> None:
         help="Mask-Predict の反復回数（2 で Round 1 の修正後テキストから別スパンも再マスク）",
     )
     ap.add_argument("--threads", type=int, default=2)
+    ap.add_argument(
+        "--mid-no-sep",
+        action="store_true",
+        default=None,
+        help=(
+            "文途中の [SEP] を省くエンコードを強制する（省略時は ONNX メタデータの "
+            "mid_no_sep に従う）"
+        ),
+    )
+    ap.add_argument(
+        "--topk-paths",
+        type=int,
+        default=1,
+        help=(
+            "Stage 1 表層重複除去後の上位 K 経路を Refiner で比較する（既定 1 = 従来動作）。"
+            "2 以上で多分割パス比較（Phase C）"
+        ),
+    )
+    ap.add_argument(
+        "--use-base-cost",
+        action="store_true",
+        help=(
+            "経路スコアのコスト項に Stage 1 のベースコスト（bigram + 辞書）を使う。"
+            "省略時は Stage 1 の Cost-Fused コスト（s1_cost）を使う"
+        ),
+    )
+    ap.add_argument(
+        "--path-w-cost",
+        type=float,
+        default=None,
+        help="経路スコアの base_cost 重み（省略時は ONNX メタデータ / 既定 1.0）",
+    )
+    ap.add_argument(
+        "--path-w-head",
+        type=float,
+        default=None,
+        help="経路スコアの path_logits 重み（省略時は ONNX メタデータ / 既定 1.0）",
+    )
+    ap.add_argument(
+        "--path-w-err",
+        type=float,
+        default=None,
+        help="経路スコアの誤り確率項の重み（省略時は ONNX メタデータ / 既定 0.5）",
+    )
+    ap.add_argument(
+        "--path-w-cand",
+        type=float,
+        default=None,
+        help="経路スコアの候補対数確率項の重み（省略時は ONNX メタデータ / 既定 0.5）",
+    )
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--out-json", default="logs/ajimee_eval.json")
     args = ap.parse_args()
@@ -514,7 +599,10 @@ def main() -> None:
     lex = lattice_v4.NdictLexicon(args.lexicon, MAX_CANDIDATES)
     lm = lattice_v4.BinBigramLM(args.bigram)
     stage1_scorer = OnnxScorer(args.onnx, args.vocab, threads=args.threads)
-    refiner = OnnxRefinerRunner(args.refiner, args.vocab, threads=args.threads)
+    refiner = OnnxRefinerRunner(
+        args.refiner, args.vocab, threads=args.threads, mid_no_sep=args.mid_no_sep
+    )
+    path_weights = path_weights_from(refiner, args)
 
     out: Dict[str, Any] = {
         "config": {
@@ -526,9 +614,24 @@ def main() -> None:
             "gamma_cand": refiner.gamma_cand,
             "vocab_type": refiner.vocab_type or "char",
             "vocab": refiner.vocab_src,
+            # Phase B: 推論フォーマット（ONNX メタデータから復元した値）
+            "mid_no_sep": refiner.mid_no_sep,
+            "has_reading_emb": refiner.has_reading_emb,
+            "max_read_len": refiner.max_read_len,
+            "max_right_ctx": refiner.max_right_ctx,
             "use_mask": args.use_mask,
             "tau_mask": args.tau_mask,
             "mask_rounds": args.mask_rounds,
+            # Phase C: 多分割パス比較（経路スコアヘッドと融合重み）
+            "has_path_head": bool(refiner.has_path_head),
+            "topk_paths": int(args.topk_paths),
+            "use_base_cost": bool(args.use_base_cost),
+            "path_weights": {
+                "cost": float(path_weights[0]),
+                "head": float(path_weights[1]),
+                "err": float(path_weights[2]),
+                "cand": float(path_weights[3]),
+            },
         },
         "modes": {},
     }
@@ -547,6 +650,9 @@ def main() -> None:
             use_mask=args.use_mask,
             tau_mask=args.tau_mask,
             mask_rounds=args.mask_rounds,
+            topk_paths=args.topk_paths,
+            path_weights=path_weights,
+            use_base_cost=bool(args.use_base_cost),
         )
         out["modes"][mode] = res
         s = res["summary"]

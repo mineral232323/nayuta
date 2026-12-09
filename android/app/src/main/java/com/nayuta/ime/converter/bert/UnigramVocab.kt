@@ -79,6 +79,19 @@ class UnigramVocab private constructor(
     }
 
     /**
+     * 右文脈の先頭を **トークン数** で [maxRightCtx] 個に切り詰めて id 化する。
+     * `train/surface_refiner.encode_right_ctx` と同じ規則。
+     */
+    fun encodeRightContext(rightCtx: String, maxRightCtx: Int): LongArray {
+        if (rightCtx.isEmpty() || maxRightCtx <= 0) return LongArray(0)
+        val keep = maxOf(2 * maxRightCtx, maxRightCtx)
+        val cps = toCodepoints(rightCtx)
+        val head = if (cps.size > keep) cps.copyOf(keep) else cps
+        val ids = encodeCodepoints(head)
+        return if (ids.size > maxRightCtx) ids.copyOf(maxRightCtx) else ids
+    }
+
+    /**
      * 特殊トークン ID を差し替えた複製を返す（ONNX メタデータの値を優先するため）。
      *
      * トライなどの重い配列は共有するので、追加のメモリはほぼ無い。

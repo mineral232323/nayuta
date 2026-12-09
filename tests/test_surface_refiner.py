@@ -11,6 +11,8 @@
   ``encode_ctx`` の切り詰め・``encode_refiner_input`` の ``starts < ends`` 不変条件
 - Mask-Predict の 2 ラウンド化（``compute_mask_rounds`` / ``condition_surface``）
 - 小型 ``ModernBertConfig`` の ``SurfaceRefiner`` forward と opset 17 の数値一致
+- Phase B（``mid_no_sep`` エンコード / 右文脈 / 複数マスク CMLM / 3 分割拡張 /
+  読み埋め込みの forward と opset 17 / 対照マージン損失）
 
 ModernBERT-ja のトークナイザがローカルに無い環境では、その部分だけ skip する
 （``local_files_only=True`` で見つからない場合はスキップ）。
@@ -38,20 +40,26 @@ from train.scorer import SpanScorer  # noqa: E402
 from train.surface_refiner import (  # noqa: E402
     MAX_CAND_LEN,
     MAX_K,
+    MAX_READ_LEN,
     InferenceRefiner,
+    InferenceRefinerWithRead,
     RefinerSample,
     RefinerVocab,
     SubwordRefinerVocab,
     SurfaceRefiner,
     apply_teacher_init,
+    augment_cmlm_masks,
+    augment_context_slice,
     augment_corrupt,
     augment_mask,
     build_surface_refiner,
     encode_candidates,
     encode_refiner_input,
     encode_sample,
+    encode_span_reads,
     fuse_scores_np,
     load_refiner_vocab,
+    refiner_losses,
 )
 
 # テスト用の文字集合（この語彙には [PAD] [UNK] [CLS] [SEP] [MASK] + 下記が並ぶ）
@@ -1170,6 +1178,1221 @@ class TestCrossViewSubword(unittest.TestCase):
         self.assertGreater(len(grads), 0)
         self.assertTrue(all(torch.isfinite(g).all() for g in grads))
         self.assertIsNotNone(scorer.cand_pos_emb.weight.grad)
+
+
+# ---------------------------------------------------------------------------
+# Phase B（前後文脈 3 分割 / 文途中 </s> 制御 / CMLM 可変マスク /
+#          スパン単位 ReadingSpanEmb / 対照マージン損失）
+# ---------------------------------------------------------------------------
+
+
+def make_multi_sample() -> RefinerSample:
+    """Phase B の拡張テスト用（6 文節・複数候補を 3 文節持つサンプル）。"""
+    s = make_sample(
+        surfaces=("動機", "は", "空港", "に", "着陸", "し"),
+        cands=(
+            ("動機", "同機"),
+            ("は",),
+            ("空港", "空", "港"),
+            ("に",),
+            ("着陸", "着陸地"),
+            ("し",),
+        ),
+        gold_idx=(1, 0, 0, 0, 0, 0),
+        is_err=(0, 0, 0, 0, 0, 0),
+        supervise_cand=(True, False, True, False, True, False),
+    )
+    s.span_reads = ["どうき", "は", "くうこう", "に", "ちゃくりく", "し"]
+    return s
+
+
+def _gold_text(sample: RefinerSample) -> str:
+    """``gold_surface`` と同じ規則で対象区間の正解表記を連結する（テスト側の期待値）。"""
+    out = []
+    for w in range(sample.num_spans):
+        g = sample.gold_idx[w]
+        out.append(sample.cands[w][g] if 0 <= g < len(sample.cands[w]) else sample.surfaces[w])
+    return "".join(out)
+
+
+class TestPhaseBEncode(unittest.TestCase):
+    """``mid_no_sep`` / 右文脈 / 複数マスクの符号化。"""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.vocab_path = os.path.join(self.tmp.name, "vocab.txt")
+        write_vocab(self.vocab_path)
+        self.vocab = RefinerVocab(self.vocab_path)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_mid_no_sep_drops_sep_in_mid_sentence(self) -> None:
+        """文途中の左文脈では ``[SEP]`` を挟まず直結する（トークンが 1 個減る）。"""
+        ctx = "私は"
+        segs = ["空港", "に"]
+        ids_p, s_p, _ = encode_refiner_input(self.vocab, ctx, segs)
+        ids_m, s_m, _ = encode_refiner_input(self.vocab, ctx, segs, mid_no_sep=True)
+        n = len(self.vocab.encode(ctx))
+        # 従来: [CLS] ctx... [SEP] 空港 ...
+        self.assertEqual(ids_p[1 + n], self.vocab.sep)
+        self.assertEqual(s_p[0], 2 + n)
+        # mid_no_sep: [CLS] ctx... 空港 ...（1 トークン減、starts も手前へ）
+        self.assertEqual(len(ids_m), len(ids_p) - 1)
+        self.assertEqual(s_m[0], 1 + n)
+        self.assertEqual(ids_m[s_m[0]], self.vocab.encode("空港")[0])
+        self.assertEqual(ids_m[-1], self.vocab.sep)
+
+    def test_mid_no_sep_keeps_sep_at_sentence_end(self) -> None:
+        """左文脈が文末文字で終わるなら ``mid_no_sep`` でも ``[SEP]`` を残す。"""
+        ctx = "私は。"
+        segs = ["空港"]
+        ids_p, s_p, _ = encode_refiner_input(self.vocab, ctx, segs)
+        ids_m, s_m, _ = encode_refiner_input(self.vocab, ctx, segs, mid_no_sep=True)
+        self.assertEqual(ids_m, ids_p)
+        self.assertEqual(s_m, s_p)
+
+    def test_mid_no_sep_keeps_sep_when_ctx_is_empty(self) -> None:
+        """左文脈が無いときは ``[SEP]`` を残す（``[CLS]`` の直後に置く）。"""
+        ids_p, s_p, _ = encode_refiner_input(self.vocab, "", ["空港"])
+        ids_m, s_m, _ = encode_refiner_input(self.vocab, "", ["空港"], mid_no_sep=True)
+        self.assertEqual(ids_m, ids_p)
+        self.assertEqual(ids_m[1], self.vocab.sep)
+        self.assertEqual(s_m, s_p)
+
+    def test_right_ctx_appends_head_tokens(self) -> None:
+        """右文脈は表記列の後ろに付き、``mid_no_sep`` なら ``[SEP]`` を挟まない。"""
+        right = "着陸した"
+        right_ids = self.vocab.encode(right)
+        ids_m, _s, e_m = encode_refiner_input(
+            self.vocab, "私は", ["空港"], mid_no_sep=True, right_ctx=right
+        )
+        self.assertEqual(ids_m[-1], self.vocab.sep)
+        self.assertEqual(ids_m[-1 - len(right_ids) : -1], right_ids)
+        # 表記列の直後（[SEP] 無し）に右文脈が続く
+        self.assertEqual(ids_m[e_m[0]], right_ids[0])
+        # mid_no_sep=False なら表記列と右文脈の間に [SEP] が入る
+        ids_p, _sp, e_p = encode_refiner_input(self.vocab, "私は", ["空港"], right_ctx=right)
+        self.assertEqual(ids_p[e_p[0]], self.vocab.sep)
+        self.assertEqual(ids_p[e_p[0] + 1], right_ids[0])
+
+    def test_right_ctx_keeps_head_and_truncates(self) -> None:
+        """右文脈は左と逆で **先頭** ``max_right_ctx`` トークンを残す。"""
+        right = "着陸した着陸した"
+        full = self.vocab.encode(right)
+        ids, _s, _e = encode_refiner_input(
+            self.vocab, "", ["空港"], right_ctx=right, max_right_ctx=3
+        )
+        self.assertEqual(ids[-4:-1], full[:3])
+        self.assertEqual(ids[-1], self.vocab.sep)
+
+    def test_right_ctx_keeps_sep_when_starting_with_sentence_end(self) -> None:
+        """右文脈が文末文字で始まるなら ``mid_no_sep`` でも ``[SEP]`` を挟む。"""
+        right = "。着陸"
+        ids, _s, e = encode_refiner_input(
+            self.vocab, "私は", ["空港"], mid_no_sep=True, right_ctx=right
+        )
+        self.assertEqual(ids[e[0]], self.vocab.sep)
+
+    def test_multi_mask_spans(self) -> None:
+        """``mask_spans`` で複数文節をまとめて ``[MASK]`` 化しても区間は整合する。"""
+        segs = ["動機", "は", "空港", "に"]
+        ids, starts, ends = encode_refiner_input(self.vocab, "", segs, mask_spans=[0, 2])
+        for w in (0, 2):
+            self.assertEqual(ends[w] - starts[w], 1)
+            self.assertEqual(ids[starts[w]], self.vocab.mask)
+        for w in (1, 3):
+            self.assertEqual(ids[starts[w] : ends[w]], self.vocab.encode(segs[w]))
+        # 文節は連結・非重複
+        for w in range(1, len(segs)):
+            self.assertEqual(starts[w], ends[w - 1])
+        self.assertEqual(ids[-1], self.vocab.sep)
+
+    def test_mask_spans_takes_priority_over_mask_span_idx(self) -> None:
+        """``mask_spans`` 指定時は ``mask_span_idx``（後方互換引数）より優先する。"""
+        segs = ["動機", "は", "空港"]
+        ids, starts, ends = encode_refiner_input(
+            self.vocab, "", segs, mask_span_idx=1, mask_spans=[0]
+        )
+        self.assertEqual(ids[starts[0]], self.vocab.mask)
+        self.assertEqual(ids[starts[1] : ends[1]], self.vocab.encode("は"))
+        self.assertEqual(ids[starts[2] : ends[2]], self.vocab.encode("空港"))
+
+    def test_encode_span_reads_shapes_and_truncation(self) -> None:
+        reads = ["どうき", "", "あ" * (MAX_READ_LEN + 5)]
+        read_ids, read_mask = encode_span_reads(self.vocab, reads)
+        self.assertEqual(read_ids.shape, (3, MAX_READ_LEN))
+        self.assertEqual(read_mask.shape, (3, MAX_READ_LEN))
+        self.assertEqual(int(read_mask[0].sum()), len(self.vocab.encode("どうき")))
+        # 空文字はマスク 0（パディング扱い）
+        self.assertEqual(int(read_mask[1].sum()), 0)
+        # 長すぎる読みは先頭 MAX_READ_LEN トークンで切る
+        self.assertEqual(int(read_mask[2].sum()), MAX_READ_LEN)
+        # 読みが無いサンプルは W=0 の空配列
+        empty_ids, empty_mask = encode_span_reads(self.vocab, None)
+        self.assertEqual(empty_ids.shape, (0, MAX_READ_LEN))
+        self.assertEqual(empty_mask.shape, (0, MAX_READ_LEN))
+
+    def test_encode_sample_and_collate_include_reads(self) -> None:
+        """``encode_sample`` / ``collate_samples`` が ``read_ids`` / ``read_mask`` を返す。"""
+        from train.surface_refiner import collate_samples
+
+        sample = make_sample()
+        sample.span_reads = ["どうき"] * sample.num_spans
+        enc = encode_sample(self.vocab, sample)
+        self.assertIn("read_ids", enc)
+        self.assertIn("read_mask", enc)
+        self.assertEqual(enc["read_ids"].shape, (sample.num_spans, MAX_READ_LEN))
+        bt = collate_samples([sample, sample], self.vocab)
+        self.assertEqual(tuple(bt["read_ids"].shape), (2, sample.num_spans, MAX_READ_LEN))
+        self.assertEqual(tuple(bt["read_mask"].shape), (2, sample.num_spans, MAX_READ_LEN))
+        # span_reads が None でも 0 埋めで形状が揃う
+        bt2 = collate_samples([make_sample()], self.vocab)
+        self.assertEqual(tuple(bt2["read_ids"].shape), (1, 7, MAX_READ_LEN))
+        self.assertEqual(int(bt2["read_mask"].sum()), 0)
+
+
+class TestPhaseBAugment(unittest.TestCase):
+    """``augment_context_slice``（3 分割）と ``augment_cmlm_masks``（可変マスク）。"""
+
+    def test_context_slice_keeps_target_window(self) -> None:
+        """対象区間だけが残り、左文脈・右文脈・読み・正解が整合する。"""
+        orig = make_multi_sample()
+        sample = make_multi_sample()
+        ok = augment_context_slice(
+            sample,
+            random.Random(0),
+            p_slice=1.0,
+            p_drop_left=0.0,
+            p_keep_right=1.0,
+        )
+        self.assertTrue(ok)
+        self.assertGreaterEqual(sample.num_spans, 2)
+        self.assertLess(sample.num_spans, orig.num_spans)
+        # 各フィールドの長さが揃っている
+        W = sample.num_spans
+        self.assertEqual(len(sample.cands), W)
+        self.assertEqual(len(sample.pred_idx), W)
+        self.assertEqual(len(sample.gold_idx), W)
+        self.assertEqual(len(sample.is_err), W)
+        self.assertEqual(len(sample.supervise_err), W)
+        self.assertEqual(len(sample.supervise_cand), W)
+        self.assertEqual(len(sample.span_reads or []), W)
+        self.assertEqual(sample.s1_scores.shape[0], W)
+        # 残った表記列が元サンプルのどこかに一致する = 連続区間の切り出しになっている
+        found = None
+        for a in range(orig.num_spans):
+            for b in range(a + 2, orig.num_spans + 1):
+                if orig.surfaces[a:b] == sample.surfaces:
+                    found = (a, b)
+                    break
+            if found:
+                break
+        self.assertIsNotNone(found)
+        a, b = found
+        # 左文脈 = 前置きの正解表記、右文脈 = 後置きの正解表記
+        left = "".join(
+            orig.cands[w][orig.gold_idx[w]]
+            if 0 <= orig.gold_idx[w] < len(orig.cands[w])
+            else orig.surfaces[w]
+            for w in range(a)
+        )
+        right = "".join(
+            orig.cands[w][orig.gold_idx[w]]
+            if 0 <= orig.gold_idx[w] < len(orig.cands[w])
+            else orig.surfaces[w]
+            for w in range(b, orig.num_spans)
+        )
+        self.assertEqual(sample.ctx, left)
+        self.assertEqual(sample.right_ctx, right)
+        # 対象区間は複数候補スパンを 1 つ以上含む（候補再採点の教師が残る）
+        self.assertTrue(
+            any(len([c for c in sample.cands[w] if c.strip()]) >= 2 for w in range(W))
+        )
+        # gold は対象区間の正解表記、read は対象区間の読み
+        self.assertEqual(sample.gold, _gold_text(sample))
+        self.assertEqual(sample.read, "".join(sample.span_reads or []))
+        # 文節 index が変わるのでマスク指定は捨てる
+        self.assertIsNone(sample.mask_span)
+        self.assertIsNone(sample.mask_spans)
+
+    def test_context_slice_probability_zero_is_noop(self) -> None:
+        sample = make_multi_sample()
+        before = (list(sample.surfaces), sample.ctx, sample.right_ctx)
+        self.assertFalse(augment_context_slice(sample, random.Random(0), p_slice=0.0))
+        self.assertEqual((list(sample.surfaces), sample.ctx, sample.right_ctx), before)
+
+    def test_context_slice_requires_min_spans(self) -> None:
+        """``num_spans < min_spans`` なら何もしない。"""
+        sample = make_sample()  # 7 文節
+        self.assertFalse(
+            augment_context_slice(sample, random.Random(0), p_slice=1.0, min_spans=10)
+        )
+        self.assertEqual(sample.num_spans, 7)
+
+    def test_context_slice_drop_left_clears_ctx(self) -> None:
+        sample = make_multi_sample()
+        ok = augment_context_slice(
+            sample, random.Random(1), p_slice=1.0, p_drop_left=1.0, p_keep_right=0.0
+        )
+        self.assertTrue(ok)
+        self.assertEqual(sample.ctx, "")
+        self.assertEqual(sample.right_ctx, "")
+
+    def test_cmlm_masks_select_multi_cand_spans(self) -> None:
+        """CMLM は複数候補スパンから選び、``supervise_err`` を落とす。"""
+        sample = make_multi_sample()
+        chosen = augment_cmlm_masks(
+            sample, random.Random(0), p_cmlm=1.0, min_ratio=0.5, max_ratio=0.5
+        )
+        self.assertTrue(chosen)
+        self.assertEqual(sample.mask_spans, chosen)
+        self.assertIsNone(sample.mask_span)
+        multi = {0, 2, 4}
+        for w in chosen:
+            self.assertIn(w, multi)
+            self.assertFalse(sample.supervise_err[w])
+        # 選ばれなかった複数候補スパンは err 教師が残る
+        for w in multi - set(chosen):
+            self.assertTrue(sample.supervise_err[w])
+        self.assertEqual(len(chosen), 2)  # round(0.5 * 3)
+
+    def test_cmlm_masks_disabled_returns_empty(self) -> None:
+        sample = make_multi_sample()
+        self.assertEqual(augment_cmlm_masks(sample, random.Random(0), p_cmlm=0.0), [])
+        self.assertIsNone(sample.mask_spans)
+
+    def test_cmlm_masks_ratio_within_bounds(self) -> None:
+        """マスク率は ``Uniform(min_ratio, max_ratio)`` の範囲に収まる。"""
+        n_multi = 3
+        for seed in range(20):
+            sample = make_multi_sample()
+            chosen = augment_cmlm_masks(
+                sample,
+                random.Random(seed),
+                p_cmlm=1.0,
+                min_ratio=0.30,
+                max_ratio=0.60,
+            )
+            self.assertGreaterEqual(len(chosen), max(1, int(round(0.30 * n_multi))))
+            self.assertLessEqual(len(chosen), max(1, int(round(0.60 * n_multi))))
+
+    def test_cmlm_masks_no_multi_cand_returns_empty(self) -> None:
+        """複数候補スパンが無ければマスクしない（学習信号が無いため）。"""
+        sample = make_sample(
+            surfaces=("は", "に"),
+            cands=(("は",), ("に",)),
+            gold_idx=(0, 0),
+            is_err=(0, 0),
+            supervise_cand=(False, False),
+        )
+        self.assertEqual(augment_cmlm_masks(sample, random.Random(0), p_cmlm=1.0), [])
+
+
+class TestPhaseBModel(unittest.TestCase):
+    """``span_dropout=1.0`` で複数マスク時も ``h_mask`` が残ること・読み埋め込み。"""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.vocab_path = os.path.join(cls.tmp.name, "vocab.txt")
+        write_vocab(cls.vocab_path)
+        cls.vocab = RefinerVocab(cls.vocab_path)
+        torch.manual_seed(0)
+        cls.model = build_surface_refiner(
+            "scratch-tiny",
+            vocab_size=cls.vocab.size,
+            span_dropout=1.0,
+            mask_token_id=cls.vocab.mask,
+            use_reading_emb=True,
+        )
+        cls.model.eval()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.tmp.cleanup()
+
+    def _batch(self, samples):
+        from train.surface_refiner import collate_samples
+
+        return collate_samples(samples, self.vocab)
+
+    def test_multiple_mask_spans_keep_h_mask(self) -> None:
+        """CMLM で複数文節をマスクしても、その全箇所で ``h_mask`` が残る。"""
+        sample = make_multi_sample()
+        sample.mask_spans = [0, 2]
+        for w in sample.mask_spans:
+            sample.supervise_err[w] = False
+        bt = self._batch([sample])
+        self.assertEqual(int((bt["input_ids"] == self.vocab.mask).sum()), 2)
+
+        seen = []
+
+        def hook(_module, inputs, _output):
+            seen.append(inputs[0].detach().clone())
+
+        h = self.model.cand_proj.register_forward_hook(hook)
+        try:
+            with torch.no_grad():
+                self.model(
+                    bt["input_ids"], bt["attention_mask"], bt["starts"], bt["ends"],
+                    bt["cand_ids"], bt["cand_mask"],
+                )
+        finally:
+            h.remove()
+
+        span_ctx = seen[0][0, :, 2 * self.model.hidden :]  # (W, D)
+        self.assertGreater(float(span_ctx[0].abs().max()), 1e-3)
+        self.assertGreater(float(span_ctx[2].abs().max()), 1e-3)
+        others = [w for w in range(span_ctx.shape[0]) if w not in (0, 2)]
+        self.assertLess(float(span_ctx[others].abs().max()), 1e-8)
+
+    def _read_model(self) -> SurfaceRefiner:
+        """読み埋め込みありのテスト用モデル（テストごとに独立に作る）。"""
+        torch.manual_seed(0)
+        return build_surface_refiner(
+            "scratch-tiny",
+            vocab_size=self.vocab.size,
+            span_dropout=1.0,
+            mask_token_id=self.vocab.mask,
+            use_reading_emb=True,
+        ).eval()
+
+    def test_reading_emb_zero_init_matches_baseline(self) -> None:
+        """``read_proj`` / 位置埋め込みはゼロ初期化なので、初期出力はベースラインと一致する。"""
+        model = self._read_model()
+        sample = make_multi_sample()
+        bt = self._batch([sample])
+        self.assertTrue(model.use_reading_emb)
+        self.assertEqual(float(model.read_proj.weight.detach().abs().sum()), 0.0)
+        self.assertEqual(float(model.read_proj.bias.detach().abs().sum()), 0.0)
+        self.assertEqual(float(model.read_pos_emb.weight.detach().abs().sum()), 0.0)
+        self.assertGreater(int(bt["read_mask"].sum()), 0)
+        with torch.no_grad():
+            err_a, cand_a = model(
+                bt["input_ids"], bt["attention_mask"], bt["starts"], bt["ends"],
+                bt["cand_ids"], bt["cand_mask"],
+            )
+            err_b, cand_b = model(
+                bt["input_ids"], bt["attention_mask"], bt["starts"], bt["ends"],
+                bt["cand_ids"], bt["cand_mask"], bt["read_ids"], bt["read_mask"],
+            )
+        self.assertLess(float((err_a - err_b).abs().max()), 1e-6)
+        self.assertLess(float((cand_a - cand_b).abs().max()), 1e-6)
+
+    def test_reading_emb_changes_outputs_after_update(self) -> None:
+        """``read_proj`` に値を入れれば読みで出力が変わる（勾配が通る経路であること）。"""
+        model = self._read_model()
+        bt = self._batch([make_multi_sample()])
+        with torch.no_grad():
+            _e, cand_base = model(
+                bt["input_ids"], bt["attention_mask"], bt["starts"], bt["ends"],
+                bt["cand_ids"], bt["cand_mask"],
+            )
+            _e2, cand_read = model(
+                bt["input_ids"], bt["attention_mask"], bt["starts"], bt["ends"],
+                bt["cand_ids"], bt["cand_mask"], bt["read_ids"], bt["read_mask"],
+            )
+            # ゼロ初期化なので読みを渡しても出力は変わらない
+            self.assertLess(float((cand_base - cand_read).abs().max()), 1e-6)
+            g = torch.Generator().manual_seed(3)
+            for p_ in (model.read_proj.weight, model.read_proj.bias):
+                p_.copy_(torch.randn(p_.shape, generator=g) * 0.1)
+            _e3, cand_after = model(
+                bt["input_ids"], bt["attention_mask"], bt["starts"], bt["ends"],
+                bt["cand_ids"], bt["cand_mask"], bt["read_ids"], bt["read_mask"],
+            )
+        self.assertGreater(float((cand_read - cand_after).abs().max()), 1e-4)
+
+    def test_reading_emb_backward_reaches_read_proj(self) -> None:
+        """読み埋め込みを使った forward の損失から ``read_proj`` へ勾配が流れる。"""
+        model = self._read_model()
+        bt = self._batch([make_multi_sample()])
+        with torch.no_grad():
+            model.read_proj.weight.copy_(torch.full(model.read_proj.weight.shape, 0.01))
+        err, cand = model(
+            bt["input_ids"], bt["attention_mask"], bt["starts"], bt["ends"],
+            bt["cand_ids"], bt["cand_mask"], bt["read_ids"], bt["read_mask"],
+        )
+        losses = refiner_losses(err, cand, bt)
+        losses["total"].backward()
+        self.assertIsNotNone(model.read_proj.weight.grad)
+        self.assertGreater(float(model.read_proj.weight.grad.abs().sum()), 0.0)
+        model.zero_grad(set_to_none=True)
+
+    def test_opset17_eight_inputs_matches_torch(self) -> None:
+        """読み埋め込みありの 8 入力 ONNX（opset 17）が PyTorch と一致する。"""
+        import onnx
+        import onnxruntime as ort
+
+        from train.export_refiner_onnx import (
+            _DYNAMIC_AXES_READ,
+            _INPUT_NAMES_READ,
+            make_dummy_inputs,
+        )
+
+        torch.manual_seed(5)
+        model = build_surface_refiner(
+            "scratch-tiny",
+            vocab_size=self.vocab.size,
+            span_dropout=1.0,
+            mask_token_id=self.vocab.mask,
+            use_reading_emb=True,
+        ).eval()
+        with torch.no_grad():
+            g = torch.Generator().manual_seed(11)
+            model.read_proj.weight.copy_(
+                torch.randn(model.read_proj.weight.shape, generator=g) * 0.2
+            )
+            model.read_proj.bias.copy_(
+                torch.randn(model.read_proj.bias.shape, generator=g) * 0.2
+            )
+            model.read_pos_emb.weight.copy_(
+                torch.randn(model.read_pos_emb.weight.shape, generator=g) * 0.1
+            )
+            model.read_pos_gate.weight.copy_(
+                torch.randn(model.read_pos_gate.weight.shape, generator=g) * 0.1
+            )
+        net = InferenceRefinerWithRead(model).eval()
+        read_len = 8
+        shapes = [(1, 40, 6), (2, 56, 10)]
+        feeds = [
+            make_dummy_inputs(
+                b, s, w, MAX_K, MAX_CAND_LEN, self.vocab.size, seed=i, read_len=read_len
+            )
+            for i, (b, s, w) in enumerate(shapes)
+        ]
+        for feed in feeds:
+            self.assertEqual(feed["read_ids"].shape[-1], read_len)
+            self.assertGreater(int((feed["read_mask"] == 0).sum()), 0)
+        with torch.no_grad():
+            refs = [net(*[torch.from_numpy(f[n]) for n in _INPUT_NAMES_READ]) for f in feeds]
+            path = os.path.join(self.tmp.name, "phaseb_read.onnx")
+            torch.onnx.export(
+                net,
+                tuple(torch.from_numpy(feeds[0][n]) for n in _INPUT_NAMES_READ),
+                path,
+                input_names=_INPUT_NAMES_READ,
+                output_names=["err_logits", "cand_logits"],
+                dynamic_axes=_DYNAMIC_AXES_READ,
+                opset_version=17,
+                do_constant_folding=True,
+                dynamo=False,
+            )
+        model_onnx = onnx.load(path)
+        self.assertEqual(model_onnx.opset_import[0].version, 17)
+        self.assertEqual([i.name for i in model_onnx.graph.input], _INPUT_NAMES_READ)
+        sess = ort.InferenceSession(path, providers=["CPUExecutionProvider"])
+        for (b, seq, w), feed, ref in zip(shapes, feeds, refs):
+            out = sess.run(None, feed)
+            self.assertEqual(tuple(out[0].shape), (b, w))
+            self.assertEqual(tuple(out[1].shape), (b, w, MAX_K))
+            self.assertLess(float(np.max(np.abs(ref[0].numpy() - out[0]))), 1e-4)
+            self.assertLess(float(np.max(np.abs(ref[1].numpy() - out[1]))), 1e-4)
+
+
+class TestMarginLoss(unittest.TestCase):
+    """``refiner_losses`` の対照マージン損失（``margin_weight`` / ``margin``）。"""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.vocab_path = os.path.join(cls.tmp.name, "vocab.txt")
+        write_vocab(cls.vocab_path)
+        cls.vocab = RefinerVocab(cls.vocab_path)
+        torch.manual_seed(0)
+        cls.model = build_surface_refiner("scratch-tiny", vocab_size=cls.vocab.size)
+        cls.model.eval()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.tmp.cleanup()
+
+    def _batch(self, samples):
+        from train.surface_refiner import collate_samples
+
+        return collate_samples(samples, self.vocab)
+
+    def _forward(self, samples):
+        bt = self._batch(samples)
+        err, cand = self.model(
+            bt["input_ids"], bt["attention_mask"], bt["starts"], bt["ends"],
+            bt["cand_ids"], bt["cand_mask"],
+        )
+        return bt, err, cand
+
+    def test_default_keeps_previous_total(self) -> None:
+        """``margin_weight=0``（既定）では従来と同じ総損失になる。"""
+        bt, err, cand = self._forward([make_sample()])
+        losses = refiner_losses(err, cand, bt, err_pos_weight=3.0, cand_raw_weight=0.3)
+        expected = losses["err"] + losses["cand_fused"] + 0.3 * losses["cand_raw"]
+        self.assertAlmostEqual(float(losses["total"]), float(expected), places=6)
+        # ``"margin"`` は常に実測用に返すが、重み 0 なので総損失には効かない
+        with_m = refiner_losses(err, cand, bt, margin_weight=0.0, margin=1000.0)
+        self.assertAlmostEqual(float(with_m["total"]), float(expected), places=6)
+
+    def test_margin_is_added_with_weight(self) -> None:
+        """``margin_weight`` 倍した ``L_margin`` が ``total`` に加算される。"""
+        bt, err, cand = self._forward([make_multi_sample()])
+        base = refiner_losses(err, cand, bt, err_pos_weight=3.0, cand_raw_weight=0.3)
+        with_m = refiner_losses(
+            err,
+            cand,
+            bt,
+            err_pos_weight=3.0,
+            cand_raw_weight=0.3,
+            margin_weight=2.0,
+            margin=1000.0,
+        )
+        self.assertGreater(float(with_m["margin"]), 0.0)
+        diff = float(with_m["total"] - base["total"])
+        self.assertAlmostEqual(diff, 2.0 * float(with_m["margin"]), places=5)
+
+    def test_margin_grows_with_larger_margin(self) -> None:
+        """``margin`` を大きくすると ``relu`` が効いて損失が増える（単調）。"""
+        bt, err, cand = self._forward([make_multi_sample()])
+        small = refiner_losses(err, cand, bt, margin_weight=1.0, margin=0.0)
+        large = refiner_losses(err, cand, bt, margin_weight=1.0, margin=1000.0)
+        self.assertGreater(float(large["margin"]), float(small["margin"]))
+
+    def test_margin_gradient_flows_to_cand_logits(self) -> None:
+        """マージン損失だけで ``cand_logits`` に勾配が流れる。"""
+        bt, err, cand = self._forward([make_multi_sample()])
+        cand = cand.detach().clone().requires_grad_(True)
+        losses = refiner_losses(
+            err.detach(), cand, bt, margin_weight=1.0, margin=1000.0, cand_raw_weight=0.0
+        )
+        losses["margin"].backward()
+        self.assertIsNotNone(cand.grad)
+        self.assertGreater(float(cand.grad.abs().sum()), 0.0)
+        # 正解と最難負例の両方に勾配が乗る（hinge が有効な行）
+        gold = bt["cand_labels"].clamp(min=0)
+        grad_gold = torch.gather(cand.grad, -1, gold.unsqueeze(-1))
+        self.assertGreater(float(grad_gold.abs().sum()), 0.0)
+
+    def test_margin_zero_when_single_valid_candidate(self) -> None:
+        """有効候補が 1 件だけのスパンはマージン損失の対象外。"""
+        sample = make_sample(
+            surfaces=("は", "に"),
+            cands=(("は",), ("に",)),
+            gold_idx=(0, 0),
+            is_err=(0, 0),
+            supervise_cand=(True, True),
+        )
+        bt = self._batch([sample])
+        err, cand = self.model(
+            bt["input_ids"], bt["attention_mask"], bt["starts"], bt["ends"],
+            bt["cand_ids"], bt["cand_mask"],
+        )
+        losses = refiner_losses(err, cand, bt, margin_weight=1.0, margin=1000.0)
+        self.assertEqual(float(losses["margin"]), 0.0)
+
+
+class TestRunnerMetadata(unittest.TestCase):
+    """``OnnxRefinerRunner`` が ONNX メタデータから Phase B の推論形式を復元すること。"""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        import onnx
+
+        from train.export_refiner_onnx import (
+            _DYNAMIC_AXES_READ,
+            _INPUT_NAMES_READ,
+            attach_metadata,
+            make_dummy_inputs,
+        )
+
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.vocab_path = os.path.join(cls.tmp.name, "vocab.txt")
+        write_vocab(cls.vocab_path)
+        cls.vocab = RefinerVocab(cls.vocab_path)
+        torch.manual_seed(0)
+        model = build_surface_refiner(
+            "scratch-tiny",
+            vocab_size=cls.vocab.size,
+            span_dropout=1.0,
+            mask_token_id=cls.vocab.mask,
+            use_reading_emb=True,
+            max_read_len=6,
+        ).eval()
+        with torch.no_grad():
+            g = torch.Generator().manual_seed(7)
+            model.read_proj.weight.copy_(
+                torch.randn(model.read_proj.weight.shape, generator=g) * 0.1
+            )
+        net = InferenceRefinerWithRead(model).eval()
+        feed = make_dummy_inputs(
+            1, 40, 4, MAX_K, MAX_CAND_LEN, cls.vocab.size, seed=0, read_len=6
+        )
+        cls.path = os.path.join(cls.tmp.name, "runner.onnx")
+        with torch.no_grad():
+            torch.onnx.export(
+                net,
+                tuple(torch.from_numpy(feed[n]) for n in _INPUT_NAMES_READ),
+                cls.path,
+                input_names=_INPUT_NAMES_READ,
+                output_names=["err_logits", "cand_logits"],
+                dynamic_axes=_DYNAMIC_AXES_READ,
+                opset_version=17,
+                do_constant_folding=True,
+                dynamo=False,
+            )
+        attach_metadata(
+            cls.path,
+            {
+                "acc_type": "char",
+                "vocab_type": "char",
+                "tokenizer": cls.vocab_path,
+                "max_ctx": 32,
+                "k": MAX_K,
+                "cand_len": MAX_CAND_LEN,
+                "gamma_cand": "1.0",
+                "has_reading_emb": 1,
+                "max_read_len": 6,
+                "mid_no_sep": 1,
+                "max_right_ctx": 4,
+            },
+        )
+        onnx.load(cls.path)  # 読み直せること（メタデータ書き込みの健全性）
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.tmp.cleanup()
+
+    def test_runner_reads_phase_b_metadata(self) -> None:
+        from train.eval_surface_refiner import OnnxRefinerRunner
+
+        runner = OnnxRefinerRunner(self.path, self.vocab_path, threads=1)
+        self.assertTrue(runner.has_reading_emb)
+        self.assertEqual(runner.max_read_len, 6)
+        self.assertTrue(runner.mid_no_sep)
+        self.assertEqual(runner.max_right_ctx, 4)
+        # 読み埋め込みありの ONNX は read_ids / read_mask を渡さないと実行できない
+        # （= runner が自動で渡していることの証明）
+        sample = make_multi_sample()
+        err, cand = runner.run(sample)
+        self.assertEqual(err.shape, (sample.num_spans,))
+        self.assertEqual(cand.shape, (sample.num_spans, MAX_K))
+
+    def test_runner_mid_no_sep_override(self) -> None:
+        from train.eval_surface_refiner import OnnxRefinerRunner
+
+        runner = OnnxRefinerRunner(self.path, self.vocab_path, threads=1, mid_no_sep=False)
+        self.assertFalse(runner.mid_no_sep)
+        # 既定（None）はメタデータに従う = 既存挙動と互換
+        self.assertTrue(OnnxRefinerRunner(self.path, self.vocab_path, threads=1).mid_no_sep)
+
+
+
+# ---------------------------------------------------------------------------
+# Phase C（PathHead / 3 出力 ONNX / 多分割パス学習のスモーク）
+# ---------------------------------------------------------------------------
+
+# テスト用語彙の最大 id より大きい埋め込みサイズ（vocab.txt は重複文字を含むので
+# ``RefinerVocab.size`` より実際の id が 1 大きくなることがある）
+PHASE_C_VOCAB_SIZE = 32
+
+
+def make_nbest_record() -> dict:
+    """``train_refiner_paths`` 用の合成 N-best レコード（``span_cands`` 付き）。
+
+    ``read`` は各経路の読みを連結した 15 文字で、経路の ``(start, end)`` と一致する。
+    ``gold = 0``（``同機`` の経路）で、``paths[2]`` だけ分割が異なる。
+    """
+    span_cands = [
+        [0, 2, ["同機", "動機", "道義"]],
+        [2, 3, ["は"]],
+        [3, 5, ["空", "空港"]],
+        [3, 7, ["空港", "空", "港"]],
+        [5, 7, ["港"]],
+        [7, 8, ["に"]],
+        [8, 13, ["着陸"]],
+        [13, 15, ["した"]],
+    ]
+    paths = [
+        [[0, 2, "同機"], [2, 3, "は"], [3, 7, "空港"], [7, 8, "に"], [8, 13, "着陸"], [13, 15, "した"]],
+        [[0, 2, "動機"], [2, 3, "は"], [3, 7, "空港"], [7, 8, "に"], [8, 13, "着陸"], [13, 15, "した"]],
+        [[0, 2, "道義"], [2, 3, "は"], [3, 5, "空"], [5, 7, "港"], [7, 8, "に"], [8, 13, "着陸"], [13, 15, "した"]],
+        [[0, 2, "動機"], [2, 3, "は"], [3, 7, "港"], [7, 8, "に"], [8, 13, "着陸"], [13, 15, "した"]],
+    ]
+    return {
+        "ctx": "私は",
+        "read": "どうきはくうこうにちゃくりくした",
+        "paths": paths,
+        "base_cost": [10.0, 11.0, 12.0, 13.0],
+        "base_cost_gen": [11.0, 12.0, 13.0, 14.0],
+        "span_cands": span_cands,
+        "gold": 0,
+        "head": {"reading": "どうき", "gold": "同機", "prior": None, "prior_wrong": False},
+        "src": "test",
+        "kind": "general",
+    }
+
+
+class TestPathHead(unittest.TestCase):
+    """``use_path_head`` の出力形状・ゼロ初期化・パディングスパン非汚染。"""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.vocab_path = os.path.join(cls.tmp.name, "vocab.txt")
+        write_vocab(cls.vocab_path)
+        cls.vocab = RefinerVocab(cls.vocab_path)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.tmp.cleanup()
+
+    def _model(self, use_path_head: bool = True, use_reading_emb: bool = True) -> SurfaceRefiner:
+        torch.manual_seed(0)
+        return build_surface_refiner(
+            "scratch-tiny",
+            vocab_size=PHASE_C_VOCAB_SIZE,
+            mask_token_id=self.vocab.mask,
+            use_reading_emb=use_reading_emb,
+            max_read_len=6,
+            use_path_head=use_path_head,
+        ).eval()
+
+    def _batch(self, samples):
+        from train.surface_refiner import collate_samples
+
+        return collate_samples(samples, self.vocab, max_read_len=6)
+
+    def _args(self, bt):
+        return (
+            bt["input_ids"],
+            bt["attention_mask"],
+            bt["starts"],
+            bt["ends"],
+            bt["cand_ids"],
+            bt["cand_mask"],
+            bt["read_ids"],
+            bt["read_mask"],
+        )
+
+    def test_forward_with_path_shapes_and_zero_init(self) -> None:
+        """3 出力の形状・最終層ゼロ初期化（ステップ 0 で path_logits = 0）・2 出力互換。"""
+        model = self._model()
+        self.assertTrue(model.use_path_head)
+        self.assertEqual(float(model.path_head[3].weight.detach().abs().sum()), 0.0)
+        self.assertEqual(float(model.path_head[3].bias.detach().abs().sum()), 0.0)
+        self.assertAlmostEqual(float(model.path_w_cost.detach()), 1.0, places=6)
+        self.assertAlmostEqual(float(model.path_w_head.detach()), 1.0, places=6)
+        self.assertAlmostEqual(float(model.path_w_err.detach()), 0.5, places=6)
+        self.assertAlmostEqual(float(model.path_w_cand.detach()), 0.5, places=6)
+
+        bt = self._batch([make_sample(), make_multi_sample()])
+        B, W = bt["starts"].shape
+        with torch.no_grad():
+            err, cand, path_logits = model.forward_with_path(*self._args(bt))
+            err2, cand2 = model(*self._args(bt))
+        self.assertEqual(tuple(err.shape), (B, W))
+        self.assertEqual(tuple(cand.shape), (B, W, MAX_K))
+        self.assertEqual(tuple(path_logits.shape), (B,))
+        # ゼロ初期化なので初期の path_logits は厳密に 0
+        self.assertLess(float(path_logits.abs().max()), 1e-7)
+        # ``forward`` は従来どおり 2 値（後方互換）
+        self.assertLess(float((err - err2).abs().max()), 1e-7)
+        self.assertLess(float((cand - cand2).abs().max()), 1e-7)
+
+    def test_path_logits_become_nonzero_after_learning(self) -> None:
+        """最終層に値を入れれば path_logits が動く（= 学習可能な経路）こと。"""
+        model = self._model()
+        bt = self._batch([make_sample(), make_multi_sample()])
+        with torch.no_grad():
+            g = torch.Generator().manual_seed(3)
+            model.path_head[3].weight.copy_(torch.randn(model.path_head[3].weight.shape, generator=g))
+            _e, _c, path_logits = model.forward_with_path(*self._args(bt))
+        self.assertGreater(float(path_logits.abs().max()), 1e-3)
+        # バッチ内で経路ごとに違う値になる（同じ値の使い回しではない）
+        self.assertGreater(float((path_logits[0] - path_logits[1]).abs()), 1e-6)
+
+    def test_padded_spans_do_not_pollute_path_logits(self) -> None:
+        """短いサンプルを長いサンプルと混ぜても path_logits が変わらない。"""
+        model = self._model()
+        with torch.no_grad():
+            g = torch.Generator().manual_seed(5)
+            model.path_head[3].weight.copy_(torch.randn(model.path_head[3].weight.shape, generator=g))
+            model.path_head[3].bias.copy_(torch.randn(model.path_head[3].bias.shape, generator=g) * 0.1)
+
+        short = make_multi_sample()  # 6 文節
+        long = make_sample()  # 7 文節
+        self.assertLess(short.num_spans, long.num_spans)
+        with torch.no_grad():
+            alone = self._batch([short])
+            _e, _c, pl_alone = model.forward_with_path(*self._args(alone))
+            mixed = self._batch([short, long])
+            _e2, _c2, pl_mixed = model.forward_with_path(*self._args(mixed))
+        self.assertEqual(int(mixed["starts"].shape[1]), long.num_spans)
+        # パディングスパンは有効スパン平均から除外されるので値は一致する
+        self.assertLess(float((pl_alone[0] - pl_mixed[0]).abs()), 1e-6)
+
+    def test_without_path_head_returns_zeros(self) -> None:
+        """``use_path_head=False`` のモデルは ``use_path_head`` の属性が無く、0 を返す。"""
+        model = self._model(use_path_head=False)
+        self.assertFalse(model.use_path_head)
+        self.assertFalse(hasattr(model, "path_head"))
+        bt = self._batch([make_sample()])
+        with torch.no_grad():
+            err, cand, path_logits = model.forward_with_path(*self._args(bt))
+        self.assertEqual(tuple(path_logits.shape), (int(err.shape[0]),))
+        self.assertEqual(float(path_logits.abs().max()), 0.0)
+
+    def test_inference_wrapper_three_outputs(self) -> None:
+        """ONNX 用ラッパーが ``use_path_head`` に応じて 2 / 3 出力を返す。"""
+        bt = self._batch([make_sample()])
+        with torch.no_grad():
+            out2 = InferenceRefinerWithRead(self._model(use_path_head=False))(*self._args(bt))
+            out3 = InferenceRefinerWithRead(self._model(use_path_head=True))(*self._args(bt))
+        self.assertEqual(len(out2), 2)
+        self.assertEqual(len(out3), 3)
+
+    def test_apply_teacher_init_copies_path_head(self) -> None:
+        """``apply_teacher_init`` が ``path_head`` と ``log_path_w_*`` も転写する。"""
+        teacher = self._model()
+        with torch.no_grad():
+            teacher.path_head[3].weight.fill_(0.5)
+            teacher.path_head[3].bias.fill_(0.25)
+        student = self._model()
+        copied = apply_teacher_init(student, teacher.state_dict())
+        self.assertEqual(
+            float(student.path_head[3].weight.detach().sum()),
+            float(teacher.path_head[3].weight.detach().sum()),
+        )
+        self.assertEqual(float(student.path_head[3].bias.detach().max()), 0.25)
+        self.assertGreater(copied["heads"], 0)
+
+
+class TestPhaseCPathOnnx(unittest.TestCase):
+    """読み埋め込み + 経路スコアヘッドの 3 出力 opset 17 一致と ``exclude_mlp_wo``。"""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.vocab_path = os.path.join(cls.tmp.name, "vocab.txt")
+        write_vocab(cls.vocab_path)
+        cls.vocab = RefinerVocab(cls.vocab_path)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.tmp.cleanup()
+
+    def test_opset17_three_outputs_match_torch(self) -> None:
+        """8 入力 3 出力（path_logits 付き）の ONNX が PyTorch と一致する。"""
+        import onnx
+        import onnxruntime as ort
+
+        from train.export_refiner_onnx import (
+            _INPUT_NAMES_READ,
+            dynamic_axes_for,
+            make_dummy_inputs,
+            output_names_for,
+        )
+
+        torch.manual_seed(5)
+        model = build_surface_refiner(
+            "scratch-tiny",
+            vocab_size=PHASE_C_VOCAB_SIZE,
+            mask_token_id=self.vocab.mask,
+            use_reading_emb=True,
+            max_read_len=8,
+            use_path_head=True,
+        ).eval()
+        with torch.no_grad():
+            g = torch.Generator().manual_seed(13)
+            # ゼロ初期化のままだと path_logits が 0 になり検証にならないので値を入れる
+            for p_ in (model.path_head[0].weight, model.path_head[0].bias,
+                       model.path_head[3].weight, model.path_head[3].bias):
+                p_.copy_(torch.randn(p_.shape, generator=g) * 0.2)
+        net = InferenceRefinerWithRead(model).eval()
+        shapes = [(1, 40, 6), (2, 56, 10)]
+        feeds = [
+            make_dummy_inputs(
+                b, s, w, MAX_K, MAX_CAND_LEN, PHASE_C_VOCAB_SIZE, seed=i, read_len=8
+            )
+            for i, (b, s, w) in enumerate(shapes)
+        ]
+        out_names = output_names_for(True)
+        axes = dynamic_axes_for(True, True)
+        self.assertEqual(out_names, ["err_logits", "cand_logits", "path_logits"])
+        self.assertEqual(axes["path_logits"], {0: "batch"})
+        with torch.no_grad():
+            refs = [
+                net(*[torch.from_numpy(f[n]) for n in _INPUT_NAMES_READ]) for f in feeds
+            ]
+            path = os.path.join(self.tmp.name, "phasec_path.onnx")
+            torch.onnx.export(
+                net,
+                tuple(torch.from_numpy(feeds[0][n]) for n in _INPUT_NAMES_READ),
+                path,
+                input_names=_INPUT_NAMES_READ,
+                output_names=out_names,
+                dynamic_axes=axes,
+                opset_version=17,
+                do_constant_folding=True,
+                dynamo=False,
+            )
+        model_onnx = onnx.load(path)
+        self.assertEqual(model_onnx.opset_import[0].version, 17)
+        self.assertEqual([o.name for o in model_onnx.graph.output], out_names)
+        sess = ort.InferenceSession(path, providers=["CPUExecutionProvider"])
+        for (b, seq, w), feed, ref in zip(shapes, feeds, refs):
+            out = sess.run(None, feed)
+            self.assertEqual(len(out), 3)
+            self.assertEqual(tuple(out[2].shape), (b,))
+            # ゼロ初期化ではないので path_logits も比較対象として意味がある
+            self.assertGreater(float(np.max(np.abs(out[2]))), 1e-3)
+            for i in range(3):
+                self.assertLess(float(np.max(np.abs(ref[i].numpy() - out[i]))), 1e-4)
+
+    def test_exclude_mlp_wo_excludes_modernbert_wo(self) -> None:
+        """``exclude_mlp_wo`` が ModernBERT の ``/mlp/Wo/`` を量子化から除外する。"""
+        import onnxruntime as ort
+        from transformers import ModernBertConfig, ModernBertModel
+
+        from train.export_refiner_onnx import (
+            _INPUT_NAMES,
+            make_dummy_inputs,
+            quantize_variant,
+        )
+
+        torch.manual_seed(3)
+        cfg = ModernBertConfig(
+            vocab_size=PHASE_C_VOCAB_SIZE,
+            hidden_size=64,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            intermediate_size=128,
+            max_position_embeddings=128,
+            pad_token_id=3,
+            eos_token_id=2,
+            bos_token_id=1,
+            cls_token_id=1,
+            sep_token_id=2,
+        )
+        model = SurfaceRefiner(
+            ModernBertModel(cfg), 64, dropout=0.0, span_dropout=1.0,
+            mask_token_id=self.vocab.mask, use_path_head=True,
+        ).eval()
+        feed = make_dummy_inputs(
+            1, 32, 3, MAX_K, MAX_CAND_LEN, PHASE_C_VOCAB_SIZE, seed=0
+        )
+        fp32_path = os.path.join(self.tmp.name, "mb_path_fp32.onnx")
+        with torch.no_grad():
+            torch.onnx.export(
+                InferenceRefiner(model).eval(),
+                tuple(torch.from_numpy(feed[n]) for n in _INPUT_NAMES),
+                fp32_path,
+                input_names=_INPUT_NAMES,
+                output_names=["err_logits", "cand_logits", "path_logits"],
+                dynamic_axes={"input_ids": {0: "batch"}, "path_logits": {0: "batch"}},
+                opset_version=17,
+                do_constant_folding=True,
+                dynamo=False,
+            )
+        # ``exclude_mlp_wo`` の判定に使う名前がグラフに実在すること
+        import onnx
+
+        graph = onnx.load(fp32_path).graph
+        wo_nodes = [n.name for n in graph.node if n.op_type in ("MatMul", "Gemm") and "/mlp/Wo/" in n.name]
+        self.assertTrue(wo_nodes, "ModernBERT の /mlp/Wo/ ノードが見つかりません")
+
+        int8_path = os.path.join(self.tmp.name, "mb_path_nomlpwo.onnx")
+        n_head, n_gather = quantize_variant(
+            fp32_path, int8_path, exclude_heads=True, exclude_mlp_wo=True
+        )
+        self.assertGreater(n_head, 0)  # path_* を含む出力ヘッドは常に除外される
+        self.assertEqual(n_gather, 0)
+        # 量子化後も同じ形で推論でき、fp32 とほぼ一致する（除外が効いていることの確認）
+        ref = ort.InferenceSession(fp32_path, providers=["CPUExecutionProvider"]).run(None, feed)
+        out = ort.InferenceSession(int8_path, providers=["CPUExecutionProvider"]).run(None, feed)
+        self.assertEqual(len(out), 3)
+        for i in range(3):
+            self.assertLess(float(np.max(np.abs(ref[i] - out[i]))), 0.2)
+
+
+class TestTrainRefinerPaths(unittest.TestCase):
+    """``train/train_refiner_paths.py`` のバッチ構築・forward・勾配逆伝播スモーク。"""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.vocab_path = os.path.join(cls.tmp.name, "vocab.txt")
+        write_vocab(cls.vocab_path)
+        cls.vocab = RefinerVocab(cls.vocab_path)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.tmp.cleanup()
+
+    def _cfg(self) -> dict:
+        return dict(
+            max_paths=8,
+            max_ctx=32,
+            max_k=MAX_K,
+            cand_len=MAX_CAND_LEN,
+            max_read_len=6,
+            max_right_ctx=4,
+        )
+
+    def _model(self) -> SurfaceRefiner:
+        torch.manual_seed(0)
+        return build_surface_refiner(
+            "scratch-tiny",
+            vocab_size=PHASE_C_VOCAB_SIZE,
+            mask_token_id=self.vocab.mask,
+            use_reading_emb=True,
+            max_read_len=6,
+            use_path_head=True,
+        )
+
+    def test_select_paths_keeps_gold_and_other_segmentation(self) -> None:
+        """経路選択が gold と分割の異なる経路を必ず含む。"""
+        from train.train_refiner_paths import select_paths
+
+        sel = select_paths(make_nbest_record(), 8)
+        self.assertIsNotNone(sel)
+        picked, gold_pos = sel
+        self.assertIn(0, picked)
+        self.assertEqual(picked[gold_pos], 0)
+        # 分割の異なる経路（``paths[2]`` は 6 文節、``paths[0]`` は 5 文節）を含む
+        sigs = {
+            tuple((s, e) for s, e, _ in make_nbest_record()["paths"][p]) for p in picked
+        }
+        self.assertGreaterEqual(len(sigs), 2)
+        self.assertIn(2, picked)
+
+    def test_build_batch_shapes_and_labels(self) -> None:
+        """``build_batch`` が P 行 + 補助 2 行のバッチと正解位置を作る。"""
+        from train.train_refiner_paths import build_batch
+
+        batch = build_batch(make_nbest_record(), self.vocab, **self._cfg())
+        self.assertIsNotNone(batch)
+        P = int(batch["num_paths"])
+        self.assertEqual(P, 4)
+        self.assertEqual(int(batch["gold_pos"]), 0)
+        self.assertEqual(tuple(batch["base_cost"].shape), (P,))
+        # 経路 P 本 + 補助（gold / 先頭誤り経路）
+        self.assertEqual(int(batch["input_ids"].shape[0]), P + 2)
+        self.assertEqual(tuple(batch["cand_labels"].shape[:2]), (P + 2, batch["starts"].shape[1]))
+        # 補助行の誤りラベルは「gold の (s, e, surf) 集合に無いスパン」だけ 1
+        self.assertGreater(float(batch["err_labels"][P + 1].sum()), 0.0)
+        self.assertEqual(float(batch["err_labels"][P].sum()), 0.0)  # gold 経路
+        self.assertGreater(float(batch["cand_weight"][P].sum()), 0.0)
+        # 読み（``span_reads = read[s:e]``）が入っている
+        self.assertGreater(int(batch["read_mask"].sum()), 0)
+
+    def test_record_loss_backward_reaches_heads(self) -> None:
+        """``record_loss`` が有限値を返し、path_head / 両ヘッドへ勾配が流れる。"""
+        from train.train_refiner_paths import build_batch, record_loss
+
+        model = self._model()
+        batch = build_batch(make_nbest_record(), self.vocab, **self._cfg())
+        loss, stats = record_loss(model, batch, aux_weight=0.3)
+        self.assertTrue(torch.isfinite(loss))
+        self.assertIn("list", stats)
+        self.assertIn("aux_err", stats)
+        loss.backward()
+        self.assertIsNotNone(model.path_head[3].weight.grad)
+        self.assertGreater(float(model.path_head[3].weight.grad.abs().sum()), 0.0)
+        self.assertGreater(float(model.err_head[3].weight.grad.abs().sum()), 0.0)
+        self.assertGreater(float(model.cand_head[3].weight.grad.abs().sum()), 0.0)
+        model.zero_grad(set_to_none=True)
+
+    def test_freeze_backbone_updates_only_path_params(self) -> None:
+        """``--freeze-backbone`` 相当の凍結で v3 本体が 1 bit も変わらない。
+
+        ``freeze_backbone`` の後は ``path_head`` と ``log_path_w_*`` だけが学習対象に
+        なり、ステップを 1 回進めてもエンコーダ / ``err_head`` / ``cand_head`` の重みは
+        ビット一致のまま（= v3 の性能が無劣化）であることを確認する。
+        """
+        from train.train_refiner_paths import build_batch, freeze_backbone, record_loss
+
+        model = self._model()
+        model.train()
+        frozen = freeze_backbone(model)
+        self.assertGreater(len(frozen), 0)
+        trainable = {n for n, p in model.named_parameters() if p.requires_grad}
+        self.assertTrue(all(
+            n.startswith("path_head.") or n.startswith("log_path_w_") for n in trainable
+        ))
+        self.assertIn("path_head.0.weight", trainable)
+        self.assertIn("path_head.3.weight", trainable)
+        self.assertIn("log_path_w_head", trainable)
+        self.assertNotIn("err_head.0.weight", trainable)
+        self.assertNotIn("cand_head.0.weight", trainable)
+        self.assertFalse(any(n.startswith("encoder") for n in trainable))
+
+        # 最終層はゼロ初期化されているので、そのままだと path_head の手前へ勾配が
+        # 出ない。学習が進んだ状態を模して小さな値を入れてから 1 ステップ回す。
+        with torch.no_grad():
+            g = torch.Generator().manual_seed(7)
+            model.path_head[3].weight.copy_(
+                torch.randn(model.path_head[3].weight.shape, generator=g) * 0.05
+            )
+        before = {n: p.detach().clone() for n, p in model.named_parameters()}
+
+        params = [p for p in model.parameters() if p.requires_grad]
+        opt = torch.optim.AdamW(params, lr=1e-3, weight_decay=0.01)
+        batch = build_batch(make_nbest_record(), self.vocab, **self._cfg())
+        # 凍結時は補助損失を回さない（main が aux_weight=0.0 に落とすのと同じ経路）
+        loss, stats = record_loss(model, batch, aux_weight=0.0)
+        self.assertTrue(torch.isfinite(loss))
+        self.assertEqual(float(stats["aux_err"]), 0.0)
+        self.assertEqual(float(stats["aux_cand"]), 0.0)
+        loss.backward()
+        self.assertIsNone(model.err_head[3].weight.grad)
+        self.assertIsNone(model.cand_head[3].weight.grad)
+        opt.step()
+        opt.zero_grad(set_to_none=True)
+
+        # 凍結した重みは 1 bit も動かない
+        for name, param in model.named_parameters():
+            if name in trainable:
+                continue
+            self.assertTrue(torch.equal(before[name], param.detach()), name)
+        # path_head / log_path_w_* だけが更新される
+        self.assertGreater(
+            float((model.path_head[0].weight.detach() - before["path_head.0.weight"]).abs().sum()),
+            0.0,
+        )
+        self.assertGreater(
+            float((model.path_head[3].weight.detach() - before["path_head.3.weight"]).abs().sum()),
+            0.0,
+        )
+        self.assertGreater(
+            float((model.log_path_w_cost.detach() - before["log_path_w_cost"]).abs()), 0.0,
+        )
+
+    def test_load_records_reads_jsonl(self) -> None:
+        """``load_records`` が N-best JSONL を読み、必須キー欠落行を捨てる。"""
+        import json
+
+        from train.train_refiner_paths import load_records
+
+        path = os.path.join(self.tmp.name, "nbest.jsonl")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(json.dumps(make_nbest_record(), ensure_ascii=False) + "\n")
+            f.write(json.dumps({"ctx": "", "read": ""}, ensure_ascii=False) + "\n")
+            f.write(json.dumps(make_nbest_record(), ensure_ascii=False) + "\n")
+        recs = load_records(path)
+        self.assertEqual(len(recs), 2)
+        self.assertEqual(recs[0]["gold"], 0)
+
+    def test_fuse_path_scores_prefers_low_cost_path(self) -> None:
+        """``fuse_path_scores`` が同じ尤度なら base_cost の小さい経路を高く評価する。"""
+        from train.surface_refiner import fuse_path_scores
+
+        err = torch.zeros((2, 3))
+        cand = torch.zeros((2, 3, 4))
+        pred = torch.zeros((2, 3), dtype=torch.long)
+        valid = torch.ones((2, 3, 4), dtype=torch.long)
+        span = torch.ones((2, 3))
+        base_cost = torch.tensor([1.0, 2.0])
+        scores = fuse_path_scores(err, cand, pred, valid, span, base_cost)
+        self.assertEqual(tuple(scores.shape), (2,))
+        self.assertGreater(float(scores[0]), float(scores[1]))
 
 
 if __name__ == "__main__":

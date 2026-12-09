@@ -494,4 +494,156 @@ class SurfaceRefinerTest {
         )
         assertEquals(listOf("A", "B", "C", "ア", "あ"), out)
     }
+
+    // ------------------------------------------------------------------
+    // 6. Phase B / Phase C（midNoSep / rightContext / spanReadings / fusePathScore）
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `midNoSep は文途中の SEP を省き 文末記号の直後と末尾だけ SEP を残す`() {
+        val midEnc = encodeRefinerInput(
+            context = "きょうは",
+            surfaces = listOf("晴", "れ"),
+            candidates = listOf(listOf("晴"), listOf("れ")),
+            maxCtx = 32,
+            maxCandidates = 2,
+            maxCandLen = 8,
+            cls = cls,
+            sep = sep,
+            unk = unk,
+            pad = pad,
+            encodeCtx = { c, n -> encode(c.takeLast(n)) },
+            encodeText = ::encode,
+            rightContext = "だ",
+            maxRightCtx = 16,
+            midNoSep = true,
+            spanReadings = listOf("は", "れ"),
+            maxReadLen = 4,
+        )
+        // [CLS] き ょ う は 晴 れ だ [SEP] (途中に SEP なし)
+        assertEquals(9, midEnc.seqLen)
+        assertEquals(5L, midEnc.starts[0])
+        assertEquals(6L, midEnc.starts[1])
+        assertEquals(1, midEnc.inputIds.count { it == sep })
+        // 読み埋め込みは各文節先頭に ID が入り、残りは 0 パディング
+        assertEquals('は'.code.toLong(), midEnc.readIds[0])
+        assertEquals(1L, midEnc.readMask[0])
+        assertEquals(0L, midEnc.readMask[1])
+        assertEquals('れ'.code.toLong(), midEnc.readIds[4])
+        assertEquals(1L, midEnc.readMask[4])
+
+        // 文末記号 "。" の直後は SEP を残す
+        val endEnc = encodeRefinerInput(
+            context = "昨日。",
+            surfaces = listOf("晴"),
+            candidates = listOf(listOf("晴")),
+            maxCtx = 32,
+            maxCandidates = 2,
+            maxCandLen = 8,
+            cls = cls,
+            sep = sep,
+            unk = unk,
+            pad = pad,
+            encodeCtx = { c, n -> encode(c.takeLast(n)) },
+            encodeText = ::encode,
+            rightContext = "。また",
+            maxRightCtx = 16,
+            midNoSep = true,
+        )
+        // [CLS] 昨 日 。 [SEP] 晴 [SEP] 。 ま た [SEP] -> SEP が 3 つ
+        assertEquals(3, endEnc.inputIds.count { it == sep })
+        assertEquals(5L, endEnc.starts[0])
+    }
+
+    @Test
+    fun `collateRefinerBatch は長さや文節数の異なる複数経路をパディング結合する`() {
+        val p1 = encodeRefinerInput(
+            context = "今日",
+            surfaces = listOf("いい", "天気"),
+            candidates = listOf(listOf("いい", "良い"), listOf("天気", "転機")),
+            maxCtx = 32,
+            maxCandidates = 2,
+            maxCandLen = 4,
+            cls = cls,
+            sep = sep,
+            unk = unk,
+            pad = pad,
+            encodeCtx = { c, n -> encode(c.takeLast(n)) },
+            encodeText = ::encode,
+            midNoSep = true,
+            spanReadings = listOf("いい", "てんき"),
+            maxReadLen = 4,
+        )
+        val p2 = encodeRefinerInput(
+            context = "今日",
+            surfaces = listOf("天"),
+            candidates = listOf(listOf("天", "点")),
+            maxCtx = 32,
+            maxCandidates = 2,
+            maxCandLen = 4,
+            cls = cls,
+            sep = sep,
+            unk = unk,
+            pad = pad,
+            encodeCtx = { c, n -> encode(c.takeLast(n)) },
+            encodeText = ::encode,
+            midNoSep = true,
+            spanReadings = listOf("てん"),
+            maxReadLen = 4,
+        )
+        val batch = com.nayuta.ime.converter.bert.collateRefinerBatch(
+            entries = listOf(p1, p2),
+            maxCandidates = 2,
+            maxCandLen = 4,
+            maxReadLen = 4,
+            pad = pad,
+        )
+        assertEquals(2, batch.batchSize)
+        assertEquals(p1.seqLen, batch.maxSeqLen)
+        assertEquals(2, batch.maxSpans)
+        // 2 番目の短い系列の末尾パディングは pad, attentionMask=0
+        val b2Start = batch.maxSeqLen
+        assertEquals(0L, batch.attentionMask[b2Start + batch.maxSeqLen - 1])
+        assertEquals(pad, batch.inputIds[b2Start + batch.maxSeqLen - 1])
+        assertEquals(0L, batch.starts[3])
+    }
+
+    @Test
+    fun `fusePathScore は Python fuse_path_scores と一致し高 pathLogit 低誤り確率の経路を優遇する`() {
+        val path = listOf(Arc(0, 2, "尊重", 500))
+        val cands = listOf(listOf(ArcCandidate("尊重", 500), ArcCandidate("村長", 400)))
+        val candLogits = arrayOf(floatArrayOf(2.0f, -1.0f))
+        val sGood = fusePathScore(
+            path = path,
+            spanCands = cands,
+            errLogits = floatArrayOf(-3.0f),
+            candLogits = candLogits,
+            baseCost = 5.0f,
+            pathLogit = 1.5f,
+            wCost = 1.0f,
+            wHead = 1.0f,
+            wErr = 0.5f,
+            wCand = 0.5f,
+        )
+        val sBad = fusePathScore(
+            path = listOf(Arc(0, 2, "村長", 400)),
+            spanCands = cands,
+            errLogits = floatArrayOf(2.5f),
+            candLogits = candLogits,
+            baseCost = 4.0f,
+            pathLogit = -1.0f,
+            wCost = 1.0f,
+            wHead = 1.0f,
+            wErr = 0.5f,
+            wCand = 0.5f,
+        )
+        assertTrue("正解側スコア ($sGood) > 誤り側 ($sBad)", sGood > sBad)
+        // 厳密値検算: -5.0 + 1.5 + 0.5*logSigmoid(3.0) + 0.5*(2.0 - ln(e^2+e^-1))
+        val expected = (
+            -5.0 + 1.5 +
+                0.5 * kotlin.math.ln(1.0 / (1.0 + kotlin.math.exp(-3.0))) +
+                0.5 * (2.0 - kotlin.math.ln(kotlin.math.exp(2.0) + kotlin.math.exp(-1.0)))
+            ).toFloat()
+        assertEquals(expected, sGood, 1e-4f)
+    }
 }

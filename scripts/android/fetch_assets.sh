@@ -131,7 +131,7 @@ fi
 # ---------------------------------------------------------------------------
 # 2 段目 表記 Refiner overlay（GitHub: Mineral232323/nayuta-assets）
 #
-# v6 の ModernBERT-ja 70M（headonly, int8）Refiner を取得して
+# v7 の ModernBERT-ja 70M Phase C（path_frozen, nomlpwo, int8）Refiner を取得して
 # model/surface_refiner.onnx を置く。Phase 1 の表記文リランカー
 # （surface_reranker.onnx）はこの 1 本に置き換えたので取得しない。
 # 同じリリースから Unigram 語彙（unigram_vocab.tsv）も取得する。subword 版
@@ -150,10 +150,10 @@ fi
 # ---------------------------------------------------------------------------
 if [[ "${NAYUTA_SURFACE_REFINER:-1}" == 1 ]]; then
     refiner_repo="${NAYUTA_REFINER_REPO:-Mineral232323/nayuta-assets}"
-    refiner_tag="${NAYUTA_REFINER_TAG:-model-surface-refiner-v6-70m}"
+    refiner_tag="${NAYUTA_REFINER_TAG:-model-surface-refiner-v7-70m}"
     refiner_base="https://github.com/$refiner_repo/releases/download/$refiner_tag"
     refiner_url="$refiner_base/surface_refiner.onnx"
-    refiner_sha="${NAYUTA_REFINER_SHA256:-843f25da3b82ebc87188af72a5266f1cfb2adfd3b7a2c169f1ad990667c74068}"
+    refiner_sha="${NAYUTA_REFINER_SHA256:-0bdacc16566d7920e079ef93c20b883752243f281db7d2edf644ff860bc6cf95}"
     unigram_url="$refiner_base/unigram_vocab.tsv"
     unigram_sha="${NAYUTA_UNIGRAM_VOCAB_SHA256:-7ab45a751ef2f15ff1aae004b53de86030b037cc481d81b8ff06aae8cf3dcee0}"
 
