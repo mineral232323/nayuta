@@ -134,12 +134,27 @@ class TestInputActivity : AppCompatActivity() {
                     )
                 }
                 log("start")
-                val d = Dictionary.get(appContext)
-                log("dict", "readings=${d.readingCount} entries=${d.entryTotal}")
-                val b = BigramLM.getOrNull(appContext)
-                log("bigram", "words=${b?.words} pairs=${b?.pairs}")
-                val scorer = BertScorer(appContext)
-                log("bert", "hidden=${scorer.hidden}")
+                // v1 Stage 1 のアセット（lexicon.ndict / bigram.bin / scorer.onnx）は
+                // v2 バンドル（dict/nayuta_v2_p6.nv2b）へ置き換えた。無い端末では
+                // その段だけ飛ばしてメモリ計測を続ける。
+                try {
+                    val d = Dictionary.get(appContext)
+                    log("dict", "readings=${d.readingCount} entries=${d.entryTotal}")
+                } catch (e: Throwable) {
+                    Log.d("NayutaMem", "dict skipped: ${e.message}")
+                }
+                try {
+                    val b = BigramLM.getOrNull(appContext)
+                    log("bigram", "words=${b?.words} pairs=${b?.pairs}")
+                } catch (e: Throwable) {
+                    Log.d("NayutaMem", "bigram skipped: ${e.message}")
+                }
+                try {
+                    val scorer = BertScorer(appContext)
+                    log("bert", "hidden=${scorer.hidden}")
+                } catch (e: Throwable) {
+                    Log.d("NayutaMem", "bert skipped: ${e.message}")
+                }
                 log("done")
             }.start()
         }
