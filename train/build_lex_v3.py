@@ -95,6 +95,7 @@ from dataclasses import dataclass
 from typing import Dict, Iterator, List, Optional, Sequence, Tuple
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from train.clean_lexicon import EVIDENCE_COST_C, detect_noise, is_ascii_acronym  # noqa: E402
 from train.conv import kata2hira  # noqa: E402
 
 # ------------------------------------------------------------------ 文字クラス
@@ -168,12 +169,13 @@ def surface_ok(s: str, min_len: int, max_len: int) -> bool:
     """表記として妥当か。
 
     - 長さが範囲内
-    - 漢字かカタカナを 1 文字以上含む（ひらがなだけの表記は変換結果として無意味）
+    - 漢字かカタカナ、または ASCII 頭字語（`WOWOW` `NASA`）を含む
+      （ひらがなだけの表記は変換結果として無意味）
     - 使える文字だけで構成されている（〜, 括弧, 罫線, 記号を落とす）
     """
     if not s or not (min_len <= len(s) <= max_len):
         return False
-    if not (has_kanji(s) or any(ord(c) in _KATAKANA for c in s)):
+    if not (has_kanji(s) or any(ord(c) in _KATAKANA for c in s) or is_ascii_acronym(s)):
         return False
     return all(ord(c) in _KANA or ord(c) in _KANJI or ord(c) in _SURFACE_EXTRA for c in s)
 
@@ -497,9 +499,12 @@ def build_entries(
         if len(surf) < args.min_surface_len:
             return
         cost = args.default_cost + extra
-        # rank = (漢字を含むか, ソース順, 表記長, ソース固有の信号)。
+        # rank = (漢字か ASCII 頭字語か, ソース順, 表記長, ソース固有の信号)。
         # 実際の大小関係は --rank-policy で決める（select_entries を参照）。
-        rank = (0 if has_kanji(surf) else 1, SRC_ORDER[source], len(surf), tail)
+        # 頭字語（`WOWOW` `NASA`）を漢字と同じ優先度に置かないと、漢字表記 50 万件の
+        # 後ろに回って読み数の上限で全滅する（現行 v6 の取りこぼしの原因）。
+        rank = (0 if (has_kanji(surf) or is_ascii_acronym(surf)) else 1,
+                SRC_ORDER[source], len(surf), tail)
         entries[key] = Entry(0, cost, source, 2, SRC_ORDER[source], rank)
 
     def add_variants(rd: str, surf: str, source: str, extra: float) -> None:
@@ -568,7 +573,7 @@ def selection_key(surf: str, e: Entry, policy: str) -> Tuple:
     tier 0: コーパス観測。頻度の多い順（上限に収まらないときだけ後ろから削られる）。
     tier 1: 別読み。ソース順（Sudachi → NEologd → タイトル）。
     tier 2: 未観測。policy で並べ替える。
-      balanced : 漢字あり → 表記長 → ソース → ソース固有信号
+      balanced : 漢字あり / ASCII 頭字語 → 表記長 → ソース → ソース固有信号
                  （表記長を先に見るので、短い一般語がソース横断で先に入る）
       source   : ソース優先（NEologd → Sudachi → タイトル）→ 漢字 → 表記長
       length   : 漢字あり → 表記長 のみ（ソースは最後）
@@ -583,6 +588,33 @@ def selection_key(surf: str, e: Entry, policy: str) -> Tuple:
     if policy == "length":
         return (2, kanji_flag, length, tail, src_order, surf)
     return (2, kanji_flag, length, src_order, tail, surf)
+
+
+def apply_noise_filter(
+    entries: Dict[Tuple[str, str], Entry]
+) -> Tuple[Dict[Tuple[str, str], Entry], Dict[str, int]]:
+    """混在表記ノイズ・括弧書きの注釈を落とす（`train.clean_lexicon` の判定）。
+
+    `ほん塁だ` `アイ育` `相生セン` `細切リ` `巨人（アメリカ）` のような表記は、
+    同じ読みのきれいな表記（`本塁打` `愛育` `相生線` `細切り` `巨人`）が
+    あるときにだけ落とす。コーパス観測済み・1 文字・借用語カタカナは残る。
+
+    観測済みかは頻度だけでなくコストでも判断する（`clean_lexicon.Entry.observed`
+    と同じ規則）。頻度 0 でもコストが十分小さければ観測済みとして残す。
+    """
+    reasons = detect_noise(
+        ((rd, surf, e.count > 0 or int(round(e.cost * 100)) < EVIDENCE_COST_C)
+         for (rd, surf), e in entries.items())
+    )
+    out: Dict[Tuple[str, str], Entry] = {}
+    stats: Dict[str, int] = {}
+    for key, e in entries.items():
+        reason = reasons.get(key)
+        if reason is None:
+            out[key] = e
+        else:
+            stats[reason] = stats.get(reason, 0) + 1
+    return out, stats
 
 
 def select_entries(
@@ -823,6 +855,8 @@ def main() -> None:
           f"tokens={total:,}", flush=True)
 
     entries = build_entries(corpus, total, surf_total, args)
+    entries, noise_stats = apply_noise_filter(entries)
+    print(f"[info] noise filter: {noise_stats}", flush=True)
     by_reading, stats = select_entries(entries, args)
     write_outputs(by_reading, args.out, args.alt_out)
     if args.valid:
