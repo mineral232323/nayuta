@@ -120,8 +120,15 @@ runs:
         set -uo pipefail
         # Robolectric 4.14.1 が使う 2 種類（targetSdk 35 とテスト内で指定する API 34）。
         # バージョンを上げたら ~/.m2/repository/org/robolectric を見て追随する。
-        base="https://repo1.maven.org/maven2/org/robolectric/android-all-instrumented"
-        for ver in 14-robolectric-10818077-i7 15-robolectric-12650502-i7; do
+        versions=(14-robolectric-10818077-i7 15-robolectric-12650502-i7)
+        # repo1.maven.org は GitHub ランナーから 404 を返すことがある（curl でも 404 を
+        # 確認済み）。到達できるミラーを順に試し、最初に成功したものを使う。
+        mirrors=(
+          "https://maven-central.storage-download.googleapis.com/maven2"
+          "https://repo1.maven.org/maven2"
+          "https://repo.maven.apache.org/maven2"
+        )
+        for ver in "${versions[@]}"; do
           dir="$HOME/.m2/repository/org/robolectric/android-all-instrumented/$ver"
           mkdir -p "$dir"
           for ext in jar pom; do
@@ -130,12 +137,18 @@ runs:
               echo "==> $ver.$ext はキャッシュ済み"
               continue
             fi
-            echo "==> $ver.$ext を取得中"
-            if curl -fsS --retry 5 --retry-delay 5 --retry-all-errors \
-              -o "$dest.part" "$base/$ver/android-all-instrumented-$ver.$ext"; then
-              mv "$dest.part" "$dest"
-            else
+            for base in "${mirrors[@]}"; do
+              url="$base/org/robolectric/android-all-instrumented/$ver/android-all-instrumented-$ver.$ext"
+              echo "==> $ver.$ext を取得中: $base"
+              if curl -fsS --retry 2 --retry-delay 3 --retry-all-errors --max-time 600 \
+                -o "$dest.part" "$url"; then
+                mv "$dest.part" "$dest"
+                break
+              fi
               rm -f "$dest.part"
+              echo "::warning::取得できませんでした: $url"
+            done
+            if [[ ! -s "$dest" ]]; then
               echo "::warning::Robolectric の $ver.$ext を取得できませんでした（テスト実行時に再試行されます）"
             fi
           done
