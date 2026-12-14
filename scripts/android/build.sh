@@ -40,12 +40,23 @@ mkdir -p "$GRADLE_USER_HOME"
 # ---------------------------------------------------------------------------
 # 辞書アセット（APK に同梱する読み→表記辞書）は生成物なので git 管理外。
 # 無ければ学習側のスクリプトで書き出す。
+#
+# v2 変換エンジン（`V2HybridConverter`）は `dict/nayuta_v2_p6.nv2b` 1 本だけを
+# 辞書として使うため、v1 の `lexicon.ndict` / `model/scorer.onnx` が無くても
+# ビルドできる。旧アセットが残っている場合は従来どおりのチェックを行う。
 # ---------------------------------------------------------------------------
 ASSET_DIR="$ANDROID_DIR/app/src/main/assets"
+V2_BUNDLE="$ASSET_DIR/dict/nayuta_v2_p6.nv2b"
 DICT_ASSET_BIN="$ASSET_DIR/dict/lexicon.ndict"
 DICT_ASSET_GZ="$ASSET_DIR/dict/lexicon.tsv.gz"
 DICT_ASSET_TSV="$ASSET_DIR/dict/lexicon.tsv"
-if [[ ! -f "$DICT_ASSET_BIN" ]]; then
+if [[ -f "$V2_BUNDLE" ]]; then
+    echo "==> v2 バンドル ($(du -h "$V2_BUNDLE" | cut -f1)) を同梱してビルドします"
+    if [[ ! -f "$ANDROID_DIR/app/src/main/jniLibs/arm64-v8a/libnayuta_decoder.so" ]]; then
+        echo "warn: jniLibs/arm64-v8a/libnayuta_decoder.so がありません。" >&2
+        echo "      ネイティブ Stage 1 が読めず、かな入力のみのフォールバックになります。" >&2
+    fi
+elif [[ ! -f "$DICT_ASSET_BIN" ]]; then
     # 旧形式の TSV しか無いとき（= 前回リリースの APK から取り出した場合など）は
     # ビルド時にパック形式へ変換し、旧 TSV は APK に同梱しない。
     SRC=""
@@ -72,7 +83,7 @@ if [[ ! -f "$DICT_ASSET_BIN" ]]; then
     fi
 fi
 
-if [[ ! -f "$ASSET_DIR/model/scorer.onnx" ]]; then
+if [[ ! -f "$V2_BUNDLE" && ! -f "$ASSET_DIR/model/scorer.onnx" ]]; then
     echo "warn: model/scorer.onnx がありません。BERT 再ランクなし（unigram のみ）でビルドします。" >&2
 fi
 

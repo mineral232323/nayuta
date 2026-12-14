@@ -64,8 +64,8 @@ android {
         applicationId = "com.nayuta.ime"
         minSdk = 26
         targetSdk = 35
-        versionCode = 24
-        versionName = "0.2.23"
+        versionCode = 25
+        versionName = "0.2.24"
 
         // ONNX Runtime のネイティブライブラリを全 ABI 分入れると APK が膨らむため arm64 に絞る
         ndk {
@@ -79,9 +79,11 @@ android {
         }
     }
 
-    // 辞書は mmap で読みたいので .ndict だけ APK 内で非圧縮にする
+    // 辞書／バンドルは mmap で読みたいので APK 内で非圧縮にする。
+    // .nv2b（v2 バンドル）は AssetFileDescriptor の offset/length で直接 mmap するため、
+    // 圧縮されると openFd() が使えなくなる。
     androidResources {
-        noCompress += "ndict"
+        noCompress += listOf("ndict", "nv2b")
     }
 
     buildTypes {
