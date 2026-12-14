@@ -52,12 +52,26 @@ runs:
         GH_TOKEN: ${{ inputs.github-token }}
         SELF_TAG: ${{ inputs.self-tag }}
       run: |
-        # gh の --jq は --arg を解釈できないため、自己タグの除外は grep で行う
-        PREV_TAG="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 10 \
-          --json tagName --jq '.[].tagName' \
-          | grep -v -x -F "$SELF_TAG" | head -1)"
+        # 取得元は「APK を実際に添付している最新リリース」でなければならない。
+        # Desktop のみのリリースや APK 添付前のリリースが混ざっても壊れないよう、
+        # リリース一覧のアセット名を見て .apk を持つものだけを対象にする。
+        # gh の --jq は --arg を解釈できないため、タグとアセット名の対応は
+        # TSV 1 行 1 リリースで受け取り、シェル側で選ぶ。
+        PREV_TAG=""
+        while IFS=$'\t' read -r tag assets; do
+          # 自分自身のタグは除く（アセット取得元は 1 つ前のリリース）
+          if [[ -z "$tag" ]] || [[ "$tag" == "$SELF_TAG" ]]; then
+            continue
+          fi
+          # ",name1,name2," の形にして .apk で終わるアセットの有無を判定する
+          if [[ ",$assets," == *".apk,"* ]]; then
+            PREV_TAG="$tag"
+            break
+          fi
+        done < <(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=30" \
+          --jq '.[] | select(.draft == false) | [.tag_name, ([.assets[].name] | join(","))] | @tsv')
         if [[ -z "$PREV_TAG" ]]; then
-          echo "error: 取得元のリリースがありません" >&2
+          echo "error: APK を添付した取得元のリリースがありません" >&2
           exit 1
         fi
         echo "assets from release: $PREV_TAG"

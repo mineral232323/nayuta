@@ -22,3 +22,37 @@ docs/images/
 
 # Kotlin ビルドの一時ファイル（Kotlin デーモンが落ちた時のログ等）
 .kotlin/
+
+# ---------------------------------------------------------------------------
+# Desktop (nayuta-desktop) 由来。モノレポ統合前は .gitignore.desktop にあった。
+# ---------------------------------------------------------------------------
+
+# Rust / Cargo のビルド生成物
+/target/
+**/build/
+**/build-*/
+
+# C++ / ネイティブ依存のビルド生成物
+/.deps/
+*.o
+*.a
+
+# 共通アセット（scripts/desktop/fetch_assets.py が生成する。追跡しない）
+/assets
+
+# 配布物の出力先
+/dist/
+
+# ネイティブライブラリ
+*.so
+*.so.*
+*.dylib
+*.dll
+*.lib
+*.exe
+# Android の jniLibs はビルド済み .so を追跡しているので上記の例外を必ず残す
+!android/app/src/main/jniLibs/**/*.so
+
+# OS / エディタ
+.DS_Store
+.vscode/
