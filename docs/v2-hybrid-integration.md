@@ -58,7 +58,32 @@ SurfaceRefiner (surface_refiner.onnx, ModernBERT-ja-70M Phase C int8)
 - `train/context_lattice_scorer.py` / `train/train_context_scorer.py` / `train/benchmark_context_stage1.py`: Dual-Encoder 型 Stage 1 文脈スコアリング検証
 - `train/clean_lexicon.py` / `train/build_lex_v3.py` / `tests/test_clean_lexicon.py`: v6 辞書の既存コスト保持・ノイズ除去・復元パイプライン
 
-### 2.3 ネイティブ資産の配置（`.gitignore` 対象・ローカルビルド用）
+### 2.3 Stage 1 Rust デコーダソース（`rust/nayuta_decoder/`）
+
+`android/app/src/main/jniLibs/arm64-v8a/libnayuta_decoder.so` の元となるネイティブデコーダ（外部クレート依存なし・純標準ライブラリ実装）を `rust/nayuta_decoder/` として本ブランチに同梱している:
+
+| ファイル | 役割 |
+| --- | --- |
+| `rust/nayuta_decoder/Cargo.toml` / `Cargo.lock` | `nayuta_decoder` クレート定義（`cdylib` + `rlib`, `opt-level = 3`, `lto = "thin"`） |
+| `rust/nayuta_decoder/src/lib.rs` | モジュール公開（`bundle`, `colloc`, `decoder`, `ffi`, `index`, `jni`, `simd`） |
+| `rust/nayuta_decoder/src/bundle.rs` | `NV2B` v1 バイナリバンドル形式・POSIX `mmap` 読み込み（`AssetManager.openFd` 経由のオフセット付き `mmap` 対応） |
+| `rust/nayuta_decoder/src/index.rs` | 読みインデックス・表層表記・意味ベクトルテーブル（所有版および `mmap` ゼロコピー参照版） |
+| `rust/nayuta_decoder/src/decoder.rs` | Mozc ソフトラティス + `ruri-v3` Int8 意味スコア + 同音残差 + 数詞変換 + 双方向 2-pass / N-best デコーダ |
+| `rust/nayuta_decoder/src/colloc.rs` | Blake2b ハッシュ + fp16 疎連鎖テーブル参照 |
+| `rust/nayuta_decoder/src/simd.rs` | ARM64 NEON (`dot_i8_neon`) / AVX-512BW / AVX2 / スカラー Int8 内積カーネル |
+| `rust/nayuta_decoder/src/ffi.rs` | Python / C 向け FFI エントリポイント・設定プロファイル |
+| `rust/nayuta_decoder/src/jni.rs` | Android JNI バインディング（`NativeV2Engine` 6 メソッドとバイナリペイロードパッキング） |
+
+単体テスト（37 件）および Android ARM64 リリースビルドの再現コマンド:
+
+```bash
+cd rust/nayuta_decoder
+cargo test --release
+CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$PWD/../../.android-sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang" \
+  cargo build --release --target aarch64-linux-android
+```
+
+### 2.4 ネイティブ資産の配置（`.gitignore` 対象・ローカルビルド用）
 
 - `android/app/src/main/assets/dict/nayuta_v2_p6.nv2b`: `146,431,736 B`（STORED・非圧縮）
   - `nayuta-assets` の [v2-p6-tier3-mid-r018](https://github.com/Mineral232323/nayuta-assets/releases/tag/v2-p6-tier3-mid-r018) で公開済み（sha256 `06c2e4c7…f6f6`）
@@ -136,6 +161,6 @@ SurfaceRefiner (surface_refiner.onnx, ModernBERT-ja-70M Phase C int8)
    - `V2HybridConverter.kt` のログ判定（`merged.firstOrNull() !== winner` ではなく `bestIdx > 0` が意図）を修正し、`assembleRelease` 通電・`android/app/build.gradle.kts` の `versionCode` / `versionName` 更新を行ってから `release.yml` を回す。
 2. **APK 容量・背景メモリの軽量化（必要時）**
    - 現行 `app-debug.apk` は **263 MB**・背景 IME 常駐メモリは **~292〜389 MB** 帯。配布サイズや中〜低スペック端末での常駐負荷を下げたい場合、語彙数（360k → 150k〜200k）・次元（128d → 64d）・Mozc `top_k` のトリムや `SurfaceRefiner` 側の軽量化を検討できる。
-3. **オンライン学習（`OnlineLearner`）と `nayuta-v2` の Git 管理**
+3. **オンライン学習（`OnlineLearner`）と学習/エクスポータ側の Git 管理**
    - 現在はユーザー辞書自動登録（`shouldAutoLearnUserWord`）のみ有効で、`Converter.learn()` による確定履歴の重み学習は未接続。
-   - `/home/ryouta/products/nayuta-v2` が `.git` 管理外のため、Rust デコーダと `.nv2b` エクスポータの再現性を保つために別リポジトリ化またはサブモジュール統合が望ましい。
+   - Stage 1 Rust デコーダ本体（`rust/nayuta_decoder/`）は本ブランチに取り込み済みだが、`.nv2b` や `boundary_katakana.onnx` を生成する Python 学習・エクスポート側（`/home/ryouta/products/nayuta-v2`）はまだ `.git` 管理外のため、資産再生成の再現性を保つために別リポジトリ化または統合が望ましい。
