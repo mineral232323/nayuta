@@ -1,22 +1,19 @@
 name: Release
 
-# master への push（PR マージ含む）・v* タグ push・手動実行で発火する。
-# - master push: versionName から vX.Y.Z-pre を導出し、その pre-release を作成するか
-#   既存なら APK を上書き（--clobber）する
-# - v* タグ push: そのタグ名で pre-release を作成する
-# - 手動実行: ref / tag を指定可（tag 未指定時は master とみなして自動採番）
+# v* タグ push・手動実行で発火する（統合リリース）。
+# - v* タグ push: そのタグ名でリリースを作成し、署名済み APK を添付する。
+#   Desktop（desktop-linux.yml / desktop-windows.yml）も同じタグで並列に走り、
+#   3 ワークフローが同じ GitHub Release へ成果物を追加する。
+# - 手動実行: ref / tag を指定可（tag 未指定時は versionName から自動採番: vX.Y.Z-pre）
+# master push では発火しない。Desktop のみの変更で承認待ちのリリースが暴発したり、
+# Desktop 成果物の無い半端な統合リリースが自動作成されるのを避けるため。
 # ビルドした release APK（v2+v3 署名済み）を nayuta-<version>-release.apk として添付する。
 # 署名鍵は Secrets（NAYUTA_KEYSTORE_BASE64 / NAYUTA_STORE_PASSWORD）から渡す。未登録なら失敗する。
 # assets（モデル・辞書）は「自分を除く最新リリース」から取得する。
 
 on:
   push:
-    branches: [master]
     tags: ["v*"]
-    # ドキュメントのみの変更では pre-release を更新しない
-    paths-ignore:
-      - "docs/**"
-      - "*.md"
   workflow_dispatch:
     inputs:
       ref:
@@ -32,7 +29,7 @@ on:
 permissions:
   contents: write
 
-# master push とタグ push が同時に走って同じリリースを触らないよう直列化する
+# 同じタグで Android / Linux / Windows が並列に走るうえ、手動実行も同じリリースを触るため直列化する
 concurrency:
   group: release
   cancel-in-progress: false
@@ -83,13 +80,14 @@ jobs:
             exit 1
           fi
 
-      - name: Create pre-release with APK
+      - name: 統合リリースの作成と APK 添付
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG_NAME: ${{ inputs.tag || github.ref_name }}
         run: |
-          if [[ -z "$TAG_NAME" || "$TAG_NAME" == "master" ]]; then
+          set -euo pipefail
+          if [[ -z "${TAG_NAME:-}" || "$TAG_NAME" == "master" ]]; then
             VER="$(sed -n 's/.*versionName = "\([^"]*\)".*/\1/p' android/app/build.gradle.kts)"
             TAG_NAME="v${VER}-pre"
           fi
@@ -97,11 +95,21 @@ jobs:
           APK_OUT="nayuta-${TAG_NAME}"
           APK_OUT="${APK_OUT%-pre}-release.apk"
           cp android/app/build/outputs/apk/release/app-release.apk "$APK_OUT"
-          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
-            gh release upload "$TAG_NAME" "$APK_OUT" --clobber
-          else
-            gh release create "$TAG_NAME" "$APK_OUT" --prerelease \
-              --title "Nayuta ${TAG_NAME#v}" \
-              --notes "自動ビルド（${GITHUB_SHA:0:7}）。arm64-v8a のみ同梱。"
+
+          # 同じ統合タグに向けて Desktop の 2 ワークフローも並列に走る。gh release create は
+          # 同時実行だと片方が "already exists" で落ちるため、作成に失敗しても他ジョブが作った
+          # リリースが見えれば成功として扱い、そのまま --clobber でアップロードする（冪等）。
+          if ! gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            ARGS=(--title "Nayuta ${TAG_NAME#v}" --generate-notes)
+            # 安定版 vX.Y.Z には --prerelease を付けない（"-" を含むタグだけ pre-release）
+            if [[ "$TAG_NAME" == *-* ]]; then
+              ARGS+=(--prerelease)
+            fi
+            gh release create "$TAG_NAME" "${ARGS[@]}" || true
+            if ! gh release view "$TAG_NAME" >/dev/null 2>&1; then
+              echo "::error::リリース $TAG_NAME を作成できませんでした"
+              exit 1
+            fi
           fi
+          gh release upload "$TAG_NAME" "$APK_OUT" --clobber
           echo "Released: $TAG_NAME / $APK_OUT"

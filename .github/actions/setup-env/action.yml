@@ -42,6 +42,18 @@ runs:
         restore-keys: |
           ${{ runner.os }}-gradle-
 
+    # Robolectric はテスト実行時に android-all-instrumented.jar (約 151 MB) を
+    # Maven Central から ~/.m2 へ落とす。ここが落ちると Robolectric を使う
+    # テストがまとめて失敗する（MavenArtifactFetcher の IOException）ため、
+    # 取得済みの jar をキャッシュして 2 回目以降は通信に依存させない。
+    - name: Robolectric dependency cache
+      uses: actions/cache@v4
+      with:
+        path: ~/.m2/repository/org/robolectric
+        key: ${{ runner.os }}-robolectric-${{ hashFiles('android/app/build.gradle.kts') }}
+        restore-keys: |
+          ${{ runner.os }}-robolectric-
+
     - name: Android SDK (cmdline-tools / android-35 / build-tools 35)
       shell: bash
       run: bash scripts/android/setup_sdk.sh
@@ -52,12 +64,26 @@ runs:
         GH_TOKEN: ${{ inputs.github-token }}
         SELF_TAG: ${{ inputs.self-tag }}
       run: |
-        # gh の --jq は --arg を解釈できないため、自己タグの除外は grep で行う
-        PREV_TAG="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 10 \
-          --json tagName --jq '.[].tagName' \
-          | grep -v -x -F "$SELF_TAG" | head -1)"
+        # 取得元は「APK を実際に添付している最新リリース」でなければならない。
+        # Desktop のみのリリースや APK 添付前のリリースが混ざっても壊れないよう、
+        # リリース一覧のアセット名を見て .apk を持つものだけを対象にする。
+        # gh の --jq は --arg を解釈できないため、タグとアセット名の対応は
+        # TSV 1 行 1 リリースで受け取り、シェル側で選ぶ。
+        PREV_TAG=""
+        while IFS=$'\t' read -r tag assets; do
+          # 自分自身のタグは除く（アセット取得元は 1 つ前のリリース）
+          if [[ -z "$tag" ]] || [[ "$tag" == "$SELF_TAG" ]]; then
+            continue
+          fi
+          # ",name1,name2," の形にして .apk で終わるアセットの有無を判定する
+          if [[ ",$assets," == *".apk,"* ]]; then
+            PREV_TAG="$tag"
+            break
+          fi
+        done < <(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=30" \
+          --jq '.[] | select(.draft == false) | [.tag_name, ([.assets[].name] | join(","))] | @tsv')
         if [[ -z "$PREV_TAG" ]]; then
-          echo "error: 取得元のリリースがありません" >&2
+          echo "error: APK を添付した取得元のリリースがありません" >&2
           exit 1
         fi
         echo "assets from release: $PREV_TAG"
@@ -81,6 +107,53 @@ runs:
           echo "NAYUTA_KEY_ALIAS=nayuta"
           echo "NAYUTA_STORE_PASSWORD=$STORE_PW"
         } >> "$GITHUB_ENV"
+
+    # Robolectric はテスト実行時に android-all-instrumented.jar（1 つ約 151 MB）を
+    # Maven Central から ~/.m2 へ落とす。Java 側の取得は再試行を持たず、1 回の
+    # IOException で Robolectric を使うテストがまとめて落ちる（CI で実際に
+    # MavenArtifactFetcher の失敗が 170 件以上出た）。curl の再試行付きで先に
+    # 置いておけば、Robolectric はローカルのファイルを使って通信しない。
+    # 取得に失敗しても致命的ではない（その場合は従来どおり Robolectric が取得する）。
+    - name: Prefetch Robolectric android-all
+      shell: bash
+      run: |
+        set -uo pipefail
+        # Robolectric 4.14.1 が使う 2 種類（targetSdk 35 とテスト内で指定する API 34）。
+        # バージョンを上げたら ~/.m2/repository/org/robolectric を見て追随する。
+        versions=(14-robolectric-10818077-i7 15-robolectric-12650502-i7)
+        # repo1.maven.org は GitHub ランナーから 404 を返すことがある（curl でも 404 を
+        # 確認済み）。到達できるミラーを順に試し、最初に成功したものを使う。
+        mirrors=(
+          "https://maven-central.storage-download.googleapis.com/maven2"
+          "https://repo1.maven.org/maven2"
+          "https://repo.maven.apache.org/maven2"
+        )
+        for ver in "${versions[@]}"; do
+          dir="$HOME/.m2/repository/org/robolectric/android-all-instrumented/$ver"
+          mkdir -p "$dir"
+          for ext in jar pom; do
+            dest="$dir/android-all-instrumented-$ver.$ext"
+            if [[ -s "$dest" ]]; then
+              echo "==> $ver.$ext はキャッシュ済み"
+              continue
+            fi
+            for base in "${mirrors[@]}"; do
+              url="$base/org/robolectric/android-all-instrumented/$ver/android-all-instrumented-$ver.$ext"
+              echo "==> $ver.$ext を取得中: $base"
+              if curl -fsS --retry 2 --retry-delay 3 --retry-all-errors --max-time 600 \
+                -o "$dest.part" "$url"; then
+                mv "$dest.part" "$dest"
+                break
+              fi
+              rm -f "$dest.part"
+              echo "::warning::取得できませんでした: $url"
+            done
+            if [[ ! -s "$dest" ]]; then
+              echo "::warning::Robolectric の $ver.$ext を取得できませんでした（テスト実行時に再試行されます）"
+            fi
+          done
+        done
+        exit 0
 
     - name: Gradle build
       shell: bash

@@ -1,14 +1,22 @@
 # For AI agents
 
-Nayuta は Android IME（Kotlin）＋ BERT 変換器（Python）のリポジトリ。
+Nayuta は日本語 IME のモノレポ。Android IME（Kotlin）＋ Desktop IME（Rust / C++ / Tauri。
+Linux `fcitx5` / IBus、Windows Beta）＋ BERT 変換器の学習・評価（Python）が同居する。
+フラット構成（`android/`, `crates/`, `frontends/`, `apps/nayuta-settings/`, `packaging/`,
+`train/`, `scripts/`, `tests/`, `docs/`）で、リリースは全プラットフォーム共通の統合タグ（`v*`）。
 
 ## まず読む
 
 - [README.md](README.md) — 全体像・ビルド・精度
 - [docs/debug-bridge.md](docs/debug-bridge.md) — 端末をデバッグするための API と CLI
 - [docs/design.md](docs/design.md) — 変換パイプラインの設計
+- [docs/desktop/README.md](docs/desktop/README.md) — Desktop のビルドとインストール
+- [docs/desktop/ARCHITECTURE.md](docs/desktop/ARCHITECTURE.md) — Desktop の構成（デーモン + 共有 IPC クライアント）
+- [docs/ci-cd.md](docs/ci-cd.md) — CI / リリースの構成
 
 ## ビルドとテスト（端末なしでできること）
+
+### Android
 
 ```bash
 bash scripts/android/build.sh assembleDebug
@@ -18,6 +26,35 @@ bash scripts/android/build.sh lintDebug
 
 JDK と SDK はリポジトリ内（`.cache/jdk21` / `.android-sdk`）にある。
 `scripts/android/build.sh` が環境変数を設定するので、直接 `gradlew` を叩かなくてよい。
+
+v2 Stage 1 のネイティブデコーダ（`crates/nayuta-decoder`）を触ったときは `.so` を作り直す:
+
+```bash
+cargo test -p nayuta_decoder                       # ホストの x86_64 でも通る（37 件）
+bash scripts/android/build-decoder.sh              # jniLibs/arm64-v8a/libnayuta_decoder.so を再生成
+```
+
+### Desktop
+
+```bash
+python3 scripts/desktop/fetch_assets.py            # 辞書・モデルを assets/ に取得（初回のみ／更新時）
+cargo build --release
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+`apps/nayuta-settings` は workspace から `exclude` してあるので、単体で触る場合は
+`--manifest-path apps/nayuta-settings/Cargo.toml` を付ける。
+
+配布物（`cmake` / `pkg-config` / `libfcitx5core-dev` が必要）:
+
+```bash
+bash packaging/linux/build-bundle.sh               # dist/nayuta-linux-x64/ と .tar.gz
+bash packaging/linux/build-deb.sh                  # dist/nayuta_<version>_amd64.deb
+```
+
+`assets/`（`/assets`）と `dist/` は生成物で追跡しない。`android/app/src/main/jniLibs/**/*.so`
+は追跡対象（ビルド済み .so をコミットしている）なので、`.gitignore` の例外行を消さないこと。
 
 ## 端末で動かしながらデバッグする
 
@@ -41,10 +78,40 @@ debug ビルドには端末内デバッグ API が入る（release には入ら�
 生の API は `http://127.0.0.1:8765/v1/...`。詳細は
 [docs/debug-bridge.md](docs/debug-bridge.md)。
 
+Desktop は GUI を介さず CLI で確認できる:
+
+```bash
+cargo run -p nayuta-cli -- daemon-status
+cargo run -p nayuta-cli -- convert --text きょうはいいてんき
+```
+
 ## 変更するときの約束
 
-- コードコメントとドキュメントは日本語で書く
+- コードコメントとドキュメントは日本語で書く（`frontends/windows/README.md` は英語のまま）
 - キーボード配列は `keyboard/KeyboardLayouts.kt` の表だけを触る
 - 変換エンジンの差し替え点は `converter/Converters.kt` の 1 箇所
 - 入力・変換の状態遷移は `NayutaImeService` に閉じる
 - 新しい UI 挙動を足したら `tests/ui/` にケースを足す
+- 変換アルゴリズムを変えるときは Android（Kotlin）と Desktop（Rust）の両方を直す。
+  仕様の基準は [docs/desktop/ENGINE_SPEC.md](docs/desktop/ENGINE_SPEC.md)
+
+### モノレポ統合後のルール
+
+- **バージョンは 5 箇所を同時に上げる**: `Cargo.toml`（`[workspace.package] version`）、
+  `apps/nayuta-settings/Cargo.toml`、`apps/nayuta-settings/tauri.conf.json`、
+  `android/app/build.gradle.kts`（`versionName` / `versionCode`）、
+  `frontends/windows/installer/nayuta.iss`（`AppVersion` / `AppNumericVersion` の既定値）。
+  ずれると配布物ごとにバージョンが食い違う
+- **リリースは統合タグ `v*` のみ**。`master` への push では `release.yml` は走らない
+  （Android / Linux / Windows が同じタグで並列に成果物を上げる）。手順は
+  [docs/ci-cd.md](docs/ci-cd.md)
+- **アセットの取得は `scripts/desktop/fetch_assets.py` に一本化**。sha256 の固定値は
+  `scripts/android/fetch_assets.sh` と一致させる
+- **v2 Stage 1 のデコーダは `crates/nayuta-decoder`**。`jniLibs/arm64-v8a/libnayuta_decoder.so`
+  はそのビルド成果物なので、Rust を変えたら `scripts/android/build-decoder.sh` で作り直して
+  同じコミットに含める（ソースと .so がずれると端末の挙動だけが古いまま残る）
+- **`.gitignore` の `!android/app/src/main/jniLibs/**/*.so` を残す**。`/assets` や `/dist/`
+  の除外に巻き込むと、追跡済みの .so が消える
+- Desktop の成果物名（`nayuta-linux-x64.tar.gz` / `nayuta_<version>_amd64.deb` /
+  `NayutaSetup-x64.exe` / `nayuta-windows-x64.zip`）は変更しない。`install.sh` と
+  ドキュメントがこの名前で取得している

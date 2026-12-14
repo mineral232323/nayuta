@@ -1,0 +1,10 @@
+[package]
+name = "nayuta_decoder"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Phase C native Rust Int8 SIMD + Mozc soft lattice + sparse collocation decoder"
+
+[lib]
+name = "nayuta_decoder"
+crate-type = ["cdylib", "rlib"]

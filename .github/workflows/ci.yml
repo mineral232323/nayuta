@@ -1,9 +1,21 @@
 name: CI
 
 on:
+  # Desktop だけの変更で Android のビルド・テストを走らせないよう paths で絞る。
+  # Desktop 側は desktop-linux.yml / desktop-windows.yml が担当する。
   push:
     branches: [master]
+    paths:
+      - "android/**"
+      - "scripts/android/**"
+      - ".github/actions/setup-env/**"
+      - ".github/workflows/ci.yml"
   pull_request:
+    paths:
+      - "android/**"
+      - "scripts/android/**"
+      - ".github/actions/setup-env/**"
+      - ".github/workflows/ci.yml"
 
 permissions:
   contents: read

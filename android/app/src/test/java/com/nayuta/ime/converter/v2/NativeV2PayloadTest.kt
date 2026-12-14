@@ -9,7 +9,7 @@ import java.nio.ByteOrder
 /**
  * [NativeV2Engine] のペイロード復号（リトルエンディアン）の検証。
  *
- * `rust/nayuta_decoder/src/jni.rs` の `pack_nbest` / `pack_candidates` と
+ * `crates/nayuta-decoder/src/jni.rs` の `pack_nbest` / `pack_candidates` と
  * 同じバイト列をテスト側で組み立て、Kotlin 側が同じ解釈をすることを固定する。
  * `.so` を読み込まないので、ネイティブ無しの JVM でも実行できる。
  */
