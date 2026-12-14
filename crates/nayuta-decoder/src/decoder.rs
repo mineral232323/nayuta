@@ -152,10 +152,10 @@ fn tokenize_numeral_tokens(reading: &str) -> Option<Vec<u64>> {
             if i + width > chars.len() {
                 continue;
             }
-            if chars[i..i + width].iter().copied().eq(token.chars()) {
-                if matched.is_none_or(|(best, _): (usize, u64)| width > best) {
-                    matched = Some((width, value));
-                }
+            if chars[i..i + width].iter().copied().eq(token.chars())
+                && matched.is_none_or(|(best, _): (usize, u64)| width > best)
+            {
+                matched = Some((width, value));
             }
         }
         let (width, value) = matched?;
@@ -1789,7 +1789,7 @@ impl NayutaEngine {
                     let mut word_cost = entry.word_cost;
                     if params.single_char_cost_floor > 0
                         && word_cost < params.single_char_cost_floor
-                        && self.index.surface(entry.surface_id as u32).chars().count() == 1
+                        && self.index.surface(entry.surface_id).chars().count() == 1
                     {
                         // `区` (cost 1) must not outbid `矩形` by splitting 矩形状.
                         word_cost = params.single_char_cost_floor;
@@ -2126,6 +2126,7 @@ impl NayutaEngine {
         false
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn score_bucket_similarities(
         &self,
         tables: &SemanticTables,
@@ -2847,10 +2848,11 @@ impl NayutaEngine {
                         let end = bucket[i].end;
                         let mut best_sem = bucket_sem_deltas[i];
                         for j in 0..bucket.len() {
-                            if bucket[j].end == end && bucket[j].ortho_group == g {
-                                if bucket_sem_deltas[j] > best_sem {
-                                    best_sem = bucket_sem_deltas[j];
-                                }
+                            if bucket[j].end == end
+                                && bucket[j].ortho_group == g
+                                && bucket_sem_deltas[j] > best_sem
+                            {
+                                best_sem = bucket_sem_deltas[j];
                             }
                         }
                         bucket_sem_deltas[i] = best_sem;
@@ -4015,7 +4017,6 @@ impl NayutaEngine {
                     *hyp = orig;
                 }
             }
-            return;
         }
     }
 }
@@ -4232,8 +4233,8 @@ mod homophone_residual_tests {
     fn gelu_is_the_exact_erf_formulation() {
         assert!((gelu(0.0) - 0.0).abs() < 1e-7);
         // 0.5 * x * (1 + erf(x / sqrt(2)))
-        assert!((gelu(1.0) - 0.841_344_746_888_462).abs() < 1e-6);
-        assert!((gelu(-1.0) + 0.158_655_253_111_538).abs() < 1e-6);
+        assert!((gelu(1.0) - 0.841_344_8).abs() < 1e-6);
+        assert!((gelu(-1.0) + 0.158_655_25).abs() < 1e-6);
         // Large negative inputs go to zero, large positive ones stay linear.
         assert!(gelu(-8.0).abs() < 1e-6);
         assert!((gelu(8.0) - 8.0).abs() < 1e-4);

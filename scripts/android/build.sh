@@ -55,6 +55,7 @@ if [[ -f "$V2_BUNDLE" ]]; then
     if [[ ! -f "$ANDROID_DIR/app/src/main/jniLibs/arm64-v8a/libnayuta_decoder.so" ]]; then
         echo "warn: jniLibs/arm64-v8a/libnayuta_decoder.so がありません。" >&2
         echo "      ネイティブ Stage 1 が読めず、かな入力のみのフォールバックになります。" >&2
+        echo "      bash scripts/android/build-decoder.sh で生成できます。" >&2
     fi
 elif [[ ! -f "$DICT_ASSET_BIN" ]]; then
     # 旧形式の TSV しか無いとき（= 前回リリースの APK から取り出した場合など）は

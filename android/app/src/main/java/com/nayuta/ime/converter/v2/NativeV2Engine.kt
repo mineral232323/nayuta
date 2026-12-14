@@ -85,7 +85,7 @@ interface V2Backend {
  * `libnayuta_decoder.so` の JNI 入口と、その戻り値（リトルエンディアンの
  * `ByteArray`）の純 Kotlin パーサ。
  *
- * JNI 側（`rust/nayuta_decoder/src/jni.rs`）は境界越えを 1 往復に抑えるため、
+ * JNI 側（`crates/nayuta-decoder/src/jni.rs`）は境界越えを 1 往復に抑えるため、
  * n-best も候補一覧も自前のバイナリ形式で詰めて返す。形式は次のとおり
  * （すべてリトルエンディアン）。
  *

@@ -209,6 +209,10 @@ impl From<&CDecodeParams> for DecoderParams {
 ///
 /// The Python bridge calls this to render a synthesized numeral edge (which
 /// carries no `surface_id`) exactly as the decoder scored it.
+///
+/// # Safety
+///
+/// `reading` must be null or a NUL-terminated C string.
 #[no_mangle]
 pub unsafe extern "C" fn nayuta_numeral_value(reading: *const c_char) -> i64 {
     if reading.is_null() {
@@ -235,6 +239,11 @@ pub extern "C" fn nayuta_active_simd_name() -> *const c_char {
     }
 }
 
+/// The Blake2b key the decoder uses for one `(w1, particle, w2)` collocation row.
+///
+/// # Safety
+///
+/// `w1` / `particle` / `w2` must be null or NUL-terminated C strings.
 #[no_mangle]
 pub unsafe extern "C" fn nayuta_collocation_key(
     w1: *const c_char,
@@ -247,6 +256,13 @@ pub unsafe extern "C" fn nayuta_collocation_key(
     collocation_key(s1, sp, s2)
 }
 
+/// Batch-scores `n_cands` semantic ids against a quantized `(query_f32, dim)` query.
+///
+/// # Safety
+///
+/// `query_f32` must be readable for `dim` floats, `table_i8` for
+/// `n_rows * dim` bytes, `row_scales` for `n_rows` floats, `sem_ids` for
+/// `n_cands` ints, and `out_scores` writable for `n_cands` floats.
 #[no_mangle]
 pub unsafe extern "C" fn nayuta_score_candidates_i8(
     query_f32: *const f32,
@@ -273,6 +289,15 @@ pub unsafe extern "C" fn nayuta_score_candidates_i8(
     score_candidates_i8_batch(&q_i8, q_scale, table, scales, d, sids, out, active_simd_kind());
 }
 
+/// Times `iters` rounds of the batch i8 scoring kernel and returns the elapsed
+/// milliseconds; `out_checksum` (nullable) receives the accumulated scores.
+///
+/// # Safety
+///
+/// `queries_f32` must be readable for `iters * dim` floats, `table_i8` for
+/// `n_rows * dim` bytes, `row_scales` for `n_rows` floats, `sem_ids` for
+/// `iters * batch_cands` ints, and `out_checksum` must be null or writable for
+/// one `f64`.
 #[no_mangle]
 pub unsafe extern "C" fn nayuta_bench_i8_batch(
     queries_f32: *const f32,
@@ -329,6 +354,11 @@ pub unsafe extern "C" fn nayuta_bench_i8_batch(
     elapsed_ms
 }
 
+/// Int8 dot product over `len` elements, or `0` for null pointers / `len == 0`.
+///
+/// # Safety
+///
+/// `a` and `b` must be null or readable for `len` bytes.
 #[no_mangle]
 pub unsafe extern "C" fn nayuta_dot_i8(a: *const i8, b: *const i8, len: u32) -> i32 {
     if a.is_null() || b.is_null() || len == 0 {
@@ -339,6 +369,19 @@ pub unsafe extern "C" fn nayuta_dot_i8(a: *const i8, b: *const i8, len: u32) -> 
     dot_i8(sa, sb, active_simd_kind())
 }
 
+/// Builds an owned engine from raw index / connection / semantic tables.
+///
+/// Returns a null pointer when the tables are inconsistent.
+///
+/// # Safety
+///
+/// Every non-null pointer must be readable for the count implied by its
+/// neighbour argument: `reading_offsets` / `surface_offsets` for
+/// `n_readings + 1` / `n_surfaces + 1` entries, the `entry_*` arrays for
+/// `n_entries`, `conn_i16` for `conn_stride * conn_stride`, the `pos_*` arrays
+/// for `n_pos`, the semantic tables for `sem_vocab * sem_dim` (rows / scales)
+/// and the collocation tables for `n_colloc`. The returned engine must be
+/// released with `nayuta_engine_free`.
 #[no_mangle]
 pub unsafe extern "C" fn nayuta_engine_create(
     // Index buffers
@@ -513,6 +556,12 @@ pub unsafe extern "C" fn nayuta_engine_create(
     Box::into_raw(Box::new(engine))
 }
 
+/// Releases an engine obtained from [`nayuta_engine_create`].
+///
+/// # Safety
+///
+/// `engine` must be null or a live pointer returned by
+/// [`nayuta_engine_create`], and must not be used or freed again afterwards.
 #[no_mangle]
 pub unsafe extern "C" fn nayuta_engine_free(engine: *mut NayutaEngine) {
     if !engine.is_null() {
@@ -520,6 +569,14 @@ pub unsafe extern "C" fn nayuta_engine_free(engine: *mut NayutaEngine) {
     }
 }
 
+/// Decodes one reading into the caller's `out_utf8` / `out_edges` buffers.
+///
+/// # Safety
+///
+/// `engine` must come from [`nayuta_engine_create`] and stay alive for the call.
+/// `reading_utf8` / `boundaries_f32` / `params` must be readable for the lengths
+/// given, `out_utf8` writable for `out_capacity` bytes, `out_edges` writable for
+/// `max_edges` entries, and `out_result` must be writable.
 #[no_mangle]
 pub unsafe extern "C" fn nayuta_engine_decode(
     engine: *const NayutaEngine,

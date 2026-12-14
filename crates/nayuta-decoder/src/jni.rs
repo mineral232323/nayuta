@@ -87,8 +87,11 @@ pub fn pack_candidates(candidates: &[(String, i32)]) -> Vec<u8> {
     out
 }
 
+/// n-best 1 件（`total_score`, `base_score`, 表記, `(start, end, word_cost)` の弧列）。
+pub type NBestRow = (f64, f64, String, Vec<(u32, u32, i32)>);
+
 /// ホスト側でも使えるペイロード読み出し（テストと Python 側の検証用）。
-pub fn read_nbest(payload: &[u8]) -> Vec<(f64, f64, String, Vec<(u32, u32, i32)>)> {
+pub fn read_nbest(payload: &[u8]) -> Vec<NBestRow> {
     let mut out = Vec::new();
     if payload.len() < NBEST_HEADER_LEN {
         return out;

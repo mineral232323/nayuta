@@ -294,7 +294,7 @@ impl RustReadingIndex {
                 let mut hi = n;
                 while lo < hi {
                     let mid = (lo + hi) / 2;
-                    let start = mapped.bucket_starts[mid] as u32;
+                    let start = mapped.bucket_starts[mid];
                     match mapped.reading_bytes(mid).cmp(target) {
                         std::cmp::Ordering::Less => lo = mid + 1,
                         std::cmp::Ordering::Greater => hi = mid,

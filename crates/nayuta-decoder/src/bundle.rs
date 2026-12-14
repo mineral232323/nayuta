@@ -218,6 +218,11 @@ pub struct BundleRegion {
     backing: RegionBacking,
 }
 
+// `mmap` した読み取り専用領域（またはヒープの `Box<[u8]>`）を保持するだけで、
+// 可変アクセスを提供しないため、スレッド間で共有してよい。
+unsafe impl Send for BundleRegion {}
+unsafe impl Sync for BundleRegion {}
+
 impl fmt::Debug for BundleRegion {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.backing {
@@ -416,6 +421,10 @@ impl<T> Table<T> {
 
 impl<T: Copy> Table<T> {
     /// バンドルの 1 セクションをゼロコピーで参照する。
+    ///
+    /// `open_fd` は `mmap` をページ境界に切り下げて要求し、差分を `data_off` に持つ。
+    /// `AssetManager.openFd()` が返すアセット位置がページ境界でない場合、領域の先頭は
+    /// `T` の整列を満たさないので、そのテーブルだけヒープへコピーして未整列参照を作らない。
     pub fn mapped(
         region: Arc<BundleRegion>,
         offset: usize,
@@ -429,8 +438,19 @@ impl<T: Copy> Table<T> {
         if end > region.len() {
             return Err(BundleError::Truncated);
         }
-        if align > 1 && offset % align != 0 {
+        if align > 1 && !offset.is_multiple_of(align) {
             return Err(BundleError::Misaligned("table"));
+        }
+        if align > 1 {
+            let bytes = region.bytes();
+            if !(bytes.as_ptr() as usize + offset).is_multiple_of(align) {
+                let mut values = Vec::with_capacity(len);
+                for index in 0..len {
+                    let ptr = unsafe { bytes.as_ptr().add(offset + index * size) as *const T };
+                    values.push(unsafe { std::ptr::read_unaligned(ptr) });
+                }
+                return Ok(Self::Owned(values));
+            }
         }
         Ok(Self::Mapped { region, offset, len })
     }
@@ -447,9 +467,16 @@ impl<T> Deref for Table<T> {
                 region,
                 offset,
                 len,
-            } => unsafe {
-                std::slice::from_raw_parts(region.bytes().as_ptr().add(*offset) as *const T, *len)
-            },
+            } => {
+                let bytes = region.bytes();
+                debug_assert!(
+                    std::mem::align_of::<T>() <= 1
+                        || (bytes.as_ptr() as usize + *offset)
+                            .is_multiple_of(std::mem::align_of::<T>()),
+                    "Table::Mapped の実アドレスが T の整列を満たしていない"
+                );
+                unsafe { std::slice::from_raw_parts(bytes.as_ptr().add(*offset) as *const T, *len) }
+            }
         }
     }
 }

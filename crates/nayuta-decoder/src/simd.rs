@@ -223,6 +223,7 @@ pub fn dot_i8(a: &[i8], b: &[i8], kind: SimdKind) -> i32 {
 /// Batch-score `sem_ids` against a quantized query `(query_i8, query_scale)`.
 ///
 /// Entries with `sem_id < 0` or out of bounds write `0.0f32`.
+#[allow(clippy::too_many_arguments)]
 pub fn score_candidates_i8_batch(
     query_i8: &[i8],
     query_scale: f32,
@@ -318,6 +319,7 @@ unsafe fn score_batch_neon(
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx512f", enable = "avx512bw")]
+#[allow(clippy::too_many_arguments)]
 unsafe fn score_batch_avx512bw(
     query_i8: &[i8],
     query_scale: f32,
@@ -343,6 +345,7 @@ unsafe fn score_batch_avx512bw(
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
 unsafe fn score_batch_avx2(
     query_i8: &[i8],
     query_scale: f32,

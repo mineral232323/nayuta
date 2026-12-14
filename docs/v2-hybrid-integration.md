@@ -58,30 +58,33 @@ SurfaceRefiner (surface_refiner.onnx, ModernBERT-ja-70M Phase C int8)
 - `train/context_lattice_scorer.py` / `train/train_context_scorer.py` / `train/benchmark_context_stage1.py`: Dual-Encoder 型 Stage 1 文脈スコアリング検証
 - `train/clean_lexicon.py` / `train/build_lex_v3.py` / `tests/test_clean_lexicon.py`: v6 辞書の既存コスト保持・ノイズ除去・復元パイプライン
 
-### 2.3 Stage 1 Rust デコーダソース（`rust/nayuta_decoder/`）
+### 2.3 Stage 1 Rust デコーダソース（`crates/nayuta-decoder/`）
 
-`android/app/src/main/jniLibs/arm64-v8a/libnayuta_decoder.so` の元となるネイティブデコーダ（外部クレート依存なし・純標準ライブラリ実装）を `rust/nayuta_decoder/` として本ブランチに同梱している:
+`android/app/src/main/jniLibs/arm64-v8a/libnayuta_decoder.so` の元となるネイティブデコーダ（外部クレート依存なし・純標準ライブラリ実装）を、ワークスペースクレート `crates/nayuta-decoder` として同梱している。Desktop 側の `crates/nayuta-engine` と同じワークスペースに載るため、`cargo test --workspace` / `cargo clippy --workspace` の対象に入る。
 
 | ファイル | 役割 |
 | --- | --- |
-| `rust/nayuta_decoder/Cargo.toml` / `Cargo.lock` | `nayuta_decoder` クレート定義（`cdylib` + `rlib`, `opt-level = 3`, `lto = "thin"`） |
-| `rust/nayuta_decoder/src/lib.rs` | モジュール公開（`bundle`, `colloc`, `decoder`, `ffi`, `index`, `jni`, `simd`） |
-| `rust/nayuta_decoder/src/bundle.rs` | `NV2B` v1 バイナリバンドル形式・POSIX `mmap` 読み込み（`AssetManager.openFd` 経由のオフセット付き `mmap` 対応） |
-| `rust/nayuta_decoder/src/index.rs` | 読みインデックス・表層表記・意味ベクトルテーブル（所有版および `mmap` ゼロコピー参照版） |
-| `rust/nayuta_decoder/src/decoder.rs` | Mozc ソフトラティス + `ruri-v3` Int8 意味スコア + 同音残差 + 数詞変換 + 双方向 2-pass / N-best デコーダ |
-| `rust/nayuta_decoder/src/colloc.rs` | Blake2b ハッシュ + fp16 疎連鎖テーブル参照 |
-| `rust/nayuta_decoder/src/simd.rs` | ARM64 NEON (`dot_i8_neon`) / AVX-512BW / AVX2 / スカラー Int8 内積カーネル |
-| `rust/nayuta_decoder/src/ffi.rs` | Python / C 向け FFI エントリポイント・設定プロファイル |
-| `rust/nayuta_decoder/src/jni.rs` | Android JNI バインディング（`NativeV2Engine` 6 メソッドとバイナリペイロードパッキング） |
+| `crates/nayuta-decoder/Cargo.toml` | クレート定義（`cdylib` + `rlib`）。バージョン・edition・ライセンスは `[workspace.package]` を継承 |
+| `crates/nayuta-decoder/src/lib.rs` | モジュール公開（`bundle`, `colloc`, `decoder`, `ffi`, `index`, `jni`, `simd`） |
+| `crates/nayuta-decoder/src/bundle.rs` | `NV2B` v1 バイナリバンドル形式・POSIX `mmap` 読み込み（`AssetManager.openFd` 経由のオフセット付き `mmap` 対応） |
+| `crates/nayuta-decoder/src/index.rs` | 読みインデックス・表層表記・意味ベクトルテーブル（所有版および `mmap` ゼロコピー参照版） |
+| `crates/nayuta-decoder/src/decoder.rs` | Mozc ソフトラティス + `ruri-v3` Int8 意味スコア + 同音残差 + 数詞変換 + 双方向 2-pass / N-best デコーダ |
+| `crates/nayuta-decoder/src/colloc.rs` | Blake2b ハッシュ + fp16 疎連鎖テーブル参照 |
+| `crates/nayuta-decoder/src/simd.rs` | ARM64 NEON (`dot_i8_neon`) / AVX-512BW / AVX2 / スカラー Int8 内積カーネル |
+| `crates/nayuta-decoder/src/ffi.rs` | Python / C 向け FFI エントリポイント・設定プロファイル |
+| `crates/nayuta-decoder/src/jni.rs` | Android JNI バインディング（`NativeV2Engine` 6 メソッドとバイナリペイロードパッキング） |
 
-単体テスト（37 件）および Android ARM64 リリースビルドの再現コマンド:
+単体テスト（37 件。ホストの x86_64 でも動く）と、ネイティブライブラリの再生成:
 
 ```bash
-cd rust/nayuta_decoder
-cargo test --release
-CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$PWD/../../.android-sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang" \
-  cargo build --release --target aarch64-linux-android
+cargo test -p nayuta_decoder                  # 37 件
+bash scripts/android/build-decoder.sh         # jniLibs/arm64-v8a/libnayuta_decoder.so を作り直す
+bash scripts/android/build-decoder.sh --check  # ビルドだけ（配置しない）
 ```
+
+クレート単体では `opt-level = 3` / `lto = "thin"` / `codegen-units = 1` を使うが、ワークスペースではルートのプロファイルが優先されるため、`.so` を作る `scripts/android/build-decoder.sh` が `CARGO_PROFILE_RELEASE_*` で同じ設定を与えている。
+
+`bundle.rs` の `Table::mapped` は、`AssetManager.openFd()` が返すアセット位置がページ境界でない場合に `mmap` の先頭が型の整列を満たさないため、そのテーブルだけヒープへコピーする（未整列の `from_raw_parts` を作らない）。
 
 ### 2.4 ネイティブ資産の配置（`.gitignore` 対象・ローカルビルド用）
 
@@ -163,4 +166,4 @@ CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$PWD/../../.android-sdk/ndk/28.2.1367
    - 現行 `app-debug.apk` は **263 MB**・背景 IME 常駐メモリは **~292〜389 MB** 帯。配布サイズや中〜低スペック端末での常駐負荷を下げたい場合、語彙数（360k → 150k〜200k）・次元（128d → 64d）・Mozc `top_k` のトリムや `SurfaceRefiner` 側の軽量化を検討できる。
 3. **オンライン学習（`OnlineLearner`）と学習/エクスポータ側の Git 管理**
    - 現在はユーザー辞書自動登録（`shouldAutoLearnUserWord`）のみ有効で、`Converter.learn()` による確定履歴の重み学習は未接続。
-   - Stage 1 Rust デコーダ本体（`rust/nayuta_decoder/`）は本ブランチに取り込み済みだが、`.nv2b` や `boundary_katakana.onnx` を生成する Python 学習・エクスポート側（`/home/ryouta/products/nayuta-v2`）はまだ `.git` 管理外のため、資産再生成の再現性を保つために別リポジトリ化または統合が望ましい。
+   - Stage 1 Rust デコーダ本体（`crates/nayuta-decoder/`）は本ブランチに取り込み済みだが、`.nv2b` や `boundary_katakana.onnx` を生成する Python 学習・エクスポート側（`/home/ryouta/products/nayuta-v2`）はまだ `.git` 管理外のため、資産再生成の再現性を保つために別リポジトリ化または統合が望ましい。

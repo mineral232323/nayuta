@@ -27,6 +27,13 @@ bash scripts/android/build.sh lintDebug
 JDK と SDK はリポジトリ内（`.cache/jdk21` / `.android-sdk`）にある。
 `scripts/android/build.sh` が環境変数を設定するので、直接 `gradlew` を叩かなくてよい。
 
+v2 Stage 1 のネイティブデコーダ（`crates/nayuta-decoder`）を触ったときは `.so` を作り直す:
+
+```bash
+cargo test -p nayuta_decoder                       # ホストの x86_64 でも通る（37 件）
+bash scripts/android/build-decoder.sh              # jniLibs/arm64-v8a/libnayuta_decoder.so を再生成
+```
+
 ### Desktop
 
 ```bash
@@ -100,6 +107,9 @@ cargo run -p nayuta-cli -- convert --text きょうはいいてんき
   [docs/ci-cd.md](docs/ci-cd.md)
 - **アセットの取得は `scripts/desktop/fetch_assets.py` に一本化**。sha256 の固定値は
   `scripts/android/fetch_assets.sh` と一致させる
+- **v2 Stage 1 のデコーダは `crates/nayuta-decoder`**。`jniLibs/arm64-v8a/libnayuta_decoder.so`
+  はそのビルド成果物なので、Rust を変えたら `scripts/android/build-decoder.sh` で作り直して
+  同じコミットに含める（ソースと .so がずれると端末の挙動だけが古いまま残る）
 - **`.gitignore` の `!android/app/src/main/jniLibs/**/*.so` を残す**。`/assets` や `/dist/`
   の除外に巻き込むと、追跡済みの .so が消える
 - Desktop の成果物名（`nayuta-linux-x64.tar.gz` / `nayuta_<version>_amd64.deb` /

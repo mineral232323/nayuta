@@ -212,8 +212,9 @@ fi
 #
 # v2 の Stage 1（`NativeV2Backend`）は `dict/nayuta_v2_p6.nv2b` 1 本を mmap して
 # 動く。Mozc 115.5 万エントリ + ruri-v3 128d Int8 + 疎連鎖テーブル + 同音異義語
-# 残差をまとめたもので、ネイティブ実装はリポジトリ管理の
-# `jniLibs/arm64-v8a/libnayuta_decoder.so` 側にある。文字境界/カタカナ予測の
+# 残差をまとめたもので、ネイティブ実装は `crates/nayuta-decoder` にあり、
+# ビルド済みの `jniLibs/arm64-v8a/libnayuta_decoder.so` を同梱している
+# (`scripts/android/build-decoder.sh` で再生成する)。文字境界/カタカナ予測の
 # `model/boundary_katakana.onnx` も同じリリースから取得する。
 #
 # バンドルは APK 内で非圧縮（STORED）にする必要がある（`AssetManager.openFd()`
