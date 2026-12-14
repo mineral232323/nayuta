@@ -1360,7 +1360,8 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
 
         // 1) 辞書に無い未知語・独自表記を手で選んだ場合だけユーザー辞書に覚える
         //    （システム辞書に既存の同音異義語は丸暗記せず、AI の文脈判定を残す）
-        if (learnable) {
+        //    設定で自動登録をオフにしているときは何もしない（#37）。
+        if (learnable && NayutaSettings.userDictAutoLearnEnabled) {
             val ud = UserDictionary.get(applicationContext)
             for (i in segCands.indices) {
                 if (!segTouched.getOrElse(i) { false }) continue

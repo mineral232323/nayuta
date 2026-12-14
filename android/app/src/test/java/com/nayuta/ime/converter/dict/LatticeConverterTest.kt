@@ -466,6 +466,36 @@ class LatticeConverterTest {
         assertEquals(Numeral.DEFAULT_NUMERAL_COST, arcs.single { it.surface == "1991" }.cost)
     }
 
+    @Test
+    fun `先頭固定をやめた登録語はスパン候補の後ろへ回る`() {
+        val spanCands = listOf(ArcCandidate("帰社", 100), ArcCandidate("記者", 200))
+
+        val onTop = buildSegmentCandidates(
+            chosenSurface = "記者",
+            userCandidates = listOf("貴社"),
+            englishCandidate = null,
+            spanCandidates = spanCands,
+            logp = null,
+            reading = "きしゃ",
+        )
+        assertEquals("先頭固定オンでは採用表記の次に登録語", listOf("記者", "貴社", "帰社"), onTop.take(3))
+
+        val deferred = buildSegmentCandidates(
+            chosenSurface = "記者",
+            userCandidates = emptyList(),
+            englishCandidate = null,
+            spanCandidates = spanCands,
+            logp = null,
+            reading = "きしゃ",
+            deferredUserCandidates = listOf("貴社"),
+        )
+        assertEquals(
+            "先頭固定オフでは辞書候補の後ろに回る",
+            listOf("記者", "帰社", "貴社"),
+            deferred.take(3),
+        )
+    }
+
     private companion object {
         /** テスト用の未知語コスト（`Dictionary.unknownCost` と同じ 2500）。 */
         const val UNKNOWN_COST = 2500

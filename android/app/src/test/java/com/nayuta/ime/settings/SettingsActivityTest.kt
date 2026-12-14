@@ -11,6 +11,7 @@ import androidx.appcompat.app.AlertDialog
 import com.google.android.material.appbar.MaterialToolbar
 import com.google.android.material.button.MaterialButton
 import com.nayuta.ime.converter.dict.UserDictionary
+import com.nayuta.ime.converter.dict.UserPos
 import com.nayuta.ime.NayutaSettings
 import com.nayuta.ime.SettingsActivity
 import com.nayuta.ime.update.UpdateNotifier
@@ -150,6 +151,39 @@ class SettingsActivityTest {
         shadowOf(Looper.getMainLooper()).idle()
 
         assertEquals(0, dictionary.size)
+        assertNotNull(findTextView(activity, "登録数: 0 語"))
+    }
+
+    @Test
+    fun userDictionaryEditorCyclesPosAndDeletesOneEntry() {
+        val app = RuntimeEnvironment.getApplication()
+        val dictionary = UserDictionary.get(app)
+        dictionary.clear()
+        dictionary.add("さくら", "佐倉", UserPos.PLACE)
+
+        val activity = launch()
+        activity.openScreenForTest(SettingsScreen.DATA)
+        assertNotNull(findTextView(activity, "訂正した語を自動で辞書に登録"))
+        assertNotNull(findTextView(activity, "登録した語を候補の先頭に固定"))
+
+        findButton(activity, "登録した語を一覧・編集").performClick()
+        shadowOf(Looper.getMainLooper()).idle()
+        val dialog = ShadowDialog.getLatestDialog() as? AlertDialog
+        assertNotNull(dialog)
+        assertTrue(dialog!!.isShowing)
+        val root = dialog.window!!.decorView
+        assertNotNull(findViewByText(root, "さくら → 佐倉"))
+
+        // 品詞ボタンは押すたびに次の品詞へ進む（地名 → 名詞）
+        (findViewByText(root, "地名") as MaterialButton).performClick()
+        assertEquals(UserPos.NOUN, dictionary.entriesWithPos("さくら").single().pos)
+        assertNotNull(findViewByText(root, "名詞"))
+
+        // 1 件だけ削除でき、全削除せずに済む
+        (findViewByText(root, "削除") as MaterialButton).performClick()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(0, dictionary.size)
+        assertNull(findViewByText(root, "さくら → 佐倉"))
         assertNotNull(findTextView(activity, "登録数: 0 語"))
     }
 

@@ -705,6 +705,7 @@ internal fun hira2kata(s: String): String = buildString {
  * @param spanCandidates 同一スパンの辞書候補（未ソートでよい。ここで並べ直す）
  * @param logp 1 段目 BERT の `log_softmax` 済み対数確率（候補が採点対象に無ければ null）
  * @param refinerScores 2 段目 Refiner の統合スコア `fused`（あれば表記 → 値の降順で並べる）
+ * @param deferredUserCandidates 先頭固定しないユーザー辞書の語（スパン候補の後ろに置く）
  */
 internal fun buildSegmentCandidates(
     chosenSurface: String,
@@ -714,6 +715,7 @@ internal fun buildSegmentCandidates(
     logp: Map<String, Float>?,
     reading: String,
     refinerScores: Map<String, Float>? = null,
+    deferredUserCandidates: List<String> = emptyList(),
 ): List<String> {
     val out = LinkedHashSet<String>()
     if (chosenSurface.isNotEmpty()) out.add(chosenSurface)
@@ -743,6 +745,9 @@ internal fun buildSegmentCandidates(
             )
     }
     for (c in ordered) out.add(c.surface)
+
+    // 先頭固定をやめたユーザー辞書の語は、文脈判定の結果より後ろに置く（#37）。
+    for (u in deferredUserCandidates) if (u.isNotEmpty()) out.add(u)
 
     out.add(hira2kata(reading))
     out.add(reading)
