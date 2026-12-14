@@ -1,0 +1,24 @@
+{
+  "name": "数字テンキーの入力はプリエディットに入らない（#35）",
+  "description": "金額欄のような数値入力で、テンキーの数字が未確定の読みに入るとアプリ側で二重入力になる。数字は 1 打鍵ごとに直接確定し、未確定の読みも変換候補も作らないこと。",
+  "steps": [
+    {"set": {"live_delay_ms": 500}},
+    {"clear": true},
+    {"clear_editor": true},
+    {"press": "KANA_TOGGLE"},
+    {"flick": "数字", "direction": "center"},
+    {"expect": {"mode": "NUMBER"}},
+    {"flick": "1", "direction": "center"},
+    {"expect": {"reading": "", "state": "IDLE", "editor_text": "1"}},
+    {"flick": "5", "direction": "center"},
+    {"expect": {"reading": "", "state": "IDLE", "editor_text": "15"}},
+    {"flick": "0", "direction": "center"},
+    {"expect": {"reading": "", "state": "IDLE", "editor_text": "150"}},
+    {"flick": "00", "direction": "center"},
+    {"expect": {"reading": "", "state": "IDLE", "editor_text": "15000"}},
+    {"press": "DELETE"},
+    {"expect": {"editor_text": "1500"}},
+    {"clear": true},
+    {"press": "KANA_TOGGLE"}
+  ]
+}

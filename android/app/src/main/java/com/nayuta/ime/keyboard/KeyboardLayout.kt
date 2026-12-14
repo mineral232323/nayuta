@@ -263,11 +263,12 @@ enum class KeyboardMode {
     /**
      * 直接入力（日本語の未確定読み・変換を通さない）モードか。
      *
-     * [NUMBER] はかなモードから呼ぶテンキーで、既存の UI テストと互換のため
-     * 直接入力には含めない。
+     * [NUMBER] も直接入力に含める。テンキーの数字を未確定読みに積むと、金額欄のような
+     * 数値入力欄でプリエディットを更新するたびにアプリ側が同じ数字を確定し直し、
+     * 二重に入力されることがあるため（#35）。
      */
     val isDirectInput: Boolean
-        get() = this == ALPHABET || this == SYMBOL || this == SYMBOL_2
+        get() = this == ALPHABET || this == SYMBOL || this == SYMBOL_2 || this == NUMBER
 
     fun toggled(): KeyboardMode = when (this) {
         KANA -> ALPHABET

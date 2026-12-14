@@ -97,9 +97,10 @@ class Wave0ContractTest {
         assertTrue(KeyboardMode.ALPHABET.isDirectInput)
         assertTrue(KeyboardMode.SYMBOL.isDirectInput)
         assertTrue(KeyboardMode.SYMBOL_2.isDirectInput)
-        // かな・数字テンキーは日本語の読みを積むので直接入力ではない
+        // 数字テンキーも未確定読みを積まない（数値入力欄での二重入力を避ける。#35）
+        assertTrue(KeyboardMode.NUMBER.isDirectInput)
+        // かなだけは日本語の読みを積むので直接入力ではない
         assertFalse(KeyboardMode.KANA.isDirectInput)
-        assertFalse(KeyboardMode.NUMBER.isDirectInput)
     }
 
     @Test
