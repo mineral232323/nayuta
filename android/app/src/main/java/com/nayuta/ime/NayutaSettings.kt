@@ -28,6 +28,10 @@ object NayutaSettings {
     const val KEY_LAST_UPDATE_CHECK_MS = "last_update_check_ms"
     const val KEY_ONBOARDING_COMPLETED = "onboarding_completed"
 
+    // ---- ユーザー辞書 ----
+    const val KEY_USER_DICT_AUTO_LEARN = "user_dict_auto_learn"
+    const val KEY_USER_DICT_PREFER_TOP = "user_dict_prefer_top"
+
     // ---- 英字（アルファベット）入力 UX のキー ----
     const val KEY_AUTO_CAPITALIZE = "auto_capitalize"
     const val KEY_DOUBLE_SPACE_PERIOD = "double_space_period"
@@ -52,6 +56,10 @@ object NayutaSettings {
     const val DEFAULT_NUMBER_ROW = true     // 英字の上に数字行を出す
     const val DEFAULT_AUTO_UPDATE_CHECK = true
     const val DEFAULT_ONBOARDING_COMPLETED = false
+
+    // ---- ユーザー辞書の既定値 ----
+    const val DEFAULT_USER_DICT_AUTO_LEARN = true
+    const val DEFAULT_USER_DICT_PREFER_TOP = true
 
     // ---- 英字（アルファベット）入力 UX の既定値 ----
     const val DEFAULT_AUTO_CAPITALIZE = true
@@ -223,6 +231,28 @@ object NayutaSettings {
     var themeMode: Int
         get() = p()?.getInt(KEY_THEME, DEFAULT_THEME) ?: DEFAULT_THEME
         set(value) = p()?.edit()?.putInt(KEY_THEME, value)?.apply() ?: Unit
+
+    // ---- ユーザー辞書 ----
+
+    /**
+     * 候補を手で選び直したとき、辞書に無い語をユーザー辞書へ自動登録するか。
+     * オフにすると登録は手動（インポート）だけになる。
+     */
+    var userDictAutoLearnEnabled: Boolean
+        get() = p()?.getBoolean(KEY_USER_DICT_AUTO_LEARN, DEFAULT_USER_DICT_AUTO_LEARN)
+            ?: DEFAULT_USER_DICT_AUTO_LEARN
+        set(value) = p()?.edit()?.putBoolean(KEY_USER_DICT_AUTO_LEARN, value)?.apply() ?: Unit
+
+    /**
+     * ユーザー辞書の語を変換・候補の先頭に固定するか。
+     *
+     * オフにすると通常の辞書と同じ土俵（文脈判定に任せる）になる。ただし固有名詞・
+     * 人名・地名は読みから推測できないため、オフでも候補の先頭に残す。
+     */
+    var userDictPreferTopEnabled: Boolean
+        get() = p()?.getBoolean(KEY_USER_DICT_PREFER_TOP, DEFAULT_USER_DICT_PREFER_TOP)
+            ?: DEFAULT_USER_DICT_PREFER_TOP
+        set(value) = p()?.edit()?.putBoolean(KEY_USER_DICT_PREFER_TOP, value)?.apply() ?: Unit
 
     // ---- 英字（アルファベット）入力 UX ----
 

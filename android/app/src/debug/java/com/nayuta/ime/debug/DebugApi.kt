@@ -533,6 +533,13 @@ class DebugApi(private val context: Context) {
                 "onboarding_completed" ->
                     NayutaSettings.onboardingCompleted = boolSetting(key, value)
 
+                // ---- ユーザー辞書（#37）----
+                "user_dict_auto_learn" ->
+                    NayutaSettings.userDictAutoLearnEnabled = boolSetting(key, value)
+
+                "user_dict_prefer_top" ->
+                    NayutaSettings.userDictPreferTopEnabled = boolSetting(key, value)
+
                 else -> throw DebugToolException("unknown setting: $key", code = "bad_argument")
             }
         }
@@ -562,6 +569,8 @@ class DebugApi(private val context: Context) {
         "auto_switch_input_type" to NayutaSettings.autoSwitchInputTypeEnabled,
         "alphabet_layout" to NayutaSettings.alphabetLayoutMode,
         "onboarding_completed" to NayutaSettings.onboardingCompleted,
+        "user_dict_auto_learn" to NayutaSettings.userDictAutoLearnEnabled,
+        "user_dict_prefer_top" to NayutaSettings.userDictPreferTopEnabled,
     )
 
     private fun wait(args: Json.Obj): Json.Obj {

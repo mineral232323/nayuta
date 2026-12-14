@@ -21,6 +21,7 @@ import com.google.android.material.button.MaterialButton
 import com.google.android.material.card.MaterialCardView
 import com.google.android.material.color.MaterialColors
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.nayuta.ime.converter.dict.UserDictEntry
 import com.nayuta.ime.converter.dict.UserDictionary
 import com.nayuta.ime.onboarding.OnboardingActivity
 import com.nayuta.ime.onboarding.OnboardingLogic
@@ -115,11 +116,7 @@ class SettingsActivity : AppCompatActivity() {
         ) { uri ->
             if (uri == null) return@registerForActivityResult
             val ud = UserDictionary.get(applicationContext)
-            val sb = StringBuilder()
-            for ((reading, surface) in ud.allEntries()) {
-                sb.append(reading).append('\t').append(surface).append('\n')
-            }
-            writeText(uri, sb.toString(), "ユーザー辞書をエクスポートしました（${ud.size} 語）")
+            writeText(uri, ud.exportTsv(), "ユーザー辞書をエクスポートしました（${ud.size} 語）")
         }
 
     /** エクスポートした学習データ（JSON）を選んで読み込み、反映する。 */
@@ -631,6 +628,27 @@ class SettingsActivity : AppCompatActivity() {
                 userDictCount = ui.label("登録数: ${UserDictionary.get(applicationContext).size} 語")
                 addView(userDictCount)
                 addView(
+                    ui.switchRow(
+                        "訂正した語を自動で辞書に登録",
+                        NayutaSettings.userDictAutoLearnEnabled,
+                    ) { on -> NayutaSettings.userDictAutoLearnEnabled = on },
+                )
+                addView(ui.divider())
+                addView(
+                    ui.switchRow(
+                        "登録した語を候補の先頭に固定",
+                        NayutaSettings.userDictPreferTopEnabled,
+                    ) { on -> NayutaSettings.userDictPreferTopEnabled = on },
+                )
+                addView(ui.divider())
+                addView(
+                    ui.outlinedButton("登録した語を一覧・編集") {
+                        showUserDictionaryEditor()
+                    },
+                    ui.buttonParams(),
+                )
+                addView(ui.divider())
+                addView(
                     ui.outlinedButton("ユーザー辞書をエクスポート") {
                         exportDictLauncher.launch("nayuta-user-dict.tsv")
                     },
@@ -690,6 +708,62 @@ class SettingsActivity : AppCompatActivity() {
 
         refreshUserDict()
         refreshOnline()
+    }
+
+    /**
+     * 登録済みの語を一覧し、品詞の変更と 1 件ずつの削除を行えるダイアログ（#37）。
+     *
+     * 全削除しか手段が無かったため、誤って自動登録された語を選んで消せるようにする。
+     */
+    private fun showUserDictionaryEditor() {
+        val ud = UserDictionary.get(applicationContext)
+        if (ud.size == 0) {
+            toast("登録した語はありません")
+            return
+        }
+        val rows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        for (entry in ud.allEntries()) {
+            rows.addView(userDictRow(ud, rows, entry))
+        }
+        val scroll = ScrollView(this).apply { addView(rows) }
+        MaterialAlertDialogBuilder(this)
+            .setTitle("登録した語")
+            .setView(scroll)
+            .setPositiveButton("閉じる", null)
+            .show()
+    }
+
+    /**
+     * 一覧の 1 行。`読み → 表記` と、品詞ボタン（押すたびに次の品詞へ）と削除ボタンを並べる。
+     */
+    private fun userDictRow(
+        ud: UserDictionary,
+        rows: LinearLayout,
+        initial: UserDictEntry,
+    ): LinearLayout {
+        var entry = initial
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER_VERTICAL
+        }
+        row.addView(
+            ui.label("${entry.reading} → ${entry.surface}"),
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+        )
+        val posButton = ui.outlinedButton(entry.pos.label) {}
+        posButton.setOnClickListener {
+            entry = entry.copy(pos = entry.pos.next())
+            ud.setPos(entry.reading, entry.surface, entry.pos)
+            posButton.text = entry.pos.label
+        }
+        row.addView(posButton)
+        val deleteButton = ui.outlinedButton("削除") {
+            ud.remove(entry.reading, entry.surface)
+            rows.removeView(row)
+            refreshUserDict()
+        }
+        row.addView(deleteButton)
+        return row
     }
 
     /** ユーザー辞書の全削除は取り消せないので、必ず確認してから実行する。 */

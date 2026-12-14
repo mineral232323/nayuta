@@ -132,6 +132,78 @@ class LearningSafetyTest {
     }
 
     @Test
+    fun `ユーザー辞書の既定は自動登録オンで候補の先頭固定もオン`() {
+        val app = RuntimeEnvironment.getApplication()
+        NayutaSettings.init(app)
+
+        assertTrue(NayutaSettings.userDictAutoLearnEnabled)
+        assertTrue(NayutaSettings.userDictPreferTopEnabled)
+    }
+
+    @Test
+    fun `自動登録オフなら手動修正してもユーザー辞書へ書かない`() {
+        val app = RuntimeEnvironment.getApplication()
+        NayutaSettings.init(app)
+        NayutaSettings.liveDelayMs = 0
+        NayutaSettings.userDictAutoLearnEnabled = false
+        val ud = UserDictionary.get(app)
+        ud.clear()
+
+        commitUnknownProperNounCorrection(app)
+        assertEquals("自動登録オフでは何も登録しない", 0, ud.size)
+
+        // オンに戻すと、同じ操作で 1 件登録される（ゲートが効いていることの確認）
+        NayutaSettings.userDictAutoLearnEnabled = true
+        ud.clear()
+        commitUnknownProperNounCorrection(app)
+        assertEquals("自動登録オンなら 1 件登録される", 1, ud.size)
+        assertEquals(listOf("貴社"), ud.entries("きしゃ"))
+    }
+
+    /**
+     * 「きしゃ」を変換し、辞書に無い未知語（2 番目の候補）を手で選んで確定する。
+     * 自動登録の対象かどうかは [Converter.shouldAutoLearnUserWord] が決める。
+     */
+    private fun commitUnknownProperNounCorrection(app: Context) {
+        val fake = object : Converter {
+            override fun convert(reading: String, context: String): List<String> =
+                listOf("記者", "貴社")
+
+            override fun segments(reading: String, context: String): List<Segment> =
+                listOf(Segment(0, reading.length, listOf("記者", "貴社")))
+
+            override fun candidatesFor(reading: String): List<String> = listOf("記者", "貴社")
+
+            override fun shouldAutoLearnUserWord(reading: String, surface: String): Boolean =
+                surface == "貴社"
+        }
+        val service = Robolectric.buildService(NayutaImeService::class.java).create().get()
+        val view = EditText(app)
+        val conn = object : BaseInputConnection(view, true) {
+            override fun getEditable(): Editable = view.text
+        }
+        android.inputmethodservice.InputMethodService::class.java
+            .getDeclaredField("mInputConnection")
+            .apply { isAccessible = true; set(service, conn) }
+        NayutaImeService::class.java
+            .getDeclaredField("converter")
+            .apply { isAccessible = true; set(service, fake) }
+
+        service.onStartInputView(EditorInfo().apply { inputType = 1 }, false)
+        service.debugSetReading("きしゃ")
+        service.onConvert()
+        val deadline = System.currentTimeMillis() + 5_000
+        while (System.currentTimeMillis() < deadline) {
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            if ((service.debugSnapshot()["segment"] as Map<*, *>)["active"] == true) break
+            Thread.sleep(5)
+        }
+        // 2 番目の候補「貴社」を手動選択して確定（segTouched = true）
+        service.debugSelectCandidate(1)
+        service.debugCommitSegments()
+    }
+
+    @Test
     fun `確定時に先行文節の表記が後続文節の文脈として learn へ渡る`() {
         val app = RuntimeEnvironment.getApplication()
         NayutaSettings.init(app)

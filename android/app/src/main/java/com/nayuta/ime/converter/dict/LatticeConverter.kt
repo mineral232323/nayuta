@@ -131,6 +131,29 @@ class LatticeConverter(
             userDict ?: UserDictionary.get(appContext).also { userDict = it }
         }
 
+    /** 登録語を候補の先頭に固定するか（設定）。既定はオン。 */
+    private val preferUserTop: Boolean
+        get() = com.nayuta.ime.NayutaSettings.userDictPreferTopEnabled
+
+    /**
+     * 候補欄の先頭に出す登録語。
+     *
+     * 先頭固定がオンなら全件を品詞の優先順（固有名詞 → 人名 → 地名 → 名詞 → その他）で、
+     * オフなら読みから推測できない固有名詞系だけを返す。
+     */
+    private fun userCandidatesFor(reading: String): List<String> {
+        val ud = userDictionary()
+        return if (preferUserTop) {
+            ud.entriesByPos(reading).map { it.surface }
+        } else {
+            ud.properEntries(reading)
+        }
+    }
+
+    /** 先頭固定がオフのとき、辞書候補より後ろへ回す登録語。 */
+    private fun deferredUserCandidatesFor(reading: String): List<String> =
+        if (preferUserTop) emptyList() else userDictionary().contextualEntries(reading)
+
     /** 連接コスト。無くても動く（unigram のみに戻る）。 */
     private fun bigramOrNull(): BigramLM? {
         if (bigramTried) return bigram
@@ -185,7 +208,11 @@ class LatticeConverter(
             maxSpanLen = minOf(d.maxReadingLength, MAX_SPAN_LEN),
             maxCandidates = MAX_CANDIDATES,
             unknownCost = d.unknownCost,
-            userEntries = { span -> userDictionary().entries(span) },
+            // 先頭固定オフでは文脈判定に任せる。固有名詞系だけは読みから推測できないので残す。
+            userEntries = { span ->
+                val ud = userDictionary()
+                if (preferUserTop) ud.entries(span) else ud.properEntries(span)
+            },
             userCost = USER_COST,
         )
 
@@ -264,12 +291,13 @@ class LatticeConverter(
                 // 0 番目は必ずライブ変換の採用表記（a.surface）になる。
                 candidates = buildSegmentCandidates(
                     chosenSurface = a.surface,
-                    userCandidates = userDictionary().entries(span),
+                    userCandidates = userCandidatesFor(span),
                     englishCandidate = englishLexicon()?.lookup(span),
                     spanCandidates = spanCands,
                     logp = logp,
                     reading = span,
                     refinerScores = ranked.refiner?.fusedScores?.getOrNull(i),
+                    deferredUserCandidates = deferredUserCandidatesFor(span),
                 ),
                 ambiguous = ambiguous,
                 ambiguityScore = ambiguityScore,
@@ -280,12 +308,14 @@ class LatticeConverter(
     /**
      * 読み 1 語分の候補。ユーザー辞書 → 英語 → 辞書（**コスト昇順**）→ カタカナ → ひらがな。
      * 単語モードで「区切りを変えた」ときに引き直すのにも使う。
+     *
+     * 候補の先頭固定がオフのときは、固有名詞系以外の登録語を辞書候補の後ろへ回す。
      */
     override fun candidatesFor(reading: String): List<String> {
         if (reading.isEmpty()) return emptyList()
         val d = dictionary()
         val out = LinkedHashSet<String>()
-        userDictionary().entries(reading).forEach { out.add(it) }
+        userCandidatesFor(reading).forEach { out.add(it) }
         englishLexicon()?.lookup(reading)?.let { out.add(it) }
         val idx = d.indexOfReading(reading, 0, reading.length)
         if (idx >= 0) {
@@ -295,6 +325,7 @@ class LatticeConverter(
             // `.ndict` は同一読み内を Unicode 順で持つ（コスト順ではない）ので必ず並べ直す。
             for (c in sortCandidatesByCost(entries)) out.add(c.surface)
         }
+        deferredUserCandidatesFor(reading).forEach { out.add(it) }
         out.add(hira2kata(reading))
         Numeral.parseCompound(reading)?.let { out.add(it) }
         out.add(reading)
