@@ -2,7 +2,7 @@
 
 ## 1. Goals & Platform Priority
 
-Android IME **Nayuta** (`~/products/Nayuta`, v0.2.23) の変換エンジン（`.ndict` mmap 辞書 + Bigram 誘導ビーム + 1段目文字レベル BERT + 2段目表記 Refiner BERT + オンライン学習）をデスクトップ向けマルチプラットフォーム IME として移植する。
+Android IME **Nayuta**（本リポジトリの `android/`、v0.2.23 時点の実装）の変換エンジン（`.ndict` mmap 辞書 + Bigram 誘導ビーム + 1段目文字レベル BERT + 2段目表記 Refiner BERT + オンライン学習）をデスクトップ向けマルチプラットフォーム IME として移植する。
 
 ### 優先順位
 1. **Linux (`fcitx5`, `ibus`)** — 最優先・本命ターゲット
@@ -48,14 +48,13 @@ Android IME **Nayuta** (`~/products/Nayuta`, v0.2.23) の変換エンジン（`.
 
 ## 3. Monorepo Directory Layout
 
+統合モノレポ（Android / Desktop / 学習パイプラインが同居するフラット構成）の中では、
+次の部分が Desktop の担当になる。
+
 ```text
-nayuta-desktop/
+nayuta/
 ├── Cargo.toml                  # Rust workspace root (pinned dependency versions)
-├── README.md
-├── docs/
-│   ├── ARCHITECTURE.md         # 本ドキュメント
-│   ├── ENGINE_SPEC.md          # Nayuta v0.2.23 変換コア移植仕様（100% パリティ基準）
-│   └── PROTOCOL.md             # IPC プロトコル・セッション状態機械・C ABI 仕様
+├── android/                    # Android IME 本体 (Kotlin / Gradle)。移植元の参照実装
 ├── crates/
 │   ├── nayuta-engine/          # 純粋変換エンジン（辞書, bigram, lattice, ONNX, オンライン学習）
 │   ├── nayuta-proto/           # OS非依存キー型・IPC Request/Response 型定義・モード切替キーマップ (`keymap`)・除外アプリ規則 (`exclusion`)
@@ -63,16 +62,34 @@ nayuta-desktop/
 │   ├── nayuta-daemon/          # 常駐サーバーバイナリ（UDS / Named Pipe）
 │   ├── nayuta-client/          # IPC クライアント（接続・自動起動・再接続）
 │   ├── nayuta-client-ffi/      # C++ / Swift 向け C ABI 静的ライブラリ + cbindgen ヘッダ
-│   └── nayuta-cli/             # 変換 CLI / REPL / パリティ検証 / デーモン制御 CLI
+│   ├── nayuta-cli/             # 変換 CLI / REPL / パリティ検証 / デーモン制御 CLI
+│   └── nayuta-updater/         # アプリ内アップデート確認（GitHub Releases）
 ├── frontends/
 │   ├── fcitx5/                 # C++20 + CMake (fcitx5 InputMethodEngineV2 アドオン)
 │   ├── ibus/                   # Pure Rust (zbus D-Bus IBus Engine コンポーネント)
-│   ├── windows/                # [Beta] C++ + CMake (TSF COM DLL + Win32/Direct2D 候補UI)
-│   └── macos/                  # [Beta/Low] Swift (IMKit .app)
-└── scripts/
-    ├── setup_assets.sh         # ~/products/Nayuta からアセットをリンク/コピー
-    └── verify_parity.py        # Python/Android 実装との一致率検証
+│   └── windows/                # [Beta] 純 Rust の TSF COM DLL + Win32 候補UI（installer/ に Inno Setup）
+├── apps/
+│   └── nayuta-settings/        # Tauri v2 設定アプリ（workspace から exclude。--manifest-path 指定でビルド）
+├── packaging/
+│   └── linux/                  # build-bundle.sh / build-deb.sh / install.sh / uninstall.sh
+├── scripts/
+│   ├── android/                # Android のビルド・アセット取得
+│   └── desktop/
+│       ├── fetch_assets.py     # 辞書・モデルを assets/ に取得（sha256 固定値は Android と共通）
+│       └── setup_assets.sh     # fetch_assets.py の bash ラッパー
+├── train/                      # 辞書構築・モデル学習・評価 (Python)
+├── tests/                      # UI 自動テスト・Python 単体テスト
+└── docs/
+    └── desktop/                # 本ドキュメント群
+        ├── ARCHITECTURE.md     # 本ドキュメント
+        ├── ENGINE_SPEC.md      # Nayuta v0.2.23 変換コア移植仕様（100% パリティ基準）
+        ├── PROTOCOL.md         # IPC プロトコル・セッション状態機械・C ABI 仕様
+        ├── INSTALL_LINUX.md
+        └── HANDOFF_WINDOWS.md
 ```
+
+macOS (`frontends/macos`) は Beta / 低優先度で、まだ実装を置いていない（プロトコルと C ABI で備える）。
+`frontends/windows/installer/` の Inno Setup 定義も Desktop 側の配布物に含まれる。
 
 ---
 
@@ -106,7 +123,7 @@ ONNX Runtime が見つからない・ロード失敗した場合はクラッシ�
 ### ユーザーデータ保存先（ユーザー辞書・オンライン学習）
 - Linux: `$XDG_DATA_HOME/nayuta/`（既定 `~/.local/share/nayuta/`）
   - `user_dict.tsv`
-  - `online_learner.json`（Android 版 [OnlineLearner.kt](file:///home/ryouta/products/Nayuta/android/app/src/main/java/com/nayuta/ime/converter/bert/OnlineLearner.kt) のエクスポート JSON 互換）
+  - `online_learner.json`（Android 版 [OnlineLearner.kt](../../android/app/src/main/java/com/nayuta/ime/converter/bert/OnlineLearner.kt) のエクスポート JSON 互換）
 - 環境変数オーバーライド:
   - `NAYUTA_DATA_DIR`: データディレクトリ全体を上書き
   - `NAYUTA_ONLINE_LEARNING=0|off|false`: オンライン学習を無効化
@@ -125,7 +142,7 @@ ONNX Runtime が見つからない・ロード失敗した場合はクラッシ�
 
 | Phase | 対象 | 完了条件（受け入れ基準） |
 |---|---|---|
-| **Phase 1** | `nayuta-engine`, `nayuta-cli` | 単体テスト全 PASS。`~/products/Nayuta` の実アセットで変換・`segments`・`candidates_for`・`learn` が動作。p50 レイテンシ計測と Nayuta 基準ケースとのパリティ確認。 |
+| **Phase 1** | `nayuta-engine`, `nayuta-cli` | 単体テスト全 PASS。`android/` と共通の実アセット（`python3 scripts/desktop/fetch_assets.py`）で変換・`segments`・`candidates_for`・`learn` が動作。p50 レイテンシ計測と Nayuta 基準ケースとのパリティ確認。 |
 | **Phase 2** | `nayuta-proto`, `nayuta-session`, `nayuta-daemon`, `nayuta-client`, `nayuta-client-ffi` | ローマ字・文節操作・ライブ変換・曖昧語ジャンプの単体テスト PASS。デーモン起動→クライアント往復→自動再接続の結合テスト PASS。`cbindgen` C ヘッダ生成と C テストリンク PASS。 |
 | **Phase 3** | `frontends/fcitx5`, `frontends/ibus` | `fcitx5` アドオン CMake ビルド成功＆ヘッドレス fcitx5 E2E テスト PASS。`ibus` Pure Rust (`zbus`) バイナリのビルド＆ユニット/モック D-Bus テスト PASS。 |
 | **Phase 4** | `frontends/windows` (Beta) | TSF COM DLL + Named Pipe (AppContainer ACL) + 最小 Win32 候補ウィンドウのクロス確認/ビルド整備。 |

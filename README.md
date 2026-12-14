@@ -1,29 +1,89 @@
-# Nayuta 
+# Nayuta
 
-**通信不要・完全オンデバイスで動く、AI搭載の日本語キーボード（Android IME）です。**  
-入力内容を外部サーバーに一切送信せず、端末内の軽量ニューラルモデルと辞書エンジンだけで、文脈に合った自然なかな漢字変換を実現します。
+**通信不要・完全オンデバイスで動く、AI 搭載の日本語キーボードです。**
+Android IME と Desktop IME（Linux `fcitx5` / IBus、Windows Beta、macOS Beta 準備中）が
+同じ変換エンジンを共有するモノレポです。入力内容を外部サーバーに一切送信せず、端末内の
+軽量ニューラルモデルと辞書エンジンだけで、文脈に合った自然なかな漢字変換を実現します。
 
 ![Nayuta Demo](docs/screenshots/demo.gif)
 
 ---
 
+## 対応プラットフォーム
+
+| プラットフォーム | フロントエンド | 状態 | インストール方法 |
+|:---|:---|:---|:---|
+| Android | 独自 IME（`InputMethodService`） | 安定版 | [APK](#android) |
+| Linux | `fcitx5` アドオン / IBus エンジン | 安定版 | [ワンライナー / `.deb`](#linux) |
+| Windows | TSF テキストサービス | Beta | [インストーラ / zip](#windows-beta) |
+| macOS | IMKit | 準備中（未配布） | — |
+
+変換コア（辞書・bigram・ONNX リランカー・オンライン学習）は Android と Desktop で共通です。
+違いは UI と OS との接続部分だけで、どちらも入力内容を端末外へ送りません。
+
+---
+
 ## インストールと使い方
 
-開発環境（Android Studioなど）は不要です。Android端末単体で導入できます。
+開発環境（Android Studio / Rust ツールチェーンなど）は不要です。各プラットフォームの
+配布物をそのまま導入できます。
 
-### 1. APKのダウンロードとインストール
+### Android
 
-1. [GitHub Releases](../../releases) から最新の `app-release.apk`（または最新のリリースAPK）をダウンロードします。
+#### 1. APKのダウンロードとインストール
+
+1. [GitHub Releases](https://github.com/mineral232323/nayuta/releases) から最新の `app-release.apk`（または最新のリリースAPK）をダウンロードします。
 2. ダウンロードしたファイルを開き、画面の案内に従ってインストールします（初回のみ「提供元不明のアプリのインストール」の許可が必要です）。
 
-### 2. キーボードの有効化と切り替え
+#### 2. キーボードの有効化と切り替え
 
 1. Androidの **設定 > システム > 言語と入力 > 画面キーボード** を開き、**Nayuta** をオンにします（初回起動時のセットアップ画面からも設定できます）。
 2. 文字入力欄をタップしてキーボードを表示し、画面右下のキーボード切替アイコン（または地球儀アイコン）から **Nayuta** を選択します。
 
-### 3. アップデート方法
+#### 3. アップデート方法
 
 新しいバージョンが公開されると通知が届きます（設定画面からも確認できます）。「GitHub Releases を開く」からAPKをダウンロードし、画面の案内に従って上書きインストールしてください（アプリ内での自動ダウンロード・インストールは行いません）。
+
+### Linux
+
+Ubuntu 24.04+ / Debian 13+（x86_64）に対応しています。fcitx5 5.1 系と IBus の両方を同梱し、
+辞書・ONNX モデル・ONNX Runtime を含むため、オフラインでもインストール直後から動作します。
+
+```bash
+# sudo 不要。~/.local にインストールする（fcitx5 / IBus / 設定アプリ / 辞書をまとめて配置）
+curl -fsSL https://raw.githubusercontent.com/mineral232323/nayuta/master/packaging/linux/install.sh | bash
+
+# システム全体 (/usr/local) に入れる場合は --system を付ける
+curl -fsSL https://raw.githubusercontent.com/mineral232323/nayuta/master/packaging/linux/install.sh | bash -s -- --system
+```
+
+`.deb` を使う場合:
+
+```bash
+# 配布中のリリースは prerelease のため `releases/latest` は 404 を返す。最新タグは API / atom から解決する
+tag=$(curl -fsSL https://github.com/mineral232323/nayuta/releases.atom |
+      grep -m1 -oE 'releases/tag/[^"<]+' | sed 's|releases/tag/||')
+ver=${tag#v}
+curl -fLO "https://github.com/mineral232323/nayuta/releases/download/$tag/nayuta_${ver}_amd64.deb"
+sudo apt install "./nayuta_${ver}_amd64.deb"
+```
+
+インストール後は `fcitx5 -dr` で fcitx5 を再起動し、`fcitx5-configtool` で「Nayuta」を追加してください
+（IBus の場合は `ibus-daemon -drx` のあと `ibus-setup`）。設定アプリは `nayuta-settings` で起動します。
+詳細・トラブルシューティングは [Linux インストールガイド](docs/desktop/INSTALL_LINUX.md) を参照してください。
+
+### Windows (Beta)
+
+[GitHub Releases](https://github.com/mineral232323/nayuta/releases) から配布物をダウンロードしてください。
+
+| ファイル | 用途 |
+|:---|:---|
+| `NayutaSetup-x64.exe` | インストーラ（TSF への登録まで自動） |
+| `nayuta-windows-x64.zip` | 展開して手動インストールする場合 |
+
+インストール後は **設定 → 時刻と言語 → 言語と地域 → 日本語 → キーボード** に **Nayuta** を追加します。
+`nayuta_tsf.dll` は TSF テキストサービスとして動き、`nayuta-daemon.exe` に名前付きパイプ経由で接続します。
+既知の制約・検証手順は [frontends/windows/README.md](frontends/windows/README.md) を参照してください。
 
 ---
 
@@ -31,7 +91,7 @@
 
 ### 1. 完全オフライン・プライバシー重視のオンデバイスAI
 
-一般的なクラウド型AI変換とは異なり、Nayutaは文字変換のすべての処理をスマートフォン内部で完結させます。
+一般的なクラウド型AI変換とは異なり、Nayutaは文字変換のすべての処理を端末内部で完結させます。
 
 - **入力データは端末の外に出ません**：パスワード、メッセージ、メモなど、あらゆる入力内容が外部サーバーに送信されることはありません。
 - **機内モードや地下鉄でも快適**：通信環境に左右されず、安定したスピードで変換できます。
@@ -67,41 +127,76 @@
 
 ## 開発者向け情報
 
-ソースコードからビルドする場合や、学習パイプライン・アーキテクチャの詳細を知りたい場合はこちらを参照してください。
+ソースコードからビルドする場合や、変換パイプライン・学習の詳細を知りたい場合はこちらを参照してください。
 
-### ソースからのビルド
+### Android のビルド
 
 ```bash
 # 辞書・ONNXモデルなどのアセットを取得
-./scripts/android/fetch_assets.sh
+bash scripts/android/fetch_assets.sh
 
 # デバッグAPKをビルド
-cd android && ./gradlew assembleDebug
+bash scripts/android/build.sh assembleDebug
+```
+
+JDK と Android SDK はリポジトリ内（`.cache/jdk21` / `.android-sdk`）に用意されるため、
+`gradlew` を直接叩く必要はありません（`scripts/android/build.sh` が環境変数を設定します）。
+
+### Desktop のビルド
+
+```bash
+# 辞書・モデルを assets/ に取得（Android と共通の取得元・sha256）
+python3 scripts/desktop/fetch_assets.py
+
+cargo build --release                 # コア / デーモン / CLI / IBus
+cargo test --workspace                # 単体テスト
+
+bash packaging/linux/build-bundle.sh  # Linux 配布物 (dist/nayuta-linux-x64/)
+bash packaging/linux/build-deb.sh     # .deb
+```
+
+`packaging/linux/build-bundle.sh` は fcitx5 アドオンも CMake でビルドするため、`cmake`・`pkg-config`・
+`libfcitx5core-dev`（Debian/Ubuntu 名）が必要です。ONNX Runtime は `NAYUTA_ORT_LIB` で場所を
+指定します（未指定時は `/usr/lib/nayuta/libonnxruntime.so` を探します）。
+
+### 学習パイプライン（Python）
+
+辞書構築・モデルの学習と評価は `train/` にあり、CPU でも実行できます。
+
+```bash
+uv sync                       # 依存関係の導入
+uv run python -m train.evaluate_v2 --help
 ```
 
 ### プロジェクト構成
 
 ```
 .
-├── android/    # Android IMEアプリ本体 (Kotlin / Gradle)
-├── train/      # 辞書構築・ONNXモデル学習・評価スクリプト (Python)
-├── scripts/    # ビルド・アセット取得・リリース用スクリプト
-├── tests/      # UI自動テストシナリオ・Python単体テスト
-└── docs/       # 設計ドキュメント・実験レポート
+├── android/             # Android IME 本体 (Kotlin / Gradle)
+├── crates/              # 共通変換エンジン・デーモン・IPC クライアント (Rust)
+├── frontends/           # OS ごとのフロントエンド (fcitx5 / ibus / windows)
+├── apps/nayuta-settings # Desktop 設定アプリ (Tauri v2)
+├── packaging/           # Linux 配布物 (.tar.gz / .deb) のビルド
+├── train/               # 辞書構築・ONNXモデル学習・評価スクリプト (Python)
+├── scripts/             # android/ と desktop/ のビルド・アセット取得スクリプト
+├── tests/               # UI自動テストシナリオ・Python単体テスト
+└── docs/                # 設計ドキュメント・実験レポート
 ```
 
 ### ドキュメント一覧
 
-- **セットアップ・実機デバッグ**: [docs/setup.md](https://www.google.com/search?q=docs/setup.md&authuser=1) / [android/README.md](https://www.google.com/search?q=android/README.md&authuser=1) / [docs/debug-bridge.md](https://www.google.com/search?q=docs/debug-bridge.md&authuser=1)
+- **セットアップ・実機デバッグ**: [docs/setup.md](docs/setup.md) / [android/README.md](android/README.md) / [docs/debug-bridge.md](docs/debug-bridge.md)
 
-- **変換エンジン・モデル設計**: [docs/design.md](https://www.google.com/search?q=docs/design.md&authuser=1) / [docs/surface-refiner.md](https://www.google.com/search?q=docs/surface-refiner.md&authuser=1) / [docs/surface-reranker.md](https://www.google.com/search?q=docs/surface-reranker.md&authuser=1) / [docs/online-learning.md](https://www.google.com/search?q=docs/online-learning.md&authuser=1)
+- **変換エンジン・モデル設計**: [docs/design.md](docs/design.md) / [docs/surface-refiner.md](docs/surface-refiner.md) / [docs/surface-reranker.md](docs/surface-reranker.md) / [docs/online-learning.md](docs/online-learning.md)
 
-- **英字入力・UX仕様**: [docs/alphabet-ux/00-overview.md](https://www.google.com/search?q=docs/alphabet-ux/00-overview.md&authuser=1)
+- **Desktop（Linux / Windows）**: [docs/desktop/README.md](docs/desktop/README.md) / [docs/desktop/INSTALL_LINUX.md](docs/desktop/INSTALL_LINUX.md) / [docs/desktop/ARCHITECTURE.md](docs/desktop/ARCHITECTURE.md) / [docs/desktop/ENGINE_SPEC.md](docs/desktop/ENGINE_SPEC.md) / [docs/desktop/PROTOCOL.md](docs/desktop/PROTOCOL.md) / [frontends/windows/README.md](frontends/windows/README.md)
 
-- **テスト・CI/CD・更新確認**: [tests/ui/README.md](https://www.google.com/search?q=tests/ui/README.md&authuser=1) / [docs/ci-cd.md](https://www.google.com/search?q=docs/ci-cd.md&authuser=1) / [docs/in-app-update.md](https://www.google.com/search?q=docs/in-app-update.md&authuser=1)
+- **英字入力・UX仕様**: [docs/alphabet-ux/00-overview.md](docs/alphabet-ux/00-overview.md)
+
+- **テスト・CI/CD・更新確認**: [tests/ui/README.md](tests/ui/README.md) / [docs/ci-cd.md](docs/ci-cd.md) / [docs/in-app-update.md](docs/in-app-update.md)
 
 - **AIエージェント向けガイド**: [AGENTS.md](AGENTS.md)
 
 ## ライセンス
 
-[LICENSE](https://www.google.com/search?q=LICENSE&authuser=1) および [NOTICE](https://www.google.com/search?q=NOTICE&authuser=1) を参照してください。
+[LICENSE](LICENSE) および [NOTICE](NOTICE) を参照してください。

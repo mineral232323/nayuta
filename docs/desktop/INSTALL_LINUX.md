@@ -24,19 +24,19 @@ Nayuta は Linux では **fcitx5** と **IBus** の両方のフロントエン�
 `~/.local` 配下にインストールします。システムのファイルは一切変更しません。
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/mineral232323/nayuta-desktop/main/packaging/linux/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/mineral232323/nayuta/master/packaging/linux/install.sh | bash
 ```
 
 システム全体（`/usr/local`）に入れたい場合は `--system` を付けます（`sudo` を使います）:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/mineral232323/nayuta-desktop/main/packaging/linux/install.sh | bash -s -- --system
+curl -fsSL https://raw.githubusercontent.com/mineral232323/nayuta/master/packaging/linux/install.sh | bash -s -- --system
 ```
 
 特定のバージョンを入れたい場合:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/mineral232323/nayuta-desktop/main/packaging/linux/install.sh | bash -s -- --version v0.1.0
+curl -fsSL https://raw.githubusercontent.com/mineral232323/nayuta/master/packaging/linux/install.sh | bash -s -- --version v0.3.0-pre
 ```
 
 インストーラの主なオプション:
@@ -62,9 +62,9 @@ curl -fsSL https://raw.githubusercontent.com/mineral232323/nayuta-desktop/main/p
 から取得してください（`install.sh` も同じ方法を使っています）。
 
 ```bash
-tag=$(curl -fsSL https://github.com/mineral232323/nayuta-desktop/releases.atom |
+tag=$(curl -fsSL https://github.com/mineral232323/nayuta/releases.atom |
       grep -m1 -oE 'releases/tag/[^"<]+' | sed 's|releases/tag/||')
-curl -fLO "https://github.com/mineral232323/nayuta-desktop/releases/download/$tag/nayuta-linux-x64.tar.gz"
+curl -fLO "https://github.com/mineral232323/nayuta/releases/download/$tag/nayuta-linux-x64.tar.gz"
 tar -xzf nayuta-linux-x64.tar.gz
 cd nayuta-linux-x64
 ./install.sh                      # ~/.local へ
@@ -74,10 +74,10 @@ cd nayuta-linux-x64
 ### 3. .deb（Debian / Ubuntu）
 
 ```bash
-tag=$(curl -fsSL https://github.com/mineral232323/nayuta-desktop/releases.atom |
+tag=$(curl -fsSL https://github.com/mineral232323/nayuta/releases.atom |
       grep -m1 -oE 'releases/tag/[^"<]+' | sed 's|releases/tag/||')
 ver=${tag#v}
-curl -fLO "https://github.com/mineral232323/nayuta-desktop/releases/download/$tag/nayuta_${ver}_amd64.deb"
+curl -fLO "https://github.com/mineral232323/nayuta/releases/download/$tag/nayuta_${ver}_amd64.deb"
 sudo apt install "./nayuta_${ver}_amd64.deb"
 ```
 
@@ -176,11 +176,12 @@ fcitx5 側のログは `fcitx5 -d --verbose '*=5'` で確認できます。
 ## ビルド（配布物を作る場合）
 
 ```bash
-bash scripts/setup_assets.sh                      # 辞書・モデルを assets/ にリンク
+python3 scripts/desktop/fetch_assets.py            # 辞書・モデルを assets/ に取得
 NAYUTA_ORT_LIB=/usr/lib/nayuta/libonnxruntime.so \
-  bash packaging/linux/build-bundle.sh            # dist/nayuta-linux-x64/
-bash packaging/linux/build-deb.sh                 # dist/nayuta_<version>_amd64.deb
+  bash packaging/linux/build-bundle.sh             # dist/nayuta-linux-x64/
+bash packaging/linux/build-deb.sh                  # dist/nayuta_<version>_amd64.deb
 ```
 
-詳細は [`packaging/linux/`](../packaging/linux/) の各スクリプトを参照してください。CI は
-`.github/workflows/linux.yml` が `v*` タグで tar.gz と .deb を GitHub Releases に添付します。
+詳細は [`packaging/linux/`](../../packaging/linux/) の各スクリプトを参照してください。CI は
+`.github/workflows/desktop-linux.yml` が `v*` タグ（統合リリース）で tar.gz と .deb を GitHub Releases
+に添付します。Android の APK と Windows の配布物も同じタグに並びます（[CI/CD 運用ガイド](../ci-cd.md)）。

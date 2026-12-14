@@ -5,6 +5,12 @@ server that Windows loads into every application which activates the Nayuta Japa
 It talks to `nayuta-daemon.exe` over the `nayuta-client` named-pipe transport and renders whatever
 `UiUpdate` the daemon returns.
 
+This directory lives in the Nayuta monorepo (`mineral232323/nayuta`) next to the Android app and the
+shared conversion engine. Repository-wide docs: [top-level README](../../README.md),
+[Desktop architecture](../../docs/desktop/ARCHITECTURE.md),
+[IPC protocol](../../docs/desktop/PROTOCOL.md),
+[Windows field-test handoff](../../docs/desktop/HANDOFF_WINDOWS.md).
+
 ```
 frontends/windows/
 ├── Cargo.toml            # cdylib + rlib, windows 0.61 bindings
@@ -37,6 +43,17 @@ frontends/windows/
 - PowerShell 5.1 or PowerShell 7.
 
 ## Build
+
+The dictionary and model files under `assets\` are not committed to the repository. Fetch them first
+(the script uses the same pinned SHA-256 values as the Android build and also runs on Linux/macOS,
+which is handy when the assets are fetched elsewhere and copied over):
+
+```bash
+python3 scripts/desktop/fetch_assets.py                  # -> assets/dict, assets/model
+python3 scripts/desktop/fetch_assets.py --no-local-android  # extract from the base release APK
+```
+
+Then:
 
 ```powershell
 # from the repository root

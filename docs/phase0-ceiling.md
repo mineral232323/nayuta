@@ -292,7 +292,7 @@ ctx 付与率 80.7%・平均 45.2 字、Wikipedia 評価セットと重複なし
 ## 8. 再現コマンド
 
 ```bash
-cd /home/ryouta/products/Nayuta
+cd /path/to/nayuta   # リポジトリルート（モノレポ統合後）
 
 # ベースライン（全指標 + JSON）
 PYTHONPATH=. .venv/bin/python -m train.evaluate_v2 \

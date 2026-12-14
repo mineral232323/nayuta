@@ -1,13 +1,14 @@
 # Windows 実機検証 引き継ぎ (HANDOFF)
 
-最終更新: 2026-12-05 / 対象: `feat(windows)` マージ後の `main`
+最終更新: 2026-12-05 / 対象: モノレポ統合後の `master`
 
 このドキュメントは **Windows 実機を持っているエージェント** が、Nayuta Desktop の Windows TSF
 IME を実機で検証し、発見した問題を修正して PR を出すための引き継ぎ資料です。
 
-まず `docs/HANDOFF.md` (プロジェクト全体・ユーザー方針) と `frontends/windows/README.md`
-(ビルド/インストール/トラブルシュート) を読んでください。本ドキュメントは **Windows 実機作業** に
-限定した手順・チェックリスト・既知リスクをまとめたものです。
+まず [Desktop の README](README.md)（全体像）・[ARCHITECTURE.md](ARCHITECTURE.md)（構成）・
+[`frontends/windows/README.md`](../../frontends/windows/README.md)（ビルド/インストール/トラブルシュート）
+を読んでください。本ドキュメントは **Windows 実機作業** に限定した手順・チェックリスト・既知リスクを
+まとめたものです（統合前の `feat(windows)` 検証時点の記録を含む）。
 
 ---
 
@@ -15,15 +16,12 @@ IME を実機で検証し、発見した問題を修正して PR を出すため
 
 | 項目 | 状態 |
 | --- | --- |
-| GitHub | `https://github.com/mineral232323/nayuta-desktop` (public) |
-| `main` | `3ef100f` — `feat(windows)` を squash マージ済み (PR #3) |
-| リモートブランチ | `main` のみ (`feat/linux` / `feat/windows` は削除済み) |
-| オープン PR / Issue | 0 / 0 |
-| リポジトリ設定 | `delete_branch_on_merge = true` 有効 |
-| Windows CI | `main` push で実行中/実行済み (`.github/workflows/windows.yml`) |
-| CI Artifact | `nayuta-windows-x64.zip` (約 5.7 MB、30 日保持) — **辞書未同梱** |
-| タグ / リリース | なし |
-| Linux 側 | fcitx5 / IBus は実機検証済み (`docs/HANDOFF.md` §4 参照) |
+| GitHub | `https://github.com/mineral232323/nayuta` (public、Android / Desktop / 学習の統合モノレポ) |
+| ブランチ | `master` がデフォルト（Desktop は統合前 `nayuta-desktop` リポジトリの `main` から移設済み） |
+| Windows CI | `pull_request` / `master` push / `v*` タグで実行 (`.github/workflows/desktop-windows.yml`) |
+| CI Artifact | `nayuta-windows-x64.zip` と `NayutaSetup-x64` (30 日保持) — **辞書未同梱** |
+| タグ / リリース | Android / Linux / Windows 共通の統合タグ `v*`（[CI/CD 運用ガイド](../ci-cd.md)） |
+| Linux 側 | fcitx5 / IBus は実機検証済み ([INSTALL_LINUX.md](INSTALL_LINUX.md) 参照) |
 
 > Linux ホストでは `cargo test` / `clippy` / MSVC ターゲット向け clippy は通っているが、
 > **TSF DLL は実際の Windows アプリに読み込ませた検証が一切できていない**。今回の作業の中心はここ。
@@ -35,9 +33,9 @@ IME を実機で検証し、発見した問題を修正して PR を出すため
 ### 2.1 リポジトリ取得
 
 ```powershell
-git clone https://github.com/mineral232323/nayuta-desktop.git
-cd nayuta-desktop
-git log --oneline -3    # 3ef100f が先頭であること
+git clone https://github.com/mineral232323/nayuta.git
+cd nayuta
+git log --oneline -3
 ```
 
 ### 2.2 ツールチェーン
@@ -52,11 +50,14 @@ rustup target add x86_64-pc-windows-msvc
 
 ### 2.3 辞書アセット (`assets/`) — **最重要**
 
-`assets/` はリポジトリにコミットされていません (`.gitignore` 対象)。Windows 実機には
-`scripts/setup_assets.sh` が使えない (bash + 上流 Android リポジトリ前提) ため、**手動で配置**します。
+`assets/` はリポジトリにコミットされていません (`.gitignore` 対象)。モノレポ統合後は
+`python3 scripts/desktop/fetch_assets.py` が辞書・モデルを `assets/` に取得します（Linux と共通の
+取得元・sha256）。Python を用意できない Windows 実機では、Linux 側で取得した `assets/` を
+zip / USB / クラウド経由で **手動でコピー**してください。`--no-local-android` を付けると
+`android/app/src/main/assets` を使わず、ベースリリース APK から必要なファイルを抜き出します。
 
 必要なレイアウト (デーモンは exe 隣の `assets/` を自動探索 —
-`crates/nayuta-engine/src/assets.rs` の `candidates()`):
+[`crates/nayuta-engine/src/assets.rs`](../../crates/nayuta-engine/src/assets.rs) の `candidates()`):
 
 ```
 C:\Program Files\Nayuta\
@@ -73,12 +74,12 @@ C:\Program Files\Nayuta\
     └── model\
         ├── scorer.onnx      # 14.2 MB
         ├── vocab.txt
-        └── surface_refiner.onnx   # 任意 (上流 feat/surface-refiner ブランチのみ)
+        └── surface_refiner.onnx   # 任意 (fetch_assets.py が取得。--skip-refiner で省略可)
 ```
 
-Linux ワークスペース `/home/ryouta/orca/workspaces/nayuta-desktop/copepod/assets` は
-`/home/ryouta/products/Nayuta/android/app/src/main/assets` へのシンボリックリンク (計 60 MB)。
-Windows 実機へは zip / USB / クラウド経由でこの 3 ファイル + 2 ファイルをコピーしてください。
+統合後のモノレポでは `android/app/src/main/assets`（Android ビルドが使う実体）と
+`scripts/desktop/fetch_assets.py` の出力先 `assets/` が同じ 7 ファイル構成です。Windows 実機へは
+zip / USB / クラウド経由でこの 3 ファイル + 2 ファイルをコピーしてください。
 `NAYUTA_ASSETS_DIR` 環境変数で明示指定も可能。
 
 `onnxruntime.dll` は 1.20+ win-x64 を
@@ -111,7 +112,7 @@ pwsh -File dist\nayuta-windows-x64\install.ps1
 有効化: **設定 → 時刻と言語 → 言語と地域 → 日本語 → キーボード** に `Nayuta` を追加。
 
 > **注意**: `build.ps1` はリポジトリの `assets\` を自動コピーしますが、CI の zip には
-> **assets が入っていません** (`windows.yml` の assemble ステップで警告のみ)。CI zip を使う場合は
+> **assets が入っていません** (`desktop-windows.yml` の assemble ステップで警告のみ)。CI zip を使う場合は
 > 展開後に手動で `assets\` と `onnxruntime.dll` を追加してから `install.ps1` を実行すること。
 
 ---
@@ -146,7 +147,7 @@ Named Pipe 名は `\\.\pipe\nayuta-daemon-<USERNAME>` (`crates/nayuta-proto/src/
 ## 5. 実機検証チェックリスト
 
 各項目について **期待動作 / 実際の動作 / 再現手順** を記録してください。失敗したら
-`docs/HANDOFF_WINDOWS_FINDINGS.md` (新規作成) に追記し、修正後に PR を出します。
+`docs/desktop/HANDOFF_WINDOWS_FINDINGS.md` (新規作成・現状は未作成) に追記し、修正後に PR を出します。
 
 ### 5.1 登録・表示
 
@@ -333,7 +334,7 @@ $env:ODP_PROFILE = "1"   # 不要
 
 1. ~~**TSF DLL にログ出力がない** (§6.1)~~ → `src/log.rs` で解消済み。
 2. **CI zip に `assets/` が入らない**。実機で `Degraded` になる / 変換が出ない、の主因。
-   リリース時に assets を同梱する仕組み (`windows.yml` にダウンロードステップ追加 or
+   リリース時に assets を同梱する仕組み (`desktop-windows.yml` にダウンロードステップ追加 or
    release asset 化) を検討。
 3. **`onnxruntime.dll` の取り扱い**。`build.ps1 -OnnxRuntime` でパス指定が必要。
 4. **AppContainer からの Named Pipe 接続**。SDDL は
@@ -362,9 +363,9 @@ $env:ODP_PROFILE = "1"   # 不要
 
 ## 8. 修正して PR を出すときの手順
 
-1. `main` から作業ブランチを切る:
+1. `master` から作業ブランチを切る:
    ```powershell
-   git checkout main && git pull
+   git checkout master && git pull
    git checkout -b fix/windows-<topic>
    ```
 2. 修正 + ローカル検証:
@@ -374,8 +375,8 @@ $env:ODP_PROFILE = "1"   # 不要
    cargo clippy --target x86_64-pc-windows-msvc --workspace --exclude nayuta-ibus --all-targets -- -D warnings
    ```
 3. 実機で再検証 (該当チェックリスト項目を再実行)。
-4. `docs/HANDOFF_WINDOWS_FINDINGS.md` に「症状 / 原因 / 修正 / 検証結果」を記録。
-5. PR 作成 (`.github/workflows/windows.yml` が自動で走る。`windows-latest` で
+4. `docs/desktop/HANDOFF_WINDOWS_FINDINGS.md`（新規作成）に「症状 / 原因 / 修正 / 検証結果」を記録。
+5. PR 作成 (`.github/workflows/desktop-windows.yml` が自動で走る。`windows-latest` で
    test / clippy / release build / `dumpbin /exports` 検証 / zip artifact 生成):
    ```powershell
    gh pr create --title "fix(windows): <topic>" --body "<症状・原因・修正・検証>"
@@ -408,7 +409,7 @@ $env:ODP_PROFILE = "1"   # 不要
 | `crates/nayuta-daemon/src/signals.rs` | `SetConsoleCtrlHandler` (graceful shutdown) |
 | `crates/nayuta-client/src/lib.rs` | `resolve_daemon_bin` (`ProgramFiles` / `LOCALAPPDATA` 探索)、`spawn_daemon` (`CREATE_NO_WINDOW \| DETACHED_PROCESS`) |
 | `crates/nayuta-proto/src/endpoint.rs` | `\\.\pipe\nayuta-daemon-<USERNAME>`、`NAYUTA_SOCKET_PATH` |
-| `.github/workflows/windows.yml` | Windows CI (test / clippy / build / dumpbin / zip artifact) |
+| `.github/workflows/desktop-windows.yml` | Windows CI (test / clippy / build / dumpbin / zip artifact / インストーラ) |
 | `frontends/windows/scripts/{build,install,uninstall}.ps1` | ビルド・登録・解除 |
 
 ### 固定 GUID (変更禁止)
@@ -432,13 +433,14 @@ GUID_NAYUTA_PROFILE (ja-JP)    {8C4D3B2A-6E1F-4A95-9B3C-7D2E5F1A4B02}
 
 - **回答は日本語で簡潔に**。
 - **`sudo` / 管理者権限の操作を勝手に実行しない**。管理者 PowerShell のコマンドはユーザーに提示する。
-- **`/home/ryouta/products/Nayuta` (上流 Android リポジトリ) は参照専用・変更禁止**。
+- **`android/` は Android IME 本体（変換コアの参照実装）**。Desktop 側の移植で挙動を変えるときは
+  両方を直し、[ENGINE_SPEC.md](ENGINE_SPEC.md) のパリティを保つ。
 - 大規模な実装はワーカーエージェントに委譲し、親側でレビュー・検証してからコミットする方針
   (小規模修正・調査・CI 対応は直接で可)。
 - `apps/nayuta-settings` は **常駐禁止 (ウィンドウを閉じたら完全終了)** かつ
   **Vanilla HTML/CSS/JS (Node / bundler 不要)** を維持。
 - 変更後は必ず `cargo test --workspace` + 両ターゲットの `clippy -D warnings` を通す。
-- 実機で見つけた問題は `docs/HANDOFF_WINDOWS_FINDINGS.md` に追記してから修正する
+- 実機で見つけた問題は `docs/desktop/HANDOFF_WINDOWS_FINDINGS.md` に追記してから修正する
   (再現手順と期待/実際を残す)。
 
 ---
@@ -448,6 +450,6 @@ GUID_NAYUTA_PROFILE (ja-JP)    {8C4D3B2A-6E1F-4A95-9B3C-7D2E5F1A4B02}
 - [ ] §4 のデーモン/CLI 確認がすべて通る (`engine: ready`)
 - [ ] §5 のチェックリストがすべて「OK」または「理由付きで N/A」
 - [ ] 見つかった不具合が修正済み・PR マージ済み (または別 Issue 化して記録)
-- [ ] `docs/HANDOFF_WINDOWS_FINDINGS.md` に検証結果と修正内容がまとまっている
-- [ ] main の Windows CI がグリーン
-- [ ] (任意) `v0.1.0` タグ + リリース (assets 同梱 zip) を作成
+- [ ] `docs/desktop/HANDOFF_WINDOWS_FINDINGS.md` に検証結果と修正内容がまとまっている
+- [ ] `master` の Windows CI がグリーン
+- [ ] (任意) 統合タグ `v*` でリリース (assets 同梱 zip) を作成

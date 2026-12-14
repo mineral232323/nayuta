@@ -1,8 +1,8 @@
 # Nayuta Conversion Engine Specification (`nayuta-engine`)
 
-本仕様書は `~/products/Nayuta` (v0.2.23) の Kotlin 実装と **アルゴリズム・定数・バイナリ読み込み仕様を 100% 一致させる** ためのリファレンスである。
+本仕様書は本リポジトリの `android/`（v0.2.23 時点）の Kotlin 実装と **アルゴリズム・定数・バイナリ読み込み仕様を 100% 一致させる** ためのリファレンスである。
 
-参照元ソース（すべて `~/products/Nayuta/android/app/src/main/java/com/nayuta/ime/converter/` 配下）:
+参照元ソース（すべて `android/app/src/main/java/com/nayuta/ime/converter/` 配下）:
 - `Converter.kt`
 - `dict/Dictionary.kt`, `dict/BigramLM.kt`, `dict/EnglishLexicon.kt`, `dict/UserDictionary.kt`
 - `dict/Lattice.kt`, `dict/LatticeConverter.kt`
