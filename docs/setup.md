@@ -81,23 +81,55 @@ bash scripts/android/setup_sdk.sh
 
 ## 4. 学習済みアセットを用意する
 
-モデルと辞書（約 27MB）はリポジトリに含まれない。2 通りある。
+モデルと辞書（v2 は約 250MB）はリポジトリに含まれない。3 通りある。
 
-### A. 配布 APK から取り出す（推奨・数秒）
+### A. 配布物から取り出す（推奨・数秒）
 
 ```bash
 bash scripts/android/fetch_assets.sh
 ```
 
-`v0.2.5-pre` の debug APK を `.cache/release/` に落とし、中の
-`assets/dict/*` と `assets/model/*` を `android/app/src/main/assets/` に展開する。
-別のバージョンを使う場合:
+やっていることは 3 段階:
+
+1. `v0.2.5-pre` の APK を `.cache/release/` に落とし、中の `assets/dict/*` と
+   `assets/model/*` を `android/app/src/main/assets/` に展開する
+2. `nayuta-assets` の v2 Stage 1 リリース（既定 `v2-p6-tier3-mid-r018`）から
+   `dict/nayuta_v2_p6.nv2b` と `model/boundary_katakana.onnx` を **sha256 検証付き**で取得する
+3. `nayuta-assets` の `model-surface-refiner-v7-70m` から `surface_refiner.onnx` と
+   `unigram_vocab.tsv` を取得する（`.nv2b` を使うビルドでは 1 の旧 v1 辞書・bigram は同梱しない）
+
+`NAYUTA_V2_TAG` / `NAYUTA_V2_REPO` / `NAYUTA_V2_BUNDLE_SHA256` / `NAYUTA_BOUNDARY_SHA256`
+で差し替え、`NAYUTA_V2_BUNDLE=0` で無効化、`NAYUTA_V2_REQUIRED=1` で取得失敗をエラーにする。
+旧 v1 辞書も必要な場合（v1 ビルドと併用）は `NAYUTA_V3_ASSETS=1` を付ける。
+
+別のバージョンの APK を使う場合:
 
 ```bash
 NAYUTA_RELEASE_TAG=v0.2.4-pre bash scripts/android/fetch_assets.sh
 ```
 
-### B. 学習から作り直す（GPU 推奨）
+### B. 端末にインストール済みのアプリから取り出す
+
+配布物（A）が古い・手元に無い・ネットワークを使いたくない場合は、v2 アセット入りの
+アプリが入った端末からそのまま吸い出せる。端末のビルドと同じアセットが戻るので、
+`.nv2b` のバージョンが配布物とずれているときの復元にも使える。
+
+```bash
+bash scripts/android/pull_assets_from_device.sh
+```
+
+- `adb` で繋がった端末の `pm path com.nayuta.ime` から APK を取り、`assets/dict/*` と
+  `assets/model/*` を `android/app/src/main/assets/` に展開する（`.nv2b` は APK 内で
+  非圧縮なのでそのまま取り出せる）。
+- 端末が複数あるときは `--serial <serial>`、手元の APK から展開するなら `--apk <apk>`。
+- 展開後に必要なアセットの有無とサイズを表示する。`.nv2b` が無い場合は
+  「v2 以前のビルド」と警告する。
+- `--backup-v1` を付けると、v2 では使わない旧 v1 Stage 1 アセット
+  （`lexicon.ndict` / `bigram.bin` / `scorer.onnx`）を `logs/assets_backup_v1/` へ退避する。
+- 無線デバッグしか使えないときは、先に `adb pair <ip>:<port>` と
+  `adb connect <ip>:<port>` を済ませておく。
+
+### C. 学習から作り直す（GPU 推奨）
 
 ```bash
 python -m train.prep_data          # data/raw に Wikipedia dump が必要

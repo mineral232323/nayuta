@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
 # ---------------------------------------------------------------------------
-# Nayuta — 学習済みアセットを配布 APK から取り出す
+# Nayuta — 学習済みアセットを配布物から取り出す
 #
-# モデルと辞書（合計 ~27MB）はリポジトリに入っていない。学習から作り直すには
-# Wikipedia ダンプと GPU が必要なので、開発環境のブートストラップ用に
-# リリース済み APK（署名済み release / 旧 debug のどちらでも可）の中の assets/ を展開する。
+# モデルと辞書はリポジトリに入っていない。学習から作り直すには Wikipedia ダンプと
+# GPU が必要なので、開発環境のブートストラップ用に次の順で揃える。
+#
+#   1. リリース済み APK（署名済み release / 旧 debug のどちらでも可）の中の assets/
+#   2. `nayuta-assets` の v2 Stage 1 リリース（.nv2b + boundary_katakana.onnx）
+#   3. `nayuta-assets` の 2 段目表記 Refiner（surface_refiner.onnx + unigram_vocab.tsv）
 #
 # 使い方:
 #   bash scripts/android/fetch_assets.sh
 #   NAYUTA_RELEASE_TAG=v0.2.4-pre bash scripts/android/fetch_assets.sh
+#   NAYUTA_V2_TAG=v2-p6-tier3-mid-r018 bash scripts/android/fetch_assets.sh
 # ---------------------------------------------------------------------------
 set -euo pipefail
 
@@ -204,6 +208,73 @@ if [[ "${NAYUTA_SURFACE_REFINER:-1}" == 1 ]]; then
 fi
 
 # ---------------------------------------------------------------------------
+# v2 Stage 1 バンドル（GitHub: Mineral232323/nayuta-assets）
+#
+# v2 の Stage 1（`NativeV2Backend`）は `dict/nayuta_v2_p6.nv2b` 1 本を mmap して
+# 動く。Mozc 115.5 万エントリ + ruri-v3 128d Int8 + 疎連鎖テーブル + 同音異義語
+# 残差をまとめたもので、ネイティブ実装はリポジトリ管理の
+# `jniLibs/arm64-v8a/libnayuta_decoder.so` 側にある。文字境界/カタカナ予測の
+# `model/boundary_katakana.onnx` も同じリリースから取得する。
+#
+# バンドルは APK 内で非圧縮（STORED）にする必要がある（`AssetManager.openFd()`
+# で mmap するため）。`app/build.gradle.kts` の `androidResources.noCompress` に
+# `nv2b` が入っていることが前提。
+#
+#   無効化:   NAYUTA_V2_BUNDLE=0
+#   必須化:   NAYUTA_V2_REQUIRED=1
+#   差し替え: NAYUTA_V2_REPO / NAYUTA_V2_TAG
+#             NAYUTA_V2_BUNDLE_SHA256 / NAYUTA_BOUNDARY_SHA256
+# ---------------------------------------------------------------------------
+if [[ "${NAYUTA_V2_BUNDLE:-1}" == 1 ]]; then
+    v2_repo="${NAYUTA_V2_REPO:-Mineral232323/nayuta-assets}"
+    v2_tag="${NAYUTA_V2_TAG:-v2-p6-tier3-mid-r018}"
+    v2_base="https://github.com/$v2_repo/releases/download/$v2_tag"
+
+    fetch_v2_asset() {  # dir name expected_sha
+        local dir=$1 name=$2 sha=$3 url="$v2_base/$2"
+        echo "==> v2 アセットを取得中: $url"
+        mkdir -p "$ASSET_DIR/$dir"
+        if ! fetch_url "$ASSET_DIR/$dir/$name" "$url"; then
+            # 途中まで書かれたファイルを残すと壊れたバンドルを同梱してしまう
+            rm -f "$ASSET_DIR/$dir/$name"
+            echo "warning: $name の取得に失敗しました" >&2
+            return 1
+        fi
+        local actual
+        actual="$(hash_file "$ASSET_DIR/$dir/$name")"
+        if [[ -n "$sha" && "$actual" != "$sha" ]]; then
+            rm -f "$ASSET_DIR/$dir/$name"
+            echo "error: $name の sha256 が一致しません" >&2
+            echo "       expected: $sha" >&2
+            echo "       got:      $actual" >&2
+            return 1
+        fi
+        echo "    $name sha256=$actual"
+    }
+
+    v2_ok=1
+    fetch_v2_asset dict nayuta_v2_p6.nv2b \
+        "${NAYUTA_V2_BUNDLE_SHA256:-06c2e4c76a749e5ccf4bacdddb2715d9a1ac11ddb2fa387eed00d2ef1534f6f6}" || v2_ok=0
+    fetch_v2_asset model boundary_katakana.onnx \
+        "${NAYUTA_BOUNDARY_SHA256:-1db55cf0feac8c18f82b5be2b152ab2f974ff3fe27368ba6ebb467d44b466a0e}" || v2_ok=0
+
+    if [[ $v2_ok -eq 0 ]]; then
+        if [[ "${NAYUTA_V2_REQUIRED:-0}" == 1 ]]; then
+            echo "error: v2 アセットを取得できませんでした" >&2
+            exit 1
+        fi
+        echo "warning: v2 アセットが揃っていません（Stage 1 なしで続行）" >&2
+        echo "         端末のアプリから取り出す場合: bash scripts/android/pull_assets_from_device.sh" >&2
+    fi
+fi
+
+# v2 バンドルがあるビルドでは v1 Stage 1 の辞書・bigram を同梱しない
+V2_MODE=0
+if [[ -f "$ASSET_DIR/dict/nayuta_v2_p6.nv2b" ]]; then
+    V2_MODE=1
+fi
+
+# ---------------------------------------------------------------------------
 # 辞書 / bigram overlay（GitHub: Mineral232323/nayuta-assets の v6 リリース）
 #
 # 前回リリースの APK に入っている dict/ は旧世代（22万語辞書 / 10万語 bigram）。
@@ -214,7 +285,15 @@ fi
 #   差し替え: NAYUTA_ASSETS_REPO / NAYUTA_ASSETS_TAG
 #             NAYUTA_LEXICON_SHA256 / NAYUTA_BIGRAM_SHA256
 # ---------------------------------------------------------------------------
-if [[ "${NAYUTA_V3_ASSETS:-1}" == 1 ]]; then
+if [[ $V2_MODE -eq 1 && "${NAYUTA_V3_ASSETS:-}" != 1 ]]; then
+    # v2 の Stage 1 は .nv2b が辞書を内包するため、v1 の lexicon / bigram は不要。
+    # 同梱すると APK が約 27MB 太るだけなので既定では取得しない。
+    echo "==> v2 バンドルを使うため旧 dict/bigram（lexicon.ndict / bigram.bin）は取得しません"
+    echo "    強制取得: NAYUTA_V3_ASSETS=1 bash scripts/android/fetch_assets.sh"
+    # APK から展開した旧辞書が残ると、使わないアセットがそのまま APK に入る
+    rm -f "$ASSET_DIR/dict/lexicon.tsv" "$ASSET_DIR/dict/lexicon.tsv.gz" \
+          "$ASSET_DIR/dict/lexicon.ndict" "$ASSET_DIR/dict/bigram.bin"
+elif [[ "${NAYUTA_V3_ASSETS:-1}" == 1 ]]; then
     assets_repo="${NAYUTA_ASSETS_REPO:-Mineral232323/nayuta-assets}"
     assets_tag="${NAYUTA_ASSETS_TAG:-v6}"
     assets_base="https://github.com/$assets_repo/releases/download/$assets_tag"

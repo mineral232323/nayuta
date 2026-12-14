@@ -61,11 +61,14 @@ SurfaceRefiner (surface_refiner.onnx, ModernBERT-ja-70M Phase C int8)
 ### 2.3 ネイティブ資産の配置（`.gitignore` 対象・ローカルビルド用）
 
 - `android/app/src/main/assets/dict/nayuta_v2_p6.nv2b`: `146,431,736 B`（STORED・非圧縮）
-- `android/app/src/main/assets/model/boundary_katakana.onnx`: `494,577 B`
-- `android/app/src/main/assets/model/surface_refiner.onnx`: `100,693,076 B`（継続同梱）
-- `android/app/src/main/assets/model/unigram_vocab.tsv`: `2,226,132 B`（継続同梱）
+  - `nayuta-assets` の [v2-p6-tier3-mid-r018](https://github.com/Mineral232323/nayuta-assets/releases/tag/v2-p6-tier3-mid-r018) で公開済み（sha256 `06c2e4c7…f6f6`）
+- `android/app/src/main/assets/model/boundary_katakana.onnx`: `494,577 B`（同リリース・sha256 `1db55cf0…6a0e`）
+- `android/app/src/main/assets/model/surface_refiner.onnx`: `100,693,076 B`（継続同梱・`model-surface-refiner-v7-70m`）
+- `android/app/src/main/assets/model/unigram_vocab.tsv`: `2,226,132 B`（継続同梱・同リリース）
 - `android/app/src/main/assets/dict/english.tsv`: `914,369 B`（継続同梱）
 - 旧 Stage 1 アセット（`lexicon.ndict` / `bigram.bin` / `scorer.onnx` / `vocab.txt`）は `logs/assets_backup_v1/` へ退避済み。
+- 取得は `bash scripts/android/fetch_assets.sh`（sha256 検証付き）で完結する。配布物が手元に無い場合は
+  `bash scripts/android/pull_assets_from_device.sh` で端末のインストール済み APK から吸い出せる。
 
 ---
 
@@ -123,7 +126,13 @@ SurfaceRefiner (surface_refiner.onnx, ModernBERT-ja-70M Phase C int8)
 ### 4.3 リリース / CI・配布・アプリ体験の改善
 
 1. **CI / リリース基盤の v2 対応（リリース前ブロッカー）**
-   - `scripts/android/fetch_assets.sh`（および `.github/actions/setup-env/action.yml`）が旧 v1 の `scorer.onnx` / `lexicon.ndict` / `bigram.bin` 取得のまま。`nayuta-assets` へ `nayuta_v2_p6.nv2b`・`boundary_katakana.onnx`（必要なら `.so`）を公開するスクリプトを用意し、`fetch_assets.sh` を sha256 検証付きで更新する必要がある。
+   - `fetch_assets.sh` の v2 対応は**済み**。`nayuta-assets` に `v2-p6-tier3-mid-r018`
+     として `nayuta_v2_p6.nv2b` / `boundary_katakana.onnx` を公開し、`fetch_assets.sh` が
+     `NAYUTA_V2_TAG`（既定 `v2-p6-tier3-mid-r018`）から sha256 検証付きで取得するようにした。
+     `.nv2b` があるビルドでは旧 v1 の `lexicon.ndict` / `bigram.bin` は取得しない
+     （`NAYUTA_V3_ASSETS=1` で強制）。`.github/actions/setup-env/action.yml` は
+     `fetch_assets.sh` を呼ぶだけなので追加変更は不要。残りは CI で
+     `NAYUTA_V2_REQUIRED=1` を立てて取得失敗をエラーにするかの判断。
    - `V2HybridConverter.kt` のログ判定（`merged.firstOrNull() !== winner` ではなく `bestIdx > 0` が意図）を修正し、`assembleRelease` 通電・`android/app/build.gradle.kts` の `versionCode` / `versionName` 更新を行ってから `release.yml` を回す。
 2. **APK 容量・背景メモリの軽量化（必要時）**
    - 現行 `app-debug.apk` は **263 MB**・背景 IME 常駐メモリは **~292〜389 MB** 帯。配布サイズや中〜低スペック端末での常駐負荷を下げたい場合、語彙数（360k → 150k〜200k）・次元（128d → 64d）・Mozc `top_k` のトリムや `SurfaceRefiner` 側の軽量化を検討できる。
