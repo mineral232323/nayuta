@@ -527,7 +527,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
     // ------------------------------------------------------------------
 
     override fun onText(text: String) {
-        // 英字・記号は日本語の未確定読み・変換を通さず直接コミットする
+        // 英字・記号・数字は日本語の未確定読み・変換を通さず直接コミットする
         if (mode.isDirectInput) {
             commitDirectText(text)
             return
@@ -555,7 +555,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
     /**
      * 長押しポップアップで選ばれた文字列の入力。
      *
-     * 英字・記号では通常の 1 文字入力と同じ扱い（自動大文字化・予測候補を更新する）。
+     * 英字・記号・数字では通常の 1 文字入力と同じ扱い（自動大文字化・予測候補を更新する）。
      */
     override fun onPopupText(text: String) {
         if (!mode.isDirectInput) {
@@ -566,7 +566,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
     }
 
     /**
-     * 直接入力モード（英字・記号）での 1 文字入力。
+     * 直接入力モード（英字・記号・数字）での 1 文字入力。
      *
      * 未確定の読みが残っていれば先に確定し、[text] をそのままコミットする。
      * ライブ変換・候補表示は行わない。Shift・自動大文字化は
@@ -665,7 +665,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
     }
 
     override fun onDelete() {
-        // 英字・記号のアイドル状態では、自動大文字化を見直しながら 1 文字消す
+        // 直接入力モード（英字・記号・数字）のアイドル状態では、自動大文字化を見直しながら 1 文字消す
         if (mode.isDirectInput && state == ComposingState.IDLE) {
             if (alphabetController.onDirectDelete(currentAlphabetSettings())) {
                 refreshKeyboardLayout()
@@ -726,7 +726,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
     }
 
     override fun onSpace() {
-        // 英字・記号では未確定の読みを確定してから半角スペースを直接入れる
+        // 英字・記号では未確定の読みを確定してから半角スペースを直接入れる（数字には元々スペースキーが無い）
         // （文節変換モードには入らない）。2 回目のスペースは「. 」になる。
         if (mode.isDirectInput) {
             if (state != ComposingState.IDLE || reading.isNotEmpty()) commitCurrent()
@@ -1762,8 +1762,9 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
      * 候補が出せないときはクイック記号ツールバー（設定でオンなら）に切り替わる。
      */
     private fun updateEnglishPredictions() {
-        // かな/数字モードでは日本語の候補を消さない（英字用の候補だけ片付ける）
-        if (!mode.isDirectInput) {
+        // かな/数字モードでは日本語の候補を消さない（英字用の候補だけ片付ける）。
+        // 数字テンキーは数字を英単語として補完しないので、予測は作らない（#35）。
+        if (!mode.isDirectInput || mode == KeyboardMode.NUMBER) {
             if (englishCandidates.isNotEmpty()) {
                 englishCandidates = emptyList()
                 candidateView?.clear()
