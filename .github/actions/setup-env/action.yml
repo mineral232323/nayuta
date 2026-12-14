@@ -42,6 +42,18 @@ runs:
         restore-keys: |
           ${{ runner.os }}-gradle-
 
+    # Robolectric はテスト実行時に android-all-instrumented.jar (約 151 MB) を
+    # Maven Central から ~/.m2 へ落とす。ここが落ちると Robolectric を使う
+    # テストがまとめて失敗する（MavenArtifactFetcher の IOException）ため、
+    # 取得済みの jar をキャッシュして 2 回目以降は通信に依存させない。
+    - name: Robolectric dependency cache
+      uses: actions/cache@v4
+      with:
+        path: ~/.m2/repository/org/robolectric
+        key: ${{ runner.os }}-robolectric-${{ hashFiles('android/app/build.gradle.kts') }}
+        restore-keys: |
+          ${{ runner.os }}-robolectric-
+
     - name: Android SDK (cmdline-tools / android-35 / build-tools 35)
       shell: bash
       run: bash scripts/android/setup_sdk.sh
