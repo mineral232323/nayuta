@@ -1,0 +1,21 @@
+{
+  "name": "小゛キーの連打で つ の濁点（づ）まで回せる",
+  "description": "issue #38。つ → っ → づ → つ の順に巡回する。下フリックも中央と同じ。",
+  "steps": [
+    {"set": {"live_delay_ms": 0}},
+    {"clear": true},
+    {"press": "KANA_TOGGLE"},
+    {"flick": "つ", "direction": "center"},
+    {"flick": "小゛", "direction": "center"},
+    {"expect": {"reading": "っ"}},
+    {"flick": "小゛", "direction": "center"},
+    {"expect": {"reading": "づ"}},
+    {"flick": "小゛", "direction": "center"},
+    {"expect": {"reading": "つ"}},
+    {"flick": "小゛", "direction": "down"},
+    {"expect": {"reading": "っ"}},
+    {"flick": "か", "direction": "center"},
+    {"flick": "小゛", "direction": "center"},
+    {"expect": {"reading": "っが"}}
+  ]
+}

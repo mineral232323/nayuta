@@ -1850,11 +1850,16 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
     /**
      * 中央（と下フリック）: 文字種に応じて小文字・濁点・半濁点を巡回する。
      *
-     * - あ/や/わ行・つ → 小文字（あ→ぁ、つ→っ）。もう一度で元に戻る
+     * - あ/や/わ行 → 小文字（あ→ぁ）。もう一度で元に戻る
+     * - つ → っ → づ → つ と巡回する（#38）。左フリックの濁点（つ→づ）に
+     *   連打だけで到達できるようにするため、小文字を経てから濁点へ進む
      * - か/さ/た行（つ を除く）→ 濁点（か→が）。もう一度で元に戻る
      * - は行 → 濁点 → 半濁点 → 元（は→ば→ぱ→は）
      */
     private fun autoTransform(ch: Char): Char? {
+        // つ は 小文字 → 濁点 の順に巡回する。っ をここで拾わないと
+        // [SMALL_INVERSE] が つ へ戻してしまい、づ に到達できない
+        if (ch == 'っ') return 'づ'
         SMALL_INVERSE[ch]?.let { return it }
         HANDAKUTEN_INVERSE[ch]?.let { return it }
         DAKUTEN_INVERSE[ch]?.let { base ->
