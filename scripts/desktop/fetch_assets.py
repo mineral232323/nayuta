@@ -97,6 +97,20 @@ def warn(message: str) -> None:
     print(f"warning: {message}", file=sys.stderr, flush=True)
 
 
+def use_utf8_stdio() -> None:
+    """標準出力・標準エラーを UTF-8 にする。
+
+    Windows の既定エンコーディング（cp1252 など）だと、日本語のメッセージを
+    出した時点で `UnicodeEncodeError: 'charmap' codec ...` になり、
+    GitHub Actions の windows ランナーで落ちる。`--help` の本文にも日本語が
+    入るので、引数解析より前に呼ぶ。
+    """
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(encoding="utf-8", errors="replace")
+
+
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
@@ -367,6 +381,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 
 def main(argv: list[str]) -> int:
+    use_utf8_stdio()
     args = parse_args(argv)
     out: Path = args.out.expanduser().resolve()
     log(f"==> 出力先: {out}")
