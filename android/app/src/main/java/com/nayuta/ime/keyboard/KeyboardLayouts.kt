@@ -174,8 +174,15 @@ object KeyboardLayouts {
             listOf(
                 aux("あa", KeyAction.MODE_TOGGLE),
                 transformKey,
-                // わ行（Gboard 準拠）: 中央=わ / 左=を / 上=ん / 右=ー / 下=なし
-                FlickKey(label = "わ", center = "わ", left = "を", up = "ん", right = "ー"),
+                // わ行（Gboard 準拠）: 中央=わ / 左=を / 上=ん / 右=ー / 下=〜
+                FlickKey(
+                    label = "わ",
+                    center = "わ",
+                    left = "を",
+                    up = "ん",
+                    right = "ー",
+                    down = "〜",
+                ),
                 commaKey,
                 aux("✓", KeyAction.ENTER),
             ),

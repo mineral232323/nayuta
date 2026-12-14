@@ -1,0 +1,19 @@
+{
+  "name": "わキーの下フリックで波ダッシュ（〜）",
+  "description": "issue #36。Gboard と同じく わ の下フリックを 〜 にする。他の方向は従来どおり。",
+  "steps": [
+    {"set": {"live_delay_ms": 0}},
+    {"clear": true},
+    {"press": "KANA_TOGGLE"},
+    {"flick": "わ", "direction": "down"},
+    {"expect": {"reading": "〜"}},
+    {"flick": "わ", "direction": "left"},
+    {"expect": {"reading": "〜を"}},
+    {"flick": "わ", "direction": "center"},
+    {"expect": {"reading": "〜をわ"}},
+    {"flick": "わ", "direction": "up"},
+    {"expect": {"reading": "〜をわん"}},
+    {"flick": "わ", "direction": "right"},
+    {"expect": {"reading": "〜をわんー"}}
+  ]
+}
