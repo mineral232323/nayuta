@@ -3,7 +3,7 @@ name: Linux
 on:
   workflow_dispatch:
   push:
-    branches: [main, master, mineral232323/feature-linux-distribution-packages]
+    branches: [master]
     tags: ["v*"]
     # No `paths:` here: GitHub applies path filters to tag pushes too, so a release tag whose
     # commit did not touch these files would silently skip the build and the Release step.
@@ -16,8 +16,9 @@ on:
       - "frontends/ibus/**"
       - "apps/nayuta-settings/**"
       - "packaging/linux/**"
-      - "docs/INSTALL_LINUX.md"
-      - ".github/workflows/linux.yml"
+      - "scripts/desktop/**"
+      - "docs/desktop/INSTALL_LINUX.md"
+      - ".github/workflows/desktop-linux.yml"
 
 permissions:
   contents: write
@@ -25,8 +26,6 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-D warnings"
-  # Upstream repository whose latest release APK carries the dictionary and model assets.
-  ASSET_SOURCE_REPO: mineral232323/nayuta
   ONNXRUNTIME_VERSION: 1.31.1
 
 jobs:
@@ -76,34 +75,15 @@ jobs:
       - name: Clippy (all targets)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Fetch dictionary and model assets from the upstream APK
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Fetch dictionary and model assets
         run: |
           set -euo pipefail
-          download="$RUNNER_TEMP/nayuta-apk"
-          mkdir -p "$download"
-
-          # The APK is a zip; download it from the latest release (including pre-releases) of the
-          # upstream repository and keep only what the desktop engine loads.
-          latest_tag="$(gh release list --repo "$ASSET_SOURCE_REPO" --limit 1 --json tagName -q '.[0].tagName')"
-          [ -n "$latest_tag" ] || { echo "no release found in $ASSET_SOURCE_REPO" >&2; exit 1; }
-          echo "downloading the APK from $ASSET_SOURCE_REPO ($latest_tag)"
-          gh release download "$latest_tag" --repo "$ASSET_SOURCE_REPO" --pattern '*.apk' \
-            --dir "$download" --clobber
-
-          apk="$(find "$download" -name '*.apk' | head -n1)"
-          [ -n "$apk" ] || { echo "no .apk in the latest release of $ASSET_SOURCE_REPO" >&2; exit 1; }
-          echo "using $apk"
-          unzip -q -o "$apk" -d "$download/extracted"
-
-          mkdir -p assets
-          for sub in dict model; do
-            [ -d "$download/extracted/assets/$sub" ] ||
-              { echo "the APK has no assets/$sub" >&2; exit 1; }
-            cp -R "$download/extracted/assets/$sub" "assets/$sub"
-          done
+          # 辞書・モデルは Android と共通の取得元・sha256 固定値を持つ fetch_assets.py で揃える。
+          # CI のクリーンチェックアウトには android/app/src/main/assets が無いため、
+          # --no-local-android でベースリリース APK から english.tsv / vocab.txt を抜き出す。
+          python3 scripts/desktop/fetch_assets.py --no-local-android
           [ -f assets/dict/lexicon.ndict ] || { echo "assets/dict/lexicon.ndict is missing" >&2; exit 1; }
+          [ -f assets/model/scorer.onnx ] || { echo "assets/model/scorer.onnx is missing" >&2; exit 1; }
           du -sh assets/dict assets/model
 
       - name: Fetch libonnxruntime.so (linux-x64)
@@ -341,13 +321,19 @@ jobs:
         run: |
           set -euo pipefail
           tag="$GITHUB_REF_NAME"
-          # Create the release if it does not exist yet (the Windows job may get there first),
-          # then attach both deliverables.
+          # 同じ統合タグへ Android / Windows も並列で成果物を上げる。gh release create は
+          # 同時実行だと片方が "already exists" で落ちるため、作成に失敗しても他ジョブが作った
+          # リリースが見えれば続行して --clobber でアップロードする（冪等）。
           if ! gh release view "$tag" >/dev/null 2>&1; then
+            title="Nayuta ${tag#v}"
             if printf '%s' "$tag" | grep -q -- '-'; then
-              gh release create "$tag" --title "$tag" --generate-notes --prerelease
+              gh release create "$tag" --title "$title" --generate-notes --prerelease || true
             else
-              gh release create "$tag" --title "$tag" --generate-notes
+              gh release create "$tag" --title "$title" --generate-notes || true
+            fi
+            if ! gh release view "$tag" >/dev/null 2>&1; then
+              echo "release $tag could not be created" >&2
+              exit 1
             fi
           fi
           gh release upload "$tag" dist/nayuta-linux-x64.tar.gz dist/nayuta_*_amd64.deb dist/SHA256SUMS-linux.txt --clobber

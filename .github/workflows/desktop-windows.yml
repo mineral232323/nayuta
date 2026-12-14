@@ -3,7 +3,7 @@ name: Windows
 on:
   workflow_dispatch:
   push:
-    branches: [main, master, mineral232323/nayuta-desktop-stack]
+    branches: [master]
     tags: ["v*"]
     # No `paths:` here: GitHub applies path filters to tag pushes too, so a release tag whose
     # commit did not touch these files would silently skip the build and the Release step.
@@ -14,7 +14,8 @@ on:
       - "crates/**"
       - "frontends/windows/**"
       - "apps/nayuta-settings/**"
-      - ".github/workflows/windows.yml"
+      - "scripts/desktop/**"
+      - ".github/workflows/desktop-windows.yml"
 
 permissions:
   contents: write
@@ -22,8 +23,6 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-D warnings"
-  # Upstream repository whose latest release APK carries the dictionary and model assets.
-  ASSET_SOURCE_REPO: mineral232323/nayuta
   ONNXRUNTIME_VERSION: 1.31.1
 
 jobs:
@@ -139,46 +138,25 @@ jobs:
           }
           Get-Item -LiteralPath 'onnxruntime.dll' | Select-Object Name, Length | Format-Table -AutoSize
 
-      - name: Fetch dictionary and model assets from the upstream APK
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Fetch dictionary and model assets
         shell: pwsh
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $repo = $env:ASSET_SOURCE_REPO
-          $download = Join-Path $env:RUNNER_TEMP 'nayuta-apk'
-          New-Item -ItemType Directory -Path $download -Force | Out-Null
-
-          # The APK is a zip; download it from the latest release (including pre-releases) of the upstream repo.
-          $latestTag = gh release list --repo $repo --limit 1 --json tagName -q '.[0].tagName'
-          if (-not $latestTag) { throw "no release found in $repo" }
-          Write-Host "Downloading APK from $repo ($latestTag)"
-          gh release download $latestTag --repo $repo --pattern '*.apk' --dir $download --clobber
-          $apk = Get-ChildItem -LiteralPath $download -Filter '*.apk' |
-            Sort-Object LastWriteTime -Descending | Select-Object -First 1
-          if (-not $apk) { throw "no .apk found in the latest release of $repo" }
-          Write-Host "Using $($apk.FullName)"
-
-          $zip = Join-Path $download 'nayuta-apk.zip'
-          Copy-Item -LiteralPath $apk.FullName -Destination $zip -Force
-          $extract = Join-Path $download 'extracted'
-          Expand-Archive -LiteralPath $zip -DestinationPath $extract -Force
-
-          $sourceAssets = Join-Path $extract 'assets'
-          if (-not (Test-Path -LiteralPath $sourceAssets)) {
-            throw "the APK does not contain an assets/ directory"
-          }
-          New-Item -ItemType Directory -Path 'assets' -Force | Out-Null
-          foreach ($sub in @('dict', 'model')) {
-            $src = Join-Path $sourceAssets $sub
-            if (-not (Test-Path -LiteralPath $src)) { throw "APK assets/$sub is missing" }
-            $dst = Join-Path 'assets' $sub
-            New-Item -ItemType Directory -Path $dst -Force | Out-Null
-            Copy-Item -Path (Join-Path $src '*') -Destination $dst -Recurse -Force
+          # 辞書・モデルは Android と共通の取得元・sha256 固定値を持つ fetch_assets.py で揃える。
+          # CI のクリーンチェックアウトには android\app\src\main\assets が無いため、
+          # --no-local-android でベースリリース APK から english.tsv / vocab.txt を抜き出す。
+          python scripts/desktop/fetch_assets.py --no-local-android
+          if ($LASTEXITCODE -ne 0) {
+            throw "fetch_assets.py failed with exit code $LASTEXITCODE"
           }
           $lexicon = 'assets/dict/lexicon.ndict'
           if (-not (Test-Path -LiteralPath $lexicon)) {
-            throw "$lexicon is missing after extracting the APK assets"
+            throw "$lexicon is missing after fetching the assets"
           }
           Get-ChildItem -LiteralPath 'assets' -Recurse -File |
             Select-Object FullName, Length | Format-Table -AutoSize
@@ -200,7 +178,7 @@ jobs:
           Copy-Item -LiteralPath 'frontends\windows\scripts\uninstall.ps1' -Destination $out
           Copy-Item -LiteralPath 'frontends\windows\README.md' -Destination $out
 
-          # assets\ is not committed (scripts/setup_assets.sh links the upstream dictionary), so the
+          # assets\ is not committed (scripts/desktop/fetch_assets.py fetches the dictionary), so the
           # bundle only carries them when the checkout provides them.
           if (Test-Path -LiteralPath 'assets') {
             Copy-Item -LiteralPath 'assets' -Destination $out -Recurse
@@ -286,16 +264,27 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $tag = $env:GITHUB_REF -replace '^refs/tags/', ''
           $prerelease = $tag -match '-'
-          # Create the release if it does not exist yet, then attach both deliverables.
+          $title = "Nayuta $($tag -replace '^v', '')"
+          # 同じ統合タグへ Android / Linux も並列で成果物を上げる。gh release create は同時実行だと
+          # 片方が "already exists" で落ちるため、作成に失敗しても他ジョブが作ったリリースが
+          # 見えれば続行して --clobber でアップロードする（冪等）。
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
           gh release view $tag *> $null
           if ($LASTEXITCODE -ne 0) {
             if ($prerelease) {
-              gh release create $tag --title $tag --generate-notes --prerelease
+              gh release create $tag --title $title --generate-notes --prerelease *> $null
             }
             else {
-              gh release create $tag --title $tag --generate-notes
+              gh release create $tag --title $title --generate-notes *> $null
             }
-            if ($LASTEXITCODE -ne 0) { throw "gh release create $tag failed" }
+            gh release view $tag *> $null
+            $viewCode = $LASTEXITCODE
+            $ErrorActionPreference = $prevEap
+            if ($viewCode -ne 0) { throw "gh release create $tag failed" }
+          }
+          else {
+            $ErrorActionPreference = $prevEap
           }
           gh release upload $tag 'dist\NayutaSetup-x64.exe' 'dist\nayuta-windows-x64.zip' 'dist\SHA256SUMS-windows.txt' --clobber
           if ($LASTEXITCODE -ne 0) { throw "gh release upload $tag failed" }
