@@ -1,0 +1,563 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Nayuta 設定</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar" aria-label="設定メニュー">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+            <rect x="2" y="2" width="20" height="20" rx="5" fill="currentColor" />
+            <path d="M8 16.5V7.5L16 16.5V7.5" stroke="var(--brand-fg)" stroke-width="2.1" stroke-linecap="square" stroke-linejoin="miter" />
+          </svg>
+        </div>
+        <div class="brand-text">
+          <span class="brand-title">Nayuta</span>
+          <span class="brand-sub">Desktop IME</span>
+        </div>
+      </div>
+
+      <nav class="nav" role="tablist" aria-orientation="vertical">
+        <button class="nav-item is-active" role="tab" aria-selected="true" data-tab="conversion">
+          <svg class="nav-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path d="M4 5.5h12M4 10h8M4 14.5h10" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
+          </svg>
+          <span>変換・学習</span>
+        </button>
+        <button class="nav-item" role="tab" aria-selected="false" data-tab="english">
+          <svg class="nav-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path d="M4.5 15L8 5l3.5 10M5.7 12h4.6M13.5 9.5c.4-.5 1-.8 1.7-.8 1.2 0 2 .8 2 2v4.3M17.2 12.2h-2.1c-1 0-1.7.6-1.7 1.4s.7 1.4 1.7 1.4c1 0 2.1-.6 2.1-1.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <span>英字入力</span>
+        </button>
+        <button class="nav-item" role="tab" aria-selected="false" data-tab="keymap">
+          <svg class="nav-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <rect x="2.5" y="5" width="15" height="10" rx="2" stroke="currentColor" stroke-width="1.6" />
+            <path d="M5.5 8h.01M8.5 8h.01M11.5 8h.01M14.5 8h.01M5.5 12h9" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
+          </svg>
+          <span>キー割り当て</span>
+        </button>
+        <button class="nav-item" role="tab" aria-selected="false" data-tab="apps">
+          <svg class="nav-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <rect x="3" y="3.5" width="14" height="10" rx="1.8" stroke="currentColor" stroke-width="1.6" />
+            <path d="M7 16.5h6M10 13.5v3" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+            <path d="M8 8.5h4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+          </svg>
+          <span>除外アプリ</span>
+          <span class="nav-count" id="nav-apps-count">0</span>
+        </button>
+        <button class="nav-item" role="tab" aria-selected="false" data-tab="dict">
+          <svg class="nav-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path d="M5 3.5h9a1.5 1.5 0 011.5 1.5v10a1.5 1.5 0 01-1.5 1.5H5A1.5 1.5 0 013.5 15V5A1.5 1.5 0 015 3.5zM7 7.5h6M7 10.5h6M7 13.5h4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+          </svg>
+          <span>ユーザー辞書</span>
+          <span class="nav-count" id="nav-dict-count">0</span>
+        </button>
+        <button class="nav-item" role="tab" aria-selected="false" data-tab="status">
+          <svg class="nav-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <circle cx="10" cy="10" r="6.5" stroke="currentColor" stroke-width="1.6" />
+            <path d="M10 9.5v4M10 6.8h.01" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+          </svg>
+          <span>ステータス</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="daemon-pill" id="daemon-pill" data-state="loading">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="daemon-pill-label">接続中...</span>
+        </div>
+        <p class="footer-note">ウィンドウを閉じると終了します</p>
+      </div>
+    </aside>
+
+    <main class="content">
+      <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+      <section class="update-banner" id="update-banner" aria-live="polite" hidden>
+        <div class="update-banner-head">
+          <div>
+            <strong class="update-banner-title" id="update-banner-title">新しいバージョンが利用可能です</strong>
+            <p class="update-banner-sub" id="update-banner-sub"></p>
+          </div>
+          <button type="button" class="btn btn-ghost" id="btn-update-dismiss">閉じる</button>
+        </div>
+        <pre class="update-notes" id="update-banner-notes" hidden></pre>
+        <div class="update-command-box" id="update-command-box" hidden>
+          <code class="mono" id="update-command-text"></code>
+          <button type="button" class="btn btn-secondary" id="btn-update-copy-cmd">コピー</button>
+        </div>
+        <div class="update-banner-actions">
+          <button type="button" class="btn btn-primary" id="btn-update-now">今すぐ更新</button>
+          <button type="button" class="btn btn-primary" id="btn-update-restart" hidden>設定アプリを再起動</button>
+          <button type="button" class="btn btn-secondary" id="btn-update-open">リリースページ</button>
+        </div>
+      </section>
+
+      <!-- Tab 1: Conversion & Learning -->
+      <section class="panel is-active" id="panel-conversion" role="tabpanel">
+        <header class="panel-header">
+          <h1>変換・学習</h1>
+          <p class="panel-desc">ライブ変換のタイミング、端末内の変換学習、推論スレッド数を調整します。変更は即時反映されます。</p>
+        </header>
+
+        <div class="card">
+          <div class="setting-row">
+            <div class="setting-copy">
+              <label for="opt-live-conversion" class="setting-title">ライブ変換</label>
+              <p class="setting-help">入力が止まったあと自動で漢字へ変換します。<kbd>Space</kbd> で文節修正に入れます。</p>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="opt-live-conversion" />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+
+          <div class="setting-row" id="row-live-ms">
+            <div class="setting-copy">
+              <label for="opt-live-ms" class="setting-title">ライブ変換までの待機時間</label>
+              <p class="setting-help">短くすると即座に変換され、長くすると入力完了を待ってから変換します。</p>
+            </div>
+            <div class="range-control">
+              <input type="range" id="opt-live-ms-range" min="100" max="2000" step="50" value="500" />
+              <div class="number-unit">
+                <input type="number" id="opt-live-ms" min="50" max="5000" step="50" value="500" />
+                <span>ms</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-copy">
+              <label for="opt-ambiguous-focus" class="setting-title">変換時に曖昧な語へ自動でフォーカス</label>
+              <p class="setting-help"><kbd>Space</kbd> などで変換に入ったとき、誤変換の可能性がある文節を最初に選んで候補を表示します。</p>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="opt-ambiguous-focus" />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+
+          <div class="setting-row" id="row-live-ambiguous-candidates">
+            <div class="setting-copy">
+              <label for="opt-live-ambiguous-candidates" class="setting-title">ライブ変換時に曖昧な語の候補を自動表示</label>
+              <p class="setting-help">ライブ変換の結果に曖昧な文節があるとき、変換キーを押さなくてもその文節の候補ウィンドウを自動で開きます。</p>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="opt-live-ambiguous-candidates" />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-copy">
+              <label for="opt-english-conversion" class="setting-title">カタカナ語を英語に変換</label>
+              <p class="setting-help">英単語辞書を使って日本語の読みから英語表記（例: あぷり → app）を候補に出します。</p>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="opt-english-conversion" />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-copy">
+              <label for="opt-surface-refiner" class="setting-title">表記文 AI 補正（2 段目 Refiner）</label>
+              <p class="setting-help">文脈を見て接戦の誤変換を自動補正する 2 段目モデルを有効にします。</p>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="opt-surface-refiner" />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="setting-row">
+            <div class="setting-copy">
+              <label for="opt-auto-user-dict" class="setting-title">手動で直した変換をユーザー辞書に自動登録</label>
+              <p class="setting-help">文節変換で別の候補を選び直して確定すると、その「読み → 表記」をユーザー辞書に覚えて次回から優先します。</p>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="opt-auto-user-dict" />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-copy">
+              <label for="opt-online-learning" class="setting-title">変換結果の自動パーソナライズ</label>
+              <p class="setting-help">選んだ変換候補をこの PC 内にだけ保存し、次回の変換順位に反映します（外部には送信されません）。既定はオフです。オンにすると学習が進むほど AI の判断より選んだ表記が優先されるため、誤変換が続く場合はオフに戻してください。</p>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="opt-online-learning" />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-copy">
+              <span class="setting-title">学習データのバックアップ・リセット</span>
+              <p class="setting-help">現在のローカル学習回数: <strong id="learning-count" class="mono">0</strong> 回。Android 版の学習 JSON とも相互インポートできます。</p>
+            </div>
+            <div class="inline-actions" id="reset-learning-controls">
+              <button type="button" class="btn btn-secondary" id="btn-export-learning">エクスポート</button>
+              <button type="button" class="btn btn-secondary" id="btn-import-learning">インポート</button>
+              <input type="file" id="file-import-learning" accept=".json,application/json" hidden />
+              <button type="button" class="btn btn-secondary" id="btn-reset-learning">リセット</button>
+              <button type="button" class="btn btn-danger" id="btn-reset-learning-confirm" hidden>本当に初期化</button>
+              <button type="button" class="btn btn-ghost" id="btn-reset-learning-cancel" hidden>キャンセル</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="setting-row">
+            <div class="setting-copy">
+              <label for="opt-intra-threads" class="setting-title">ONNX 推論スレッド数</label>
+              <p class="setting-help">変換モデルの CPU スレッド数です（デフォルト 2）。変更後はデーモン再起動で反映されます。</p>
+            </div>
+            <div class="thread-control">
+              <input type="number" id="opt-intra-threads" min="1" max="32" step="1" value="2" />
+              <button type="button" class="btn btn-secondary" id="btn-restart-for-threads" hidden>再起動して反映</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card scratch-card">
+          <div class="card-head">
+            <div>
+              <span class="setting-title">試打スペース</span>
+              <p class="setting-help">設定を変更した直後にそのまま日本語や英字を打って感触を確かめられます。</p>
+            </div>
+            <button type="button" class="btn btn-ghost" id="btn-clear-scratch">クリア</button>
+          </div>
+          <textarea
+            id="scratchpad"
+            class="scratchpad"
+            rows="3"
+            placeholder="ここに自由に入力して試してください（例: rustnobenkyouhou / Shift+GitHub / きょうはいいてんき）"
+          ></textarea>
+        </div>
+      </section>
+
+      <!-- Tab 2: English Input -->
+      <section class="panel" id="panel-english" role="tabpanel" hidden>
+        <header class="panel-header">
+          <h1>英字入力</h1>
+          <p class="panel-desc">日本語モードのまま英単語やコードを自然に混ぜて打つための挙動を設定します。</p>
+        </header>
+
+        <div class="card">
+          <div class="setting-row">
+            <div class="setting-copy">
+              <label for="opt-shift-latin" class="setting-title">Shift + 英字で一時英字モード</label>
+              <p class="setting-help"><kbd>Shift</kbd> + 英字で一時的に英字入力へ入り、<kbd>Enter</kbd> または <kbd>Space</kbd> で確定すると自動で日本語へ戻ります。</p>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="opt-shift-latin" />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+
+          <div class="setting-block">
+            <div class="setting-copy">
+              <span class="setting-title">小文字の自動英字判定</span>
+              <p class="setting-help">ローマ字として不自然な綴り（例: <code class="mono">rust</code>, <code class="mono">cmake</code>）が英単語リストに一致したときの動作を選びます。</p>
+            </div>
+            <div class="mode-grid" role="radiogroup" aria-label="小文字の自動英字判定">
+              <label class="mode-card">
+                <input type="radio" name="auto_english" value="auto" />
+                <span class="mode-title">自動切替 (auto)</span>
+                <span class="mode-desc">打った瞬間にプレエディットを英字へ切り替え</span>
+              </label>
+              <label class="mode-card">
+                <input type="radio" name="auto_english" value="candidates" />
+                <span class="mode-title">候補のみ (candidates)</span>
+                <span class="mode-desc">日本語のまま入力し、Space 候補に英単語を表示</span>
+              </label>
+              <label class="mode-card">
+                <input type="radio" name="auto_english" value="off" />
+                <span class="mode-title">オフ (off)</span>
+                <span class="mode-desc">小文字では自動判定しない（Shift のみ使用）</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="setting-row" id="row-auto-return">
+            <div class="setting-copy">
+              <label for="opt-auto-return" class="setting-title">かなが続いたら自動で日本語へ戻る</label>
+              <p class="setting-help">自動切替された英単語の直後にかなを続けると（例: <code class="mono">rustnobenkyouhou</code>）、英単語を確定して日本語入力へ戻ります。</p>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="opt-auto-return" />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <label for="english-words-editor" class="setting-title">カスタム英単語リスト (<code class="mono">en_words.txt</code>)</label>
+              <p class="setting-help">1行に1語追加できます（<code class="mono">#</code> でコメント）。保存するとデーモンに即座に反映されます。</p>
+            </div>
+            <button type="button" class="btn btn-primary" id="btn-save-en-words">保存して反映</button>
+          </div>
+          <textarea
+            id="english-words-editor"
+            class="code-editor mono"
+            rows="7"
+            spellcheck="false"
+            placeholder="# 例&#10;NayutaDesktop&#10;mycrate&#10;fcitx5"
+          ></textarea>
+        </div>
+      </section>
+
+      <!-- Tab 3: Keymap -->
+      <section class="panel" id="panel-keymap" role="tabpanel" hidden>
+        <header class="panel-header">
+          <h1>キー割り当て</h1>
+          <p class="panel-desc">日本語入力の ON/OFF を切り替えるキーを自由に決められます。上にある行ほど優先されます。</p>
+        </header>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <span class="setting-title">モード切替キー</span>
+              <p class="setting-help">
+                既定は <kbd>半角/全角</kbd>・<kbd>Alt</kbd>+<kbd>`</kbd> で ON/OFF、<kbd>英数</kbd> で英字、<kbd>かな</kbd> で日本語です。
+                <kbd>Ctrl</kbd>+<kbd>Space</kbd> なども追加できますが、アプリのショートカットと衝突する場合は警告が出ます。
+              </p>
+            </div>
+            <div class="keymap-actions">
+              <button type="button" class="btn btn-secondary" id="btn-keymap-capture">キーを押して追加</button>
+              <button type="button" class="btn btn-ghost" id="btn-keymap-reset">既定に戻す</button>
+            </div>
+          </div>
+
+          <div class="keymap-capture" id="keymap-capture" hidden>
+            <span class="keymap-capture-label">キーを押してください…</span>
+            <span class="keymap-capture-chord mono" id="keymap-capture-chord">-</span>
+            <div class="keymap-capture-actions">
+              <button type="button" class="btn btn-primary" id="btn-keymap-capture-save" disabled>このキーを追加</button>
+              <button type="button" class="btn btn-ghost" id="btn-keymap-capture-cancel">キャンセル</button>
+            </div>
+          </div>
+
+          <div class="keymap-warning" id="keymap-warning" hidden></div>
+
+          <ul class="keymap-list" id="keymap-list" aria-label="モード切替キー"></ul>
+          <p class="keymap-empty" id="keymap-empty" hidden>割り当てがありません。既定に戻すと復元できます。</p>
+        </div>
+
+        <div class="card">
+          <div class="setting-block">
+            <div class="setting-copy">
+              <span class="setting-title">キーの名前</span>
+              <p class="setting-help">
+                <code class="mono">config.toml</code> を直接編集するときの書き方です。
+                修飾キーは <code class="mono">ctrl</code> / <code class="mono">alt</code> / <code class="mono">super</code> を <code class="mono">+</code> で繋ぎます。
+              </p>
+            </div>
+            <div class="keymap-names">
+              <dl class="keymap-name-list">
+                <div class="keymap-name-row"><dt class="mono">zenkaku_hankaku</dt><dd>半角/全角</dd></div>
+                <div class="keymap-name-row"><dt class="mono">eisu</dt><dd>英数</dd></div>
+                <div class="keymap-name-row"><dt class="mono">kana</dt><dd>かな</dd></div>
+                <div class="keymap-name-row"><dt class="mono">space</dt><dd>Space</dd></div>
+                <div class="keymap-name-row"><dt class="mono">{ char = "a" }</dt><dd>任意の文字キー</dd></div>
+              </dl>
+              <dl class="keymap-name-list">
+                <div class="keymap-name-row"><dt class="mono">toggle_open</dt><dd>ON/OFF を切り替え</dd></div>
+                <div class="keymap-name-row"><dt class="mono">to_alphanumeric</dt><dd>英字入力へ</dd></div>
+                <div class="keymap-name-row"><dt class="mono">to_hiragana</dt><dd>日本語入力へ</dd></div>
+                <div class="keymap-name-row"><dt class="mono">to_hiragana_only</dt><dd>日本語入力へ（閉じない）</dd></div>
+              </dl>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 4: Excluded applications -->
+      <section class="panel" id="panel-apps" role="tabpanel" hidden>
+        <header class="panel-header">
+          <h1>除外アプリ</h1>
+          <p class="panel-desc">ここに登録したアプリでは、Nayuta が一切キーを横取りしません。ゲームやリモートデスクトップ、独自の補完を持つエディタなどに向いています。</p>
+        </header>
+
+        <div class="card">
+          <form class="apps-add" id="apps-form">
+            <input
+              class="input mono"
+              id="apps-input"
+              type="text"
+              placeholder="notepad.exe / *steam* / C:\Games\game.exe"
+              autocomplete="off"
+              spellcheck="false"
+              aria-label="除外するアプリ"
+            />
+            <button type="submit" class="btn btn-primary" id="btn-apps-add">追加</button>
+          </form>
+          <p class="setting-help">
+            名前だけならプロセス名と一致します。<code class="mono">\</code> や <code class="mono">/</code> を含む場合はパスの末尾として扱い、
+            <code class="mono">*</code> は任意の文字列に一致します。大文字小文字は区別しません。
+          </p>
+
+          <div class="keymap-warning" id="apps-warning" hidden></div>
+
+          <ul class="apps-list" id="apps-list" aria-label="除外アプリ"></ul>
+          <p class="apps-empty" id="apps-empty" hidden>除外アプリはありません。すべてのアプリで日本語入力が使えます。</p>
+        </div>
+      </section>
+
+      <!-- Tab 5: User Dictionary -->
+      <section class="panel" id="panel-dict" role="tabpanel" hidden>
+        <header class="panel-header">
+          <h1>ユーザー辞書</h1>
+          <p class="panel-desc">独自の読みと変換候補を登録できます。登録した単語は即座に変換候補の先頭へ反映されます。</p>
+        </header>
+
+        <div class="card">
+          <form class="dict-form" id="dict-add-form">
+            <div class="field">
+              <label for="dict-reading">読み（ひらがな）</label>
+              <input type="text" id="dict-reading" placeholder="例: なゆた" autocomplete="off" required />
+            </div>
+            <div class="field">
+              <label for="dict-surface">単語（変換後の表記）</label>
+              <input type="text" id="dict-surface" placeholder="例: 那由他" autocomplete="off" required />
+            </div>
+            <button type="submit" class="btn btn-primary">追加</button>
+          </form>
+        </div>
+
+        <div class="card dict-list-card">
+          <div class="dict-toolbar">
+            <input type="search" id="dict-search" class="search-input" placeholder="登録済みの単語を検索..." />
+            <div class="inline-actions">
+              <span class="muted mono" id="dict-total-label">0 件</span>
+              <button type="button" class="btn btn-secondary" id="btn-export-dict">エクスポート</button>
+              <button type="button" class="btn btn-secondary" id="btn-import-dict">インポート</button>
+              <input type="file" id="file-import-dict" accept=".tsv,.txt,text/tab-separated-values,text/plain" hidden />
+              <button type="button" class="btn btn-secondary" id="btn-clear-dict">すべて削除</button>
+              <button type="button" class="btn btn-danger" id="btn-clear-dict-confirm" hidden>本当に全削除</button>
+              <button type="button" class="btn btn-ghost" id="btn-clear-dict-cancel" hidden>キャンセル</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="dict-table">
+              <thead>
+                <tr>
+                  <th>読み</th>
+                  <th>単語</th>
+                  <th class="col-action"></th>
+                </tr>
+              </thead>
+              <tbody id="dict-tbody">
+                <tr><td colspan="3" class="empty-cell">登録されている単語はありません</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 6: Status -->
+      <section class="panel" id="panel-status" role="tabpanel" hidden>
+        <header class="panel-header">
+          <h1>ステータス</h1>
+          <p class="panel-desc">バックグラウンドで動作中の <code class="mono">nayuta-daemon</code> の状態と設定ファイルの場所を確認できます。</p>
+        </header>
+
+        <div class="status-grid">
+          <div class="metric-card">
+            <span class="metric-label">エンジン状態</span>
+            <span class="metric-value" id="st-engine">-</span>
+          </div>
+          <div class="metric-card">
+            <span class="metric-label">Stage 1 Scorer</span>
+            <span class="metric-value" id="st-scorer">-</span>
+          </div>
+          <div class="metric-card">
+            <span class="metric-label">Stage 2 Refiner</span>
+            <span class="metric-value" id="st-refiner">-</span>
+          </div>
+          <div class="metric-card">
+            <span class="metric-label">変換学習（ローカル）</span>
+            <span class="metric-value mono" id="st-updates">-</span>
+          </div>
+        </div>
+
+        <div class="card">
+          <dl class="meta-list">
+            <div class="meta-row">
+              <dt>バージョン</dt>
+              <dd class="mono" id="st-version">-</dd>
+            </div>
+            <div class="meta-row">
+              <dt>デーモン PID</dt>
+              <dd class="mono" id="st-pid">-</dd>
+            </div>
+            <div class="meta-row">
+              <dt>IPC ソケット</dt>
+              <dd class="mono" id="st-endpoint">-</dd>
+            </div>
+            <div class="meta-row">
+              <dt>設定ファイル</dt>
+              <dd class="mono" id="st-config-path">-</dd>
+            </div>
+            <div class="meta-row">
+              <dt>ユーザー辞書</dt>
+              <dd class="mono" id="st-dict-entries">-</dd>
+            </div>
+          </dl>
+        </div>
+
+        <div class="card">
+          <div class="setting-row">
+            <div class="setting-copy">
+              <label for="opt-auto-update-check" class="setting-title">起動時にアップデートを自動確認</label>
+              <p class="setting-help">設定画面を開いたときに GitHub Releases から新しいバージョンを確認します。</p>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="opt-auto-update-check" />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-copy">
+              <label for="opt-include-prereleases" class="setting-title">プレリリース版も含める</label>
+              <p class="setting-help"><code class="mono">-pre</code> が付くテスト版リリースも更新対象にします。</p>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="opt-include-prereleases" />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-copy">
+              <span class="setting-title">アップデート確認</span>
+              <p class="setting-help" id="update-status-text">未確認</p>
+            </div>
+            <button type="button" class="btn btn-secondary" id="btn-check-updates">今すぐ確認</button>
+          </div>
+        </div>
+
+        <div class="status-actions">
+          <button type="button" class="btn btn-secondary" id="btn-refresh">状態を更新</button>
+          <button type="button" class="btn btn-primary" id="btn-restart-daemon">デーモンを再起動</button>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
