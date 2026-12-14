@@ -108,6 +108,40 @@ runs:
           echo "NAYUTA_STORE_PASSWORD=$STORE_PW"
         } >> "$GITHUB_ENV"
 
+    # Robolectric はテスト実行時に android-all-instrumented.jar（1 つ約 151 MB）を
+    # Maven Central から ~/.m2 へ落とす。Java 側の取得は再試行を持たず、1 回の
+    # IOException で Robolectric を使うテストがまとめて落ちる（CI で実際に
+    # MavenArtifactFetcher の失敗が 170 件以上出た）。curl の再試行付きで先に
+    # 置いておけば、Robolectric はローカルのファイルを使って通信しない。
+    # 取得に失敗しても致命的ではない（その場合は従来どおり Robolectric が取得する）。
+    - name: Prefetch Robolectric android-all
+      shell: bash
+      run: |
+        set -uo pipefail
+        # Robolectric 4.14.1 が使う 2 種類（targetSdk 35 とテスト内で指定する API 34）。
+        # バージョンを上げたら ~/.m2/repository/org/robolectric を見て追随する。
+        base="https://repo1.maven.org/maven2/org/robolectric/android-all-instrumented"
+        for ver in 14-robolectric-10818077-i7 15-robolectric-12650502-i7; do
+          dir="$HOME/.m2/repository/org/robolectric/android-all-instrumented/$ver"
+          mkdir -p "$dir"
+          for ext in jar pom; do
+            dest="$dir/android-all-instrumented-$ver.$ext"
+            if [[ -s "$dest" ]]; then
+              echo "==> $ver.$ext はキャッシュ済み"
+              continue
+            fi
+            echo "==> $ver.$ext を取得中"
+            if curl -fsS --retry 5 --retry-delay 5 --retry-all-errors \
+              -o "$dest.part" "$base/$ver/android-all-instrumented-$ver.$ext"; then
+              mv "$dest.part" "$dest"
+            else
+              rm -f "$dest.part"
+              echo "::warning::Robolectric の $ver.$ext を取得できませんでした（テスト実行時に再試行されます）"
+            fi
+          done
+        done
+        exit 0
+
     - name: Gradle build
       shell: bash
       run: bash scripts/android/build.sh ${{ inputs.tasks }}
