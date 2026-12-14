@@ -9,8 +9,8 @@ use crate::model::{
     WINDOWS_CHECKSUM_ASSET, WINDOWS_INSTALLER_ASSET, WINDOWS_ZIP_ASSET,
 };
 use crate::parse::{
-    is_newer_version, parse_github_releases_json, parse_releases_atom_feed, parse_sha256sums,
-    validate_download_url, verify_sha256_file,
+    is_newer_version, parse_github_releases_json_for_install, parse_releases_atom_feed,
+    parse_sha256sums, validate_download_url, verify_sha256_file,
 };
 
 /// Detects how Nayuta is installed based on the current executable path and platform checks.
@@ -182,7 +182,7 @@ pub fn select_assets_for_install(
 pub fn check_for_updates(config: &UpdaterConfig) -> Result<UpdateCheckResult> {
     let install_kind = detect_install_kind();
     let allowed_insecure = insecure_override_base(config);
-    let latest = fetch_latest_release(config, allowed_insecure.as_deref())?;
+    let latest = fetch_latest_release(config, &install_kind, allowed_insecure.as_deref())?;
     let update_available = latest
         .as_ref()
         .is_some_and(|rel| is_newer_version(&config.current_version, &rel.tag_name));
@@ -212,13 +212,24 @@ fn insecure_override_base(config: &UpdaterConfig) -> Option<String> {
     None
 }
 
+/// GitHub Releases を取得し、`install_kind` 向けの配布アセットを持つ最新リリースを選ぶ。
+///
+/// 統合リポジトリには Android 専用リリース（APK のみ）も並ぶため、アセットで絞らずに
+/// SemVer 最大を採ると Desktop 側が更新不能になる。`per_page` を増やして
+/// 「直近の Android 専用リリース」の下にある統合リリースまで候補に含める。
 fn fetch_latest_release(
     config: &UpdaterConfig,
+    install_kind: &InstallKind,
     allowed_insecure: Option<&str>,
 ) -> Result<Option<ReleaseInfo>> {
-    let api_url = format!("{}/repos/{}/releases?per_page=10", config.api_base, config.repo);
+    let api_url = format!(
+        "{}/repos/{}/releases?per_page=30",
+        config.api_base, config.repo
+    );
     match fetch_text(&api_url, allowed_insecure, true) {
-        Ok(json) => parse_github_releases_json(&json, config.include_prereleases),
+        Ok(json) => {
+            parse_github_releases_json_for_install(&json, config.include_prereleases, install_kind)
+        }
         Err(api_err) => {
             tracing::warn!("GitHub API release check failed ({api_err}); falling back to Atom feed");
             let atom_url = format!("{}/{}/releases.atom", config.github_base, config.repo);
@@ -336,7 +347,7 @@ fn apply_staged_asset(
             }
             let _ = std::fs::remove_dir_all(staging);
             let cmd = format!(
-                "curl -fsSL https://raw.githubusercontent.com/mineral232323/nayuta-desktop/main/packaging/linux/install.sh | bash -s -- --system --force --version {}",
+                "curl -fsSL https://raw.githubusercontent.com/mineral232323/nayuta/master/packaging/linux/install.sh | bash -s -- --system --force --version {}",
                 latest.tag_name
             );
             Ok(UpdateApplyResult {

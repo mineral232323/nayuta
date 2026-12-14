@@ -5,7 +5,10 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 /// Default GitHub repository hosting desktop releases.
-pub const DEFAULT_REPO: &str = "mineral232323/nayuta-desktop";
+///
+/// Android と Desktop を 1 つのリポジトリ（統合タグ `v0.3.0-pre` 以降）で配布するため、
+/// Android 専用だった旧リポジトリではなく統合リポジトリを指す。
+pub const DEFAULT_REPO: &str = "mineral232323/nayuta";
 /// Default GitHub REST API base URL.
 pub const DEFAULT_API_BASE: &str = "https://api.github.com";
 /// Default GitHub web base URL (Atom feed + release downloads).

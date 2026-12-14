@@ -8,9 +8,10 @@ use semver::Version;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
+use crate::install::select_assets_for_install;
 use crate::model::{
-    ReleaseAsset, ReleaseInfo, Result, UpdateError, LINUX_CHECKSUM_ASSET, LINUX_TARBALL_ASSET,
-    WINDOWS_CHECKSUM_ASSET, WINDOWS_INSTALLER_ASSET, WINDOWS_ZIP_ASSET,
+    InstallKind, ReleaseAsset, ReleaseInfo, Result, UpdateError, LINUX_CHECKSUM_ASSET,
+    LINUX_TARBALL_ASSET, WINDOWS_CHECKSUM_ASSET, WINDOWS_INSTALLER_ASSET, WINDOWS_ZIP_ASSET,
 };
 
 /// Parses a tag or version string (stripping an optional leading `v`/`V`) into SemVer.
@@ -61,6 +62,51 @@ pub fn parse_github_releases_json(
     json: &str,
     include_prereleases: bool,
 ) -> Result<Option<ReleaseInfo>> {
+    let candidates = collect_release_candidates(json, include_prereleases)?;
+    Ok(pick_highest_release(candidates))
+}
+
+/// 公開されているリリースを新しい順のまま全件返す。
+///
+/// `parse_github_releases_json` が SemVer 最大の 1 件だけを返すのに対し、こちらは呼び出し側が
+/// 独自の条件（配布アセットの有無など）で絞り込むために使う。
+pub fn parse_github_releases_list(
+    json: &str,
+    include_prereleases: bool,
+) -> Result<Vec<ReleaseInfo>> {
+    let candidates = collect_release_candidates(json, include_prereleases)?;
+    Ok(candidates.into_iter().map(|(_, info)| info).collect())
+}
+
+/// `install_kind` 向けの配布アセットを持つリリースだけを候補にして SemVer 最大の 1 件を返す。
+///
+/// 統合リポジトリには Android 専用リリース（APK のみ）と統合リリース（APK + Linux + Windows）が
+/// 混在するため、アセットを持たないリリースを最新版として採用しないようにする。
+/// `InstallKind::Unsupported` はプラットフォーム判定ができないのでアセットで絞らない。
+pub fn parse_github_releases_json_for_install(
+    json: &str,
+    include_prereleases: bool,
+    install_kind: &InstallKind,
+) -> Result<Option<ReleaseInfo>> {
+    let candidates = collect_release_candidates(json, include_prereleases)?
+        .into_iter()
+        .filter(|(_, rel)| release_supports_install(rel, install_kind));
+    Ok(pick_highest_release(candidates))
+}
+
+/// `release` が `install_kind` 向けのダウンロード対象アセットを持つか。
+pub fn release_supports_install(release: &ReleaseInfo, install_kind: &InstallKind) -> bool {
+    if matches!(install_kind, InstallKind::Unsupported { .. }) {
+        return true;
+    }
+    select_assets_for_install(release, install_kind).0.is_some()
+}
+
+/// GitHub Releases JSON を SemVer へ正規化した組のリストへ変換する（公開順を保つ）。
+fn collect_release_candidates(
+    json: &str,
+    include_prereleases: bool,
+) -> Result<Vec<(Version, ReleaseInfo)>> {
     let releases: Vec<GithubRelease> =
         serde_json::from_str(json).map_err(|e| UpdateError::Parse(e.to_string()))?;
 
@@ -96,7 +142,7 @@ pub fn parse_github_releases_json(
             Some((ver, info))
         });
 
-    Ok(pick_highest_release(candidates))
+    Ok(candidates.collect())
 }
 
 /// Parses GitHub's `releases.atom` feed as a rate-limit-free fallback.
@@ -325,6 +371,132 @@ mod tests {
         let stable_only = parse_github_releases_json(json, false).unwrap().unwrap();
         assert_eq!(stable_only.tag_name, "v0.1.5");
         assert!(!stable_only.prerelease);
+    }
+
+    /// 統合リポジトリの実際の並び: Android 専用の `v0.3.1-pre`（APK のみ）が、
+    /// Linux/Windows 配布物を含む統合リリース `v0.3.0-pre` より新しい位置にある。
+    const MIXED_RELEASES_JSON: &str = r#"[
+      {
+        "tag_name": "v0.3.1-pre",
+        "name": "v0.3.1-pre",
+        "body": "android only",
+        "html_url": "https://github.com/mineral232323/nayuta/releases/tag/v0.3.1-pre",
+        "draft": false,
+        "prerelease": true,
+        "published_at": "2026-12-10T00:00:00Z",
+        "assets": [
+          {"name": "nayuta-0.3.1-pre.apk", "browser_download_url": "https://github.com/mineral232323/nayuta/releases/download/v0.3.1-pre/nayuta-0.3.1-pre.apk", "size": 100}
+        ]
+      },
+      {
+        "tag_name": "v0.3.0-pre",
+        "name": "v0.3.0-pre（統合）",
+        "body": "desktop + android",
+        "html_url": "https://github.com/mineral232323/nayuta/releases/tag/v0.3.0-pre",
+        "draft": false,
+        "prerelease": true,
+        "published_at": "2026-12-09T00:00:00Z",
+        "assets": [
+          {"name": "nayuta-0.3.0-pre.apk", "browser_download_url": "https://github.com/mineral232323/nayuta/releases/download/v0.3.0-pre/nayuta-0.3.0-pre.apk", "size": 100},
+          {"name": "nayuta-linux-x64.tar.gz", "browser_download_url": "https://github.com/mineral232323/nayuta/releases/download/v0.3.0-pre/nayuta-linux-x64.tar.gz", "size": 200},
+          {"name": "nayuta_0.3.0-pre_amd64.deb", "browser_download_url": "https://github.com/mineral232323/nayuta/releases/download/v0.3.0-pre/nayuta_0.3.0-pre_amd64.deb", "size": 300},
+          {"name": "SHA256SUMS-linux.txt", "browser_download_url": "https://github.com/mineral232323/nayuta/releases/download/v0.3.0-pre/SHA256SUMS-linux.txt", "size": 10},
+          {"name": "NayutaSetup-x64.exe", "browser_download_url": "https://github.com/mineral232323/nayuta/releases/download/v0.3.0-pre/NayutaSetup-x64.exe", "size": 400},
+          {"name": "nayuta-windows-x64.zip", "browser_download_url": "https://github.com/mineral232323/nayuta/releases/download/v0.3.0-pre/nayuta-windows-x64.zip", "size": 500},
+          {"name": "SHA256SUMS-windows.txt", "browser_download_url": "https://github.com/mineral232323/nayuta/releases/download/v0.3.0-pre/SHA256SUMS-windows.txt", "size": 11}
+        ]
+      },
+      {
+        "tag_name": "v0.2.24-pre",
+        "name": "v0.2.24-pre",
+        "body": "legacy android only",
+        "html_url": "https://github.com/mineral232323/nayuta/releases/tag/v0.2.24-pre",
+        "draft": false,
+        "prerelease": true,
+        "published_at": "2026-12-01T00:00:00Z",
+        "assets": [
+          {"name": "nayuta-0.2.24-pre.apk", "browser_download_url": "https://github.com/mineral232323/nayuta/releases/download/v0.2.24-pre/nayuta-0.2.24-pre.apk", "size": 90}
+        ]
+      }
+    ]"#;
+
+    fn desktop_kinds() -> Vec<InstallKind> {
+        vec![
+            InstallKind::LinuxUserTarball {
+                prefix: std::path::PathBuf::from("/home/u/.local"),
+            },
+            InstallKind::LinuxSystemTarball {
+                prefix: std::path::PathBuf::from("/usr/local"),
+            },
+            InstallKind::LinuxDeb,
+            InstallKind::WindowsInnoSetup {
+                install_dir: std::path::PathBuf::from(r"C:\Program Files\Nayuta"),
+            },
+            InstallKind::WindowsPortable {
+                install_dir: std::path::PathBuf::from(r"D:\nayuta"),
+            },
+        ]
+    }
+
+    #[test]
+    fn install_filtered_parse_skips_android_only_releases() {
+        for kind in desktop_kinds() {
+            let picked = parse_github_releases_json_for_install(MIXED_RELEASES_JSON, true, &kind)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                picked.tag_name, "v0.3.0-pre",
+                "{kind:?} は Android 専用の v0.3.1-pre を飛ばして統合リリースを選ぶ"
+            );
+        }
+    }
+
+    #[test]
+    fn unfiltered_parse_still_returns_highest_semver() {
+        let latest = parse_github_releases_json(MIXED_RELEASES_JSON, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(latest.tag_name, "v0.3.1-pre");
+
+        let all = parse_github_releases_list(MIXED_RELEASES_JSON, true).unwrap();
+        assert_eq!(all.len(), 3);
+        assert_eq!(
+            all.iter().map(|r| r.tag_name.as_str()).collect::<Vec<_>>(),
+            vec!["v0.3.1-pre", "v0.3.0-pre", "v0.2.24-pre"]
+        );
+
+        // プラットフォーム判定ができない場合はアセットで絞らない（従来動作の維持）。
+        let unsupported = InstallKind::Unsupported {
+            os: "freebsd".to_string(),
+        };
+        let picked =
+            parse_github_releases_json_for_install(MIXED_RELEASES_JSON, true, &unsupported)
+                .unwrap()
+                .unwrap();
+        assert_eq!(picked.tag_name, "v0.3.1-pre");
+    }
+
+    #[test]
+    fn unified_release_provides_assets_for_every_install_kind() {
+        let unified = parse_github_releases_list(MIXED_RELEASES_JSON, true)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.tag_name == "v0.3.0-pre")
+            .expect("統合リリースが JSON に含まれる");
+
+        let expected = [
+            ("nayuta-linux-x64.tar.gz", "SHA256SUMS-linux.txt"),
+            ("nayuta-linux-x64.tar.gz", "SHA256SUMS-linux.txt"),
+            ("nayuta_0.3.0-pre_amd64.deb", "SHA256SUMS-linux.txt"),
+            ("NayutaSetup-x64.exe", "SHA256SUMS-windows.txt"),
+            ("nayuta-windows-x64.zip", "SHA256SUMS-windows.txt"),
+        ];
+        for (kind, (asset, sums)) in desktop_kinds().into_iter().zip(expected) {
+            let (picked, checksum) = select_assets_for_install(&unified, &kind);
+            assert_eq!(picked.unwrap().name, asset, "{kind:?}");
+            assert_eq!(checksum.unwrap().name, sums, "{kind:?}");
+            assert!(release_supports_install(&unified, &kind), "{kind:?}");
+        }
     }
 
     #[test]

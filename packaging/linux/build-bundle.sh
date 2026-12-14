@@ -20,7 +20,7 @@
 #
 # Environment:
 #   NAYUTA_ORT_LIB       path to libonnxruntime.so (required unless --skip-ort)
-#   NAYUTA_ASSETS_DIR    assets directory (default: <repo>/assets; run scripts/setup_assets.sh)
+#   NAYUTA_ASSETS_DIR    assets directory (default: <repo>/assets; run scripts/desktop/setup_assets.sh)
 #   NAYUTA_VERSION       version recorded in the addon/component metadata (default: git describe)
 #   NAYUTA_SKIP_BUILD    any non-empty value = do not run cargo (same as --skip-build)
 #   OUT_DIR              output directory (default: <repo>/dist/nayuta-linux-x64)
@@ -67,7 +67,7 @@ die() {
 
 VERSION="${NAYUTA_VERSION:-}"
 if [ -z "$VERSION" ]; then
-  VERSION="$(git -C "$REPO_ROOT" describe --tags --abbrev=0 2>/dev/null || echo "0.1.0")"
+  VERSION="$(git -C "$REPO_ROOT" describe --tags --abbrev=0 2>/dev/null || echo "0.3.0")"
 fi
 VERSION="${VERSION#v}"
 
@@ -170,7 +170,7 @@ install -m 0644 apps/nayuta-settings/icons/icon.png \
 # Assets
 # ---------------------------------------------------------------------------
 [ -f "$ASSETS_DIR/dict/lexicon.ndict" ] ||
-  die "no dictionary at $ASSETS_DIR/dict/lexicon.ndict; run scripts/setup_assets.sh first"
+  die "no dictionary at $ASSETS_DIR/dict/lexicon.ndict; run scripts/desktop/setup_assets.sh first"
 log "copying assets from $ASSETS_DIR"
 mkdir -p "$OUT_DIR/share/nayuta/assets"
 # Only what the engine loads: the rest of the Android asset tree is dead weight here.
@@ -201,8 +201,8 @@ fi
 # Documentation and installer scripts
 # ---------------------------------------------------------------------------
 install -m 0644 README.md "$OUT_DIR/share/doc/nayuta/README.md"
-if [ -f docs/INSTALL_LINUX.md ]; then
-  install -m 0644 docs/INSTALL_LINUX.md "$OUT_DIR/share/doc/nayuta/INSTALL_LINUX.md"
+if [ -f docs/desktop/INSTALL_LINUX.md ]; then
+  install -m 0644 docs/desktop/INSTALL_LINUX.md "$OUT_DIR/share/doc/nayuta/INSTALL_LINUX.md"
 fi
 if [ -f LICENSE ]; then
   install -m 0644 LICENSE "$OUT_DIR/share/doc/nayuta/LICENSE"

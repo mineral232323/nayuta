@@ -19,7 +19,7 @@ BUNDLE="$REPO_ROOT/dist/nayuta-linux-x64"
 OUT_DIR="$REPO_ROOT/dist"
 VERSION="${NAYUTA_VERSION:-}"
 MAINTAINER="${NAYUTA_MAINTAINER:-Nayuta project <nayuta@example.invalid>}"
-HOMEPAGE="${NAYUTA_HOMEPAGE:-https://github.com/mineral232323/nayuta-desktop}"
+HOMEPAGE="${NAYUTA_HOMEPAGE:-https://github.com/mineral232323/nayuta}"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -60,7 +60,7 @@ die() {
 [ -f "$BUNDLE/lib/nayuta/libonnxruntime.so" ] || die "the bundle has no libonnxruntime.so"
 
 if [ -z "$VERSION" ]; then
-  VERSION="$(git -C "$REPO_ROOT" describe --tags --abbrev=0 2>/dev/null || echo "0.1.0")"
+  VERSION="$(git -C "$REPO_ROOT" describe --tags --abbrev=0 2>/dev/null || echo "0.3.0")"
 fi
 VERSION="${VERSION#v}"
 
