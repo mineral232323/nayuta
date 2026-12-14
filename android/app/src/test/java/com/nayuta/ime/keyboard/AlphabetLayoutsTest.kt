@@ -407,7 +407,8 @@ class AlphabetLayoutsTest {
         assertNotNull(wa.output(FlickDirection.UP))
         assertEquals("ん", wa.output(FlickDirection.UP))
         assertEquals("ー", wa.output(FlickDirection.RIGHT))
-        assertNull(wa.output(FlickDirection.DOWN))
+        // #36: 下フリックは Gboard と同じく波ダッシュ
+        assertEquals("〜", wa.output(FlickDirection.DOWN))
     }
 
     @Test

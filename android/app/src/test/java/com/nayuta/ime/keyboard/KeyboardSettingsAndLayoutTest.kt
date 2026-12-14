@@ -2,7 +2,6 @@ package com.nayuta.ime.keyboard
 
 import com.nayuta.ime.NayutaSettings
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -20,7 +19,8 @@ class KeyboardSettingsAndLayoutTest {
         assertEquals("を", waKey.output(FlickDirection.LEFT))
         assertEquals("ん", waKey.output(FlickDirection.UP))
         assertEquals("ー", waKey.output(FlickDirection.RIGHT))
-        assertNull(waKey.output(FlickDirection.DOWN))
+        // 下フリックは Gboard と同じく波ダッシュ 〜（U+301C）を出す（issue #36）
+        assertEquals("〜", waKey.output(FlickDirection.DOWN))
     }
 
     @Test
