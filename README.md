@@ -1,8 +1,8 @@
 # Nayuta
 
 **通信不要・完全オンデバイスで動く、AI 搭載の日本語キーボードです。**
-Android IME と Desktop IME（Linux `fcitx5` / IBus、Windows Beta、macOS Beta 準備中）が
-同じ変換エンジンを共有するモノレポです。入力内容を外部サーバーに一切送信せず、端末内の
+Android IME と Desktop IME（Linux `fcitx5` / IBus、Windows Beta、macOS Beta 準備中）向け
+入力内容を外部サーバーに一切送信せず、端末内の
 軽量ニューラルモデルと辞書エンジンだけで、文脈に合った自然なかな漢字変換を実現します。
 
 ![Nayuta Demo](docs/screenshots/demo.gif)
