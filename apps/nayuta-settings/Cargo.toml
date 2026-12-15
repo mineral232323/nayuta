@@ -1,6 +1,6 @@
 [package]
 name = "nayuta-settings"
-version = "0.3.2"
+version = "0.3.3"
 edition = "2021"
 license = "Apache-2.0"
 description = "Cross-platform Tauri v2 settings app for Nayuta IME (vanilla HTML/CSS/JS, non-resident)"
