@@ -589,13 +589,26 @@ fn curl_binary() -> &'static str {
     }
 }
 
+/// `curl` を、Windows でコンソールウィンドウを出さずに起動する準備をする。
+///
+/// GUI アプリ (Tauri) からコンソールアプリを起動すると、既定では新しいコンソールが一瞬出る。
+/// 更新チェック（`fetch_text`）とダウンロード（`download_file`）のたびに点滅するので、
+/// `hide_console` を共通の入口で当てる。
+fn curl_command() -> Command {
+    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
+    let mut command = Command::new(curl_binary());
+    #[cfg(target_os = "windows")]
+    hide_console(&mut command);
+    command
+}
+
 fn fetch_text(
     url: &str,
     allowed_insecure: Option<&str>,
     github_api_headers: bool,
 ) -> Result<String> {
     validate_download_url(url, allowed_insecure)?;
-    let mut cmd = Command::new(curl_binary());
+    let mut cmd = curl_command();
     cmd.args([
         "-fsSL",
         "--retry",
@@ -630,7 +643,7 @@ fn fetch_text(
 
 fn download_file(url: &str, dest: &Path, allowed_insecure: Option<&str>) -> Result<()> {
     validate_download_url(url, allowed_insecure)?;
-    let mut cmd = Command::new(curl_binary());
+    let mut cmd = curl_command();
     cmd.args([
         "-fL",
         "--retry",
