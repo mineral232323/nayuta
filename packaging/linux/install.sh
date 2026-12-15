@@ -355,6 +355,35 @@ if [ -f "$BUNDLE/share/icons/hicolor/128x128/apps/nayuta-settings.png" ]; then
   install_file "$BUNDLE/share/icons/hicolor/128x128/apps/nayuta-settings.png" \
     "$PREFIX/share/icons/hicolor/128x128/apps/nayuta-settings.png" 0644
 fi
+
+# ---------------------------------------------------------------------------
+# ログイン時の自動起動
+#
+# fcitx5/IBus は初回入力時にデーモンを自動起動するが、その 1 打鍵は起動待ちになる
+# （Windows 版はインストーラが HKCU\...\Run に登録して同じことをしている）。Linux でも
+# XDG autostart に登録してセッション開始時にデーモンを立ち上げ、初回から即座に変換できる
+# ようにする。無効にしたい場合は NAYUTA_NO_AUTOSTART=1 を付けてインストールする。
+# ---------------------------------------------------------------------------
+if [ "${NAYUTA_NO_AUTOSTART:-0}" != 1 ]; then
+  if [ "$SYSTEM" -eq 1 ]; then
+    autostart_dir="/etc/xdg/autostart"
+  else
+    autostart_dir="${XDG_CONFIG_HOME:-$HOME/.config}/autostart"
+  fi
+  autostart_src="$TMP_DIR/nayuta-daemon.desktop"
+  cat >"$autostart_src" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Nayuta Daemon
+Comment=Nayuta IME の常駐変換デーモン
+Exec="$PREFIX/bin/nayuta-daemon"
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true
+EOF
+  log "installing the daemon autostart entry"
+  install_file "$autostart_src" "$autostart_dir/nayuta-daemon.desktop" 0644
+fi
 if [ -f "$BUNDLE/share/doc/nayuta/README.md" ]; then
   run install -D -m 0644 "$BUNDLE/share/doc/nayuta/README.md" "$DATA_DIR/README.md"
   printf '%s\n' "$DATA_DIR/README.md" >>"$MANIFEST"
@@ -416,9 +445,14 @@ for legacy in /usr/lib/fcitx5/nayuta.so /usr/lib/x86_64-linux-gnu/fcitx5/nayuta.
   fi
 done
 
-if ! printf '%s' ":$PATH:" | grep -q ":$BIN_DIR:"; then
-  warn "$BIN_DIR is not in PATH; add it so fcitx5/IBus can auto-start nayuta-daemon"
-fi
+case "$BIN_DIR" in
+  # nayuta-client は ~/.local/bin・/usr/local/bin・/usr/bin を直接探すので、PATH に無くても
+  # fcitx5/IBus からデーモンを起動できる。それ以外の prefix のときだけ知らせる。
+  "$HOME/.local/bin" | /usr/local/bin | /usr/bin) ;;
+  *)
+    warn "$BIN_DIR is not in PATH; add it so fcitx5/IBus can auto-start nayuta-daemon"
+    ;;
+esac
 
 # fcitx5 and IBus find the addon/engine definitions through the XDG data dirs.
 data_home="${XDG_DATA_HOME:-$HOME/.local/share}"
