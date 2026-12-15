@@ -107,10 +107,15 @@ done
 # Cost-Fused Full-Lexicon Listwise で再学習した int8 ONNX（v6）を
 # 取得して model/scorer.onnx を差し替える。sha256 が一致しなければ失敗する。
 #
-#   無効化:   NAYUTA_V3_SCORER=0
+# **Android では既定で取得しない**。v1 Stage 1（`LatticeConverter` + `BertScorer`）は
+# `Converters.kt` から参照されておらず、`scorer.onnx`（APK 内で約 11 MB）は
+# 配布 APK では未使用のため。読み手は例外を握って辞書のみへ降格するので、
+# アセットが無くても IME は動く（デバッグ用途で有効化したいときだけ 1 にする）。
+#
+#   有効化:   NAYUTA_V3_SCORER=1
 #   差し替え: NAYUTA_SCORER_REPO / NAYUTA_SCORER_TAG / NAYUTA_SCORER_SHA256
 # ---------------------------------------------------------------------------
-if [[ "${NAYUTA_V3_SCORER:-1}" == 1 ]]; then
+if [[ "${NAYUTA_V3_SCORER:-0}" == 1 ]]; then
     scorer_repo="${NAYUTA_SCORER_REPO:-Mineral232323/nayuta-assets}"
     scorer_tag="${NAYUTA_SCORER_TAG:-model-v6-rerank}"
     scorer_url="https://github.com/$scorer_repo/releases/download/$scorer_tag/scorer.onnx"
@@ -130,6 +135,12 @@ if [[ "${NAYUTA_V3_SCORER:-1}" == 1 ]]; then
         exit 1
     fi
     echo "    scorer.onnx sha256=$actual_sha"
+else
+    # 前のリリース APK から展開した v1 アセットを残すと、未使用の 11 MB が同梱される。
+    if [[ -f "$ASSET_DIR/model/scorer.onnx" || -f "$ASSET_DIR/model/vocab.txt" ]]; then
+        rm -f "$ASSET_DIR/model/scorer.onnx" "$ASSET_DIR/model/vocab.txt"
+        echo "==> v1 スコアラーは同梱しません（scorer.onnx / vocab.txt を削除）"
+    fi
 fi
 
 # ---------------------------------------------------------------------------
