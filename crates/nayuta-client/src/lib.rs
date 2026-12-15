@@ -560,6 +560,28 @@ impl ClientError {
     }
 }
 
+/// `ERROR_ACCESS_DENIED` (Windows `os error 5`; `EIO` elsewhere, which a connect never returns).
+const ACCESS_DENIED: i32 = 5;
+
+/// Advice to show when the endpoint's access control refused the connection.
+///
+/// A `nayuta-daemon` running in another security context still owns the pipe name: one started by
+/// the elevated Windows installer creates the pipe owned by `BUILTIN\Administrators`, and an
+/// AppContainer host that auto-spawned the daemon makes it a low-box process. Either way every
+/// non-elevated frontend is refused with `ERROR_ACCESS_DENIED`, which reads like "the daemon is not
+/// running" but is really "the daemon cannot be reached". The pipe DACL now spells out the owning
+/// user's SID, so only stale daemons from an older install hit this.
+pub fn access_denied_hint(error: &ClientError) -> Option<&'static str> {
+    let ClientError::Connect { source, .. } = error else {
+        return None;
+    };
+    (source.raw_os_error() == Some(ACCESS_DENIED)).then_some(
+        "管理者権限で起動した古い nayuta-daemon がパイプを占有しています。\
+         管理者としてタスク マネージャーを開いて nayuta-daemon.exe を終了するか、\
+         Windows を再起動してから、もう一度お試しください。",
+    )
+}
+
 fn expect_ok(response: Response) -> Result<(), ClientError> {
     match response {
         Response::Ok => Ok(()),
@@ -692,6 +714,24 @@ mod tests {
         let error = NayutaClient::connect(config).unwrap_err();
         assert!(matches!(error, ClientError::Connect { .. }));
         assert!(error.to_string().contains("nayuta-does-not-exist-12345"));
+    }
+
+    #[test]
+    fn access_denied_gets_a_hint_but_other_connect_failures_do_not() {
+        let denied = ClientError::Connect {
+            endpoint: r"\\.\pipe\nayuta-daemon-test".to_string(),
+            source: io::Error::from_raw_os_error(ACCESS_DENIED),
+        };
+        assert!(access_denied_hint(&denied).is_some());
+        // The message itself stays as-is; the hint is appended by the frontend.
+        assert!(denied.to_string().contains("nayuta-daemon-test"));
+
+        let missing = ClientError::Connect {
+            endpoint: "/tmp/nayuta-test.sock".to_string(),
+            source: io::Error::from_raw_os_error(2),
+        };
+        assert!(access_denied_hint(&missing).is_none());
+        assert!(access_denied_hint(&ClientError::Remote("boom".to_string())).is_none());
     }
 
     #[test]

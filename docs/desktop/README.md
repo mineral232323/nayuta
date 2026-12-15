@@ -43,6 +43,13 @@ sudo apt install "./nayuta_${ver}_amd64.deb"
 （インストーラ）または `nayuta-windows-x64.zip` をダウンロードしてください。`nayuta_tsf.dll` は TSF
 テキストサービスとして動作し、`nayuta-daemon.exe` に名前付きパイプ経由で接続します。
 
+デーモンが動いていないように見えるときは、まず `%LOCALAPPDATA%\nayuta\daemon-error.log` を見て
+ください（release ビルドはコンソールを持たないため、起動に失敗した理由はここにだけ残ります）。
+`\\.\pipe\nayuta-daemon-<user>` への接続が「アクセスが拒否されました (os error 5)」になる場合は、
+別のセキュリティコンテキストで起動した `nayuta-daemon.exe` がパイプ名を占有しています。管理者と
+してタスク マネージャーを開いて残っている `nayuta-daemon.exe` を終了するか、Windows を再起動して
+から、インストーラで入れ直してください。
+
 ## アーキテクチャ
 
 - **コア & 常駐デーモン (`nayuta-engine` / `nayuta-session` / `nayuta-daemon`)**: Rust 製。`.ndict` mmap 辞書 + Bigram 誘導ビーム + ONNX 2段 BERT リランカー + オンライン学習 + ローマ字/文節状態機械を集約。

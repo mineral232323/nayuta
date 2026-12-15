@@ -337,12 +337,18 @@ $env:ODP_PROFILE = "1"   # 不要
    リリース時に assets を同梱する仕組み (`desktop-windows.yml` にダウンロードステップ追加 or
    release asset 化) を検討。
 3. **`onnxruntime.dll` の取り扱い**。`build.ps1 -OnnxRuntime` でパス指定が必要。
-4. **AppContainer からの Named Pipe 接続**。SDDL は
-   `D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GRGW;;;AC)(A;;GRGW;;;S-1-15-2-2)S:(ML;;NW;;;LW)`
-   (`crates/nayuta-daemon/src/windows_acl.rs`)。Low IL クライアントからの接続が実際に通るか、
-   `AC` (ALL APPLICATION PACKAGES) と `S-1-15-2-2` の両方が必要かの検証。
-   - 可能性: Pipe の `PIPE_REJECT_REMOTE_CLIENTS`、`FILE_FLAG_FIRST_PIPE_INSTANCE`、
-     インスタンス上限、メッセージモード/バイトモードの不一致
+4. **Named Pipe の DACL と起動コンテキスト**。SDDL は `SY`/`BA`/`OW` + 実行ユーザーの SID +
+   `AC`/`S-1-15-2-2` と Low Integrity ラベル (`crates/nayuta-daemon/src/windows_acl.rs`)。
+   - 解決済み: インストーラ (`PrivilegesRequired=admin`) が `[Run]` でデーモンを昇格した
+     まま起動すると、パイプの所有者が `BUILTIN\Administrators` になる。非昇格クライアントは
+     トークン上 Administrators が deny-only のため `OW` ACE に一致せず `ERROR_ACCESS_DENIED`
+     (os error 5) になる。さらにその昇格デーモンが名前を占有し続けるので、ログオン時に HKCU Run
+     から起動したデーモンは `CreateNamedPipe` に失敗して黙って終了し「自動起動してこない」ように
+     見えた。対策は `[Run]` への `runasoriginaluser` と、SDDL への実行ユーザー SID の明示。
+   - 未検証: Low IL クライアント (AppContainer ホスト) からの接続、`AC` と `S-1-15-2-2` の両方が
+     必要か、`PIPE_REJECT_REMOTE_CLIENTS`、`FILE_FLAG_FIRST_PIPE_INSTANCE`、インスタンス上限、
+     メッセージモード/バイトモードの不一致。バインド失敗の理由は
+     `%LOCALAPPDATA%\nayuta\daemon-error.log` に残る
 5. **`ITfThreadMgrEventSink::OnSetFocus` の条件**。
    `if pdimfocus.is_null() || !pdimprevfocus.is_null() { focus_out(...) }` — この条件が
    正しいか実機で確認 (同一プロセス内のウィンドウ間移動で毎回 composition が壊れないか)。

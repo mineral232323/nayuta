@@ -133,7 +133,7 @@ ONNX Runtime が見つからない・ロード失敗した場合はクラッシ�
 ### IPC エンドポイント
 - Linux: `$XDG_RUNTIME_DIR/nayuta/daemon.sock`（`XDG_RUNTIME_DIR` 未設定時は `/tmp/nayuta-<uid>/daemon.sock`、ディレクトリ権限 `0700`）
 - macOS: `$TMPDIR/nayuta-<uid>/daemon.sock`（権限 `0700`）
-- Windows: `\\.\pipe\nayuta-daemon-<user-sid>`（AppContainer から接続可能にするため `S-1-15-2-1` `ALL APPLICATION PACKAGES` に R/W 許可を付与する計画）
+- Windows: `\\.\pipe\nayuta-daemon-<user>`（`USERNAME`）。DACL は `SY` / `BA` / `OW`（所有者権限）に加えて**実行ユーザーの SID** と `AC`（`S-1-15-2-1` ALL APPLICATION PACKAGES）/ `S-1-15-2-2` に R/W を許可し、Low Integrity ラベル `S:(ML;;NW;;;LW)` を付ける（`crates/nayuta-daemon/src/windows_acl.rs`）。所有者権限だけでは、昇格して起動したデーモンのパイプ（所有者が `BUILTIN\Administrators`）に非昇格クライアントが繋げない
 - 環境変数オーバーライド: `NAYUTA_SOCKET_PATH`（テスト・ヘッドレス E2E 用に独立ソケットで起動可能にする）
 
 ---
