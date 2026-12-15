@@ -169,9 +169,13 @@ def slim_assets(out: Path, rels: Collection[str]) -> dict[str, str]:
     vocab = out / "model/unigram_vocab.tsv"
     if "model/surface_refiner.onnx" not in rels or not onnx.is_file() or not vocab.is_file():
         return {}
+    # Windows の子プロセスは既定で cp1252 の stdout になり、日本語のログで落ちる。
+    # 子側でも UTF-8 に付け替えているが、環境変数でも固定しておく。
+    env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
     result = subprocess.run(
         [sys.executable, str(script), "--onnx", str(onnx), "--vocab", str(vocab)],
         check=False,
+        env=env,
     )
     if result.returncode != 0:
         raise FetchError(

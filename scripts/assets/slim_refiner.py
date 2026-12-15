@@ -66,6 +66,20 @@ MIN_FP16_ELEMS = 1024
 MATMUL_WEIGHT_INPUTS = {"MatMul": 1, "Gemm": 1}
 
 
+def use_utf8_stdio() -> None:
+    """日本語のログを Windows（cp1252）でも落とさずに出す。
+
+    `fetch_assets.py` から子プロセスとして呼ばれると stdout がパイプになり、
+    Windows ではロケール既定のコードページ（cp1252）で `print` が
+    `UnicodeEncodeError` になる。CI の Windows ジョブで実際に落ちたため、
+    起動直後に標準出力・標準エラーを UTF-8 に付け替える。
+    """
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(encoding="utf-8", errors="replace")
+
+
 def human(n: int) -> str:
     return f"{n / 1024 / 1024:.1f} MiB"
 
@@ -362,6 +376,7 @@ def verify(before_path: Path, after_path: Path, keep: list[bool], old_vocab: int
 
 
 def main(argv: list[str]) -> int:
+    use_utf8_stdio()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--onnx", help="surface_refiner.onnx")
     parser.add_argument("--vocab", help="unigram_vocab.tsv")
