@@ -89,7 +89,14 @@ sudo apt install "./nayuta_${ver}_amd64.deb"
 
 ## インストール後の設定
 
-デーモン (`nayuta-daemon`) は最初の入力時にフロントエンドが自動起動します。手動での起動は不要です。
+デーモン (`nayuta-daemon`) はログイン時に XDG autostart（`~/.config/autostart/nayuta-daemon.desktop`、
+`--system` なら `/etc/xdg/autostart/`）から起動します。手動での起動は不要です。初回入力の待ちを
+避けるためで、autostart を無効にした場合も最初の入力時にフロントエンドが自動起動します。
+
+- 自動起動を入れたくない: `NAYUTA_NO_AUTOSTART=1` を付けて `install.sh` を実行する
+- 起動済みか確認する: `nayuta-cli daemon-status`
+- 独自の prefix に入れた場合: fcitx5/IBus から見つけられるよう `NAYUTA_DAEMON_BIN` を設定する
+  （`~/.local/bin` / `/usr/local/bin` / `/usr/bin` は自動で探します）
 
 ### fcitx5
 
@@ -150,6 +157,7 @@ share/applications/nayuta-settings.desktop
 | `~/.local/share/nayuta/` | ユーザー辞書 (`user_dict.tsv`)、オンライン学習 (`online_learner.json`) |
 | `~/.config/nayuta/config.toml` | 設定ファイル |
 | `$XDG_RUNTIME_DIR/nayuta/daemon.sock` | デーモンの UNIX ソケット |
+| `~/.config/autostart/nayuta-daemon.desktop` | ログイン時のデーモン自動起動（`--system` は `/etc/xdg/autostart/`） |
 
 ## トラブルシューティング
 
@@ -159,8 +167,16 @@ share/applications/nayuta-settings.desktop
 `install.sh` はこれらを検出して警告を出します。
 
 **変換が遅い / 最初の入力で数秒待たされる**
-初回起動時に辞書の mmap とモデルのロードが走ります（数秒）。2 回目以降はデーモンが常駐するため
-即座に変換されます。
+辞書の mmap とモデルのロードには数秒かかります。デーモンはログイン時の autostart で起動し、
+ロードはソケットを開いた後にバックグラウンドで進むため、通常は最初の入力までに完了します。
+autostart を無効にしている場合や、再起動直後にすぐ入力した場合は、ロード完了まで待つことがあります。
+`nayuta-cli daemon-status` で `engine` の状態を確認できます。
+
+**デーモンが自動起動しない**
+`nayuta-cli daemon-status` で接続できないときは、autostart の登録を確認してください
+（`~/.config/autostart/nayuta-daemon.desktop`）。手動起動は `~/.local/bin/nayuta-daemon` です。
+fcitx5 から起動する経路は `$NAYUTA_DAEMON_BIN` → 実行ファイルの隣 → `~/.local/bin` /
+`/usr/local/bin` / `/usr/bin` → `PATH` の順で探します。
 
 **`scorer: false` と表示される**
 ONNX Runtime が見つかっていません。`nayuta-cli daemon-status` で確認し、`lib/nayuta/libonnxruntime.so`

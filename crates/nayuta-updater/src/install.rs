@@ -534,9 +534,24 @@ fn is_process_running(name: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+/// コンソールアプリ（`where`）を起動したときにウィンドウが一瞬出ないようにする。
+///
+/// `CREATE_NO_WINDOW` を付けないと、更新確認や適用のたびにコンソールウィンドウが点滅する。
+#[cfg(target_os = "windows")]
+fn hide_console(command: &mut Command) -> &mut Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    command.creation_flags(CREATE_NO_WINDOW)
+}
+
 fn has_command(name: &str) -> bool {
     #[cfg(target_os = "windows")]
-    let probe = Command::new("where").arg(name).output();
+    let probe = {
+        let mut command = Command::new("where");
+        command.arg(name);
+        hide_console(&mut command);
+        command.output()
+    };
     #[cfg(not(target_os = "windows"))]
     let probe = Command::new("which").arg(name).output();
     probe.is_ok_and(|o| o.status.success())

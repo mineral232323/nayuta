@@ -43,8 +43,12 @@ pub const DEFAULT_CLIENT_NAME: &str = "nayuta-client";
 /// Delay between connection attempts while auto-spawning the daemon.
 const SPAWN_RETRY_DELAY: Duration = Duration::from_millis(20);
 
-/// Number of connection attempts after spawning the daemon (20ms × 25 = 500ms).
-const SPAWN_RETRIES: usize = 25;
+/// Number of connection attempts after spawning the daemon (20ms × 100 = 2s).
+///
+/// The daemon binds its socket immediately, but a cold start still has to load a 10–20 MB
+/// executable (plus antivirus scanning on Windows), so 500 ms was too short: the frontend gave up
+/// while the daemon was still starting and the next attempt re-spawned it.
+const SPAWN_RETRIES: usize = 100;
 
 /// Everything needed to connect.
 #[derive(Debug, Clone)]
@@ -572,10 +576,52 @@ fn expect_ui(response: Response) -> Result<UiUpdate, ClientError> {
     }
 }
 
+/// Directories probed for the daemon binary, in priority order.
+///
+/// The frontend that spawns the daemon is not always installed next to it: fcitx5 lives in
+/// `/usr/bin` and loads the addon from `${prefix}/lib/fcitx5`, so the sibling lookup only works for
+/// `nayuta-settings`. The documented install prefixes (`~/.local/bin`, `/usr/local/bin`, `/usr/bin`)
+/// are therefore probed explicitly instead of relying on the session's `PATH`, which usually lacks
+/// `~/.local/bin` when fcitx5 is started as a systemd user service.
+fn daemon_search_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            dirs.push(dir.to_path_buf());
+        }
+    }
+    #[cfg(windows)]
+    {
+        for key in ["ProgramFiles", "LOCALAPPDATA"] {
+            if let Some(base) = std::env::var_os(key) {
+                dirs.push(PathBuf::from(base).join("Nayuta"));
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            if !home.is_empty() {
+                dirs.push(PathBuf::from(home).join(".local").join("bin"));
+            }
+        }
+        dirs.push(PathBuf::from("/usr/local/bin"));
+        dirs.push(PathBuf::from("/usr/bin"));
+    }
+    dirs
+}
+
+/// First directory in `dirs` that contains the daemon binary.
+fn find_daemon_bin(dirs: &[PathBuf]) -> Option<PathBuf> {
+    let file = format!("{DAEMON_BIN_NAME}{}", std::env::consts::EXE_SUFFIX);
+    dirs.iter().map(|dir| dir.join(&file)).find(|dir| dir.is_file())
+}
+
 /// Resolves the daemon binary to spawn.
 ///
-/// Order: `NAYUTA_DAEMON_BIN`, the explicit `daemon_bin`, a sibling of the current executable,
-/// finally `nayuta-daemon` from `PATH`.
+/// Order: `NAYUTA_DAEMON_BIN`, the explicit `daemon_bin`, then the directories in
+/// [`daemon_search_dirs`] (a sibling of the current executable first), finally `nayuta-daemon`
+/// from `PATH`.
 pub fn resolve_daemon_bin(config: &ClientConfig) -> PathBuf {
     if let Some(path) = std::env::var_os(DAEMON_BIN_ENV) {
         if !path.is_empty() {
@@ -585,26 +631,8 @@ pub fn resolve_daemon_bin(config: &ClientConfig) -> PathBuf {
     if let Some(path) = config.daemon_bin.clone() {
         return path;
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let candidate = dir.join(format!("{DAEMON_BIN_NAME}{}", std::env::consts::EXE_SUFFIX));
-            if candidate.is_file() {
-                return candidate;
-            }
-        }
-    }
-    #[cfg(windows)]
-    {
-        for env_key in ["ProgramFiles", "LOCALAPPDATA"] {
-            if let Some(base) = std::env::var_os(env_key) {
-                let candidate = PathBuf::from(base)
-                    .join("Nayuta")
-                    .join(format!("{DAEMON_BIN_NAME}.exe"));
-                if candidate.is_file() {
-                    return candidate;
-                }
-            }
-        }
+    if let Some(found) = find_daemon_bin(&daemon_search_dirs()) {
+        return found;
     }
     PathBuf::from(format!("{DAEMON_BIN_NAME}{}", std::env::consts::EXE_SUFFIX))
 }
@@ -664,5 +692,35 @@ mod tests {
         let error = NayutaClient::connect(config).unwrap_err();
         assert!(matches!(error, ClientError::Connect { .. }));
         assert!(error.to_string().contains("nayuta-does-not-exist-12345"));
+    }
+
+    #[test]
+    fn find_daemon_bin_picks_the_first_directory_that_has_it() {
+        let root = std::env::temp_dir().join(format!("nayuta-client-{}", std::process::id()));
+        let empty = root.join("empty");
+        let filled = root.join("filled");
+        std::fs::create_dir_all(&empty).expect("temp dirs");
+        std::fs::create_dir_all(&filled).expect("temp dirs");
+        let file = format!("{DAEMON_BIN_NAME}{}", std::env::consts::EXE_SUFFIX);
+        std::fs::write(filled.join(&file), b"").expect("stub daemon");
+
+        let both = vec![empty.clone(), filled.clone()];
+        assert_eq!(find_daemon_bin(&both), Some(filled.join(&file)));
+
+        let empty_only = vec![empty.clone()];
+        assert_eq!(find_daemon_bin(&empty_only), None);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn daemon_search_dirs_covers_the_documented_prefixes() {
+        // fcitx5 は /usr/bin から起動し、アドオンは ${prefix}/lib/fcitx5 にあるため、
+        // 実行ファイルの隣だけでは見つからない。導入先の標準パスを必ず含める。
+        let dirs = daemon_search_dirs();
+        assert!(dirs.iter().any(|dir| dir.ends_with(".local/bin")));
+        assert!(dirs.contains(&PathBuf::from("/usr/local/bin")));
+        assert!(dirs.contains(&PathBuf::from("/usr/bin")));
     }
 }

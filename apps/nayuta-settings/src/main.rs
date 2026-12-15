@@ -350,10 +350,10 @@ fn pick_save_path(default_name: &str) -> Option<Option<std::path::PathBuf>> {
              $d.FileName = '{escaped}'; \
              if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ Write-Output $d.FileName }} else {{ exit 2 }}"
         );
-        if let Ok(out) = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-STA", "-Command", &script])
-            .output()
-        {
+        let mut dialog = std::process::Command::new("powershell");
+        dialog.args(["-NoProfile", "-STA", "-Command", &script]);
+        hide_console(&mut dialog);
+        if let Ok(out) = dialog.output() {
             if out.status.success() {
                 let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
                 return Some((!text.is_empty()).then(|| std::path::PathBuf::from(text)));
@@ -419,6 +419,17 @@ async fn apply_update(check: UpdateCheckResult) -> Result<UpdateApplyResult, Str
     .map_err(|e| e.to_string())?
 }
 
+/// コンソールアプリ（`cmd` / `powershell`）を起動したときにウィンドウが一瞬出ないようにする。
+///
+/// `CREATE_NO_WINDOW` を付けないと、Tauri から `cmd /C start` や `powershell.exe` を
+/// 呼ぶたびにコンソールウィンドウが点滅する（Windows の既定の挙動）。
+#[cfg(target_os = "windows")]
+fn hide_console(command: &mut std::process::Command) -> &mut std::process::Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    command.creation_flags(CREATE_NO_WINDOW)
+}
+
 #[tauri::command]
 fn open_release_page(url: String) -> Result<(), String> {
     if !url.starts_with("https://github.com/") {
@@ -427,9 +438,12 @@ fn open_release_page(url: String) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     let spawn = std::process::Command::new("xdg-open").arg(&url).spawn();
     #[cfg(target_os = "windows")]
-    let spawn = std::process::Command::new("cmd")
-        .args(["/C", "start", "", &url])
-        .spawn();
+    let spawn = {
+        let mut opener = std::process::Command::new("cmd");
+        opener.args(["/C", "start", "", &url]);
+        hide_console(&mut opener);
+        opener.spawn()
+    };
     #[cfg(target_os = "macos")]
     let spawn = std::process::Command::new("open").arg(&url).spawn();
     #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
