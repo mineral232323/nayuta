@@ -115,11 +115,11 @@ fn main() -> ExitCode {
         Ok(server) => server,
         Err(DaemonError::AlreadyRunning(socket)) => {
             // Another daemon already serves this endpoint: nothing to do.
-            eprintln!("nayuta-daemon: already running on {socket}");
+            record_bind_failure(&format!("already running on {socket}"));
             return ExitCode::SUCCESS;
         }
         Err(error) => {
-            eprintln!("nayuta-daemon: {error}");
+            record_bind_failure(&error.to_string());
             return ExitCode::FAILURE;
         }
     };
@@ -133,6 +133,28 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+/// Records why the daemon could not bind the endpoint.
+///
+/// Windows の release ビルドは `windows_subsystem = "windows"` で、しかも自動起動元
+/// (`HKCU\...\Run` / インストーラ / クライアントの auto-spawn) が stderr を破棄するため、
+/// バインド失敗がどこにも残らず「デーモンが起動してこない」としか分からない。同じ理由
+/// (パイプ名を別プロセスが占有している、ACL で拒否された) を後から追えるようにファイルへも
+/// 残す。最後に失敗した理由だけを保持する。
+fn record_bind_failure(message: &str) {
+    eprintln!("nayuta-daemon: {message}");
+    #[cfg(windows)]
+    {
+        let Some(base) = std::env::var_os("LOCALAPPDATA") else {
+            return;
+        };
+        let dir = PathBuf::from(base).join("nayuta");
+        if std::fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        let _ = std::fs::write(dir.join("daemon-error.log"), format!("{message}\n"));
+    }
 }
 
 fn init_tracing() {

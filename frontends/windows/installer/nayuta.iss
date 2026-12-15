@@ -100,7 +100,12 @@ Filename: "{tmp}\vc_redist.x64.exe"; Parameters: "/install /quiet /norestart"; F
 #endif
 
 ; Start the daemon hidden and keep going: the installer must not wait for a long-running service.
-Filename: "{app}\{#DaemonExeName}"; Flags: runhidden nowait
+; `runasoriginaluser` は必須。Setup は昇格して動くので、素で起動するとデーモンも昇格し、
+; 作られる Named Pipe の所有者が BUILTIN\Administrators になる。非昇格のクライアント
+; (nayuta-settings / TSF DLL) は DACL の所有者権限 ACE に一致できず ERROR_ACCESS_DENIED
+; (os error 5) になり、ログオン時に HKCU Run から起動したデーモンも同名パイプを作れず
+; 黙って終了する (= 自動起動していないように見える)。
+Filename: "{app}\{#DaemonExeName}"; Flags: runhidden nowait runasoriginaluser
 
 [UninstallRun]
 ; Remove Nayuta from the user's keyboard list, deregister the text service, then stop the daemon.

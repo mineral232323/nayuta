@@ -10,7 +10,7 @@ use std::io;
 use std::path::Path;
 use std::time::Duration;
 
-use nayuta_client::{ClientConfig, NayutaClient};
+use nayuta_client::{access_denied_hint, ClientConfig, ClientError, NayutaClient};
 use nayuta_proto::keymap::{Chord, Keymap};
 use nayuta_proto::{default_config_path, default_endpoint, EngineStatus, NayutaConfig, Response};
 use nayuta_updater::{
@@ -73,7 +73,15 @@ fn connect_daemon() -> Result<NayutaClient, String> {
         timeout: Duration::from_secs(2),
         ..ClientConfig::default()
     };
-    NayutaClient::connect_or_spawn(config).map_err(|e| e.to_string())
+    NayutaClient::connect_or_spawn(config).map_err(describe_connect_error)
+}
+
+/// `connect_daemon` のエラーに、Windows のアクセス拒否だけ対処法を添える。
+fn describe_connect_error(error: ClientError) -> String {
+    match access_denied_hint(&error) {
+        Some(hint) => format!("{error}\n{hint}"),
+        None => error.to_string(),
+    }
 }
 
 fn load_config_offline(path: &Path) -> NayutaConfig {
