@@ -1175,6 +1175,55 @@ pub struct NayutaEngine {
     pub simd: SimdKind,
 }
 
+/// 同音 residual の行テーブル `(entry_q, entry_scales_f16, entry_bias_f16)`。
+type ResidualRows = (Table<i8>, Table<u16>, Table<u16>);
+
+/// 同音 residual の行テーブル `(entry_q, entry_scales, entry_bias)`。
+///
+/// `NV2B` v2 は「非ゼロの行だけ」を持つ（`hr_rows_idx` / `hr_rows_q` /
+/// `hr_rows_scales` / `hr_rows_bias`）ので、ここで全行に展開する。 1 行は
+/// `res_dim` バイト + 2 + 2 バイトで、全行に戻しても数 MB。 `delta()` の内側で
+/// 疎表を引くより参照側を単純に保てる。
+fn residual_rows(
+    bundle: &Bundle,
+    vocab: usize,
+    res_dim: usize,
+) -> Result<ResidualRows, BundleError> {
+    if !bundle.has_section("hr_rows_idx") {
+        return Ok((
+            bundle.table_exact("hr_entry_q", vocab * res_dim)?,
+            bundle.table_exact("hr_entry_scales", vocab)?,
+            bundle.table_exact("hr_entry_bias", vocab)?,
+        ));
+    }
+    let rows_index: Table<u32> = bundle.table("hr_rows_idx")?;
+    let rows: Table<i8> = bundle.table("hr_rows_q")?;
+    let scales: Table<u16> = bundle.table("hr_rows_scales")?;
+    let bias: Table<u16> = bundle.table("hr_rows_bias")?;
+    let n_rows = rows_index.len();
+    if rows.len() != n_rows * res_dim || scales.len() != n_rows || bias.len() != n_rows {
+        return Err(BundleError::BadSection("hr_rows_idx"));
+    }
+    let mut entry_q = vec![0i8; vocab * res_dim];
+    let mut entry_scales = vec![0u16; vocab];
+    let mut entry_bias = vec![0u16; vocab];
+    for (slot, &row) in rows_index.iter().enumerate() {
+        let row = row as usize;
+        if row >= vocab {
+            return Err(BundleError::BadSection("hr_rows_idx"));
+        }
+        entry_q[row * res_dim..(row + 1) * res_dim]
+            .copy_from_slice(&rows[slot * res_dim..(slot + 1) * res_dim]);
+        entry_scales[row] = scales[slot];
+        entry_bias[row] = bias[slot];
+    }
+    Ok((
+        Table::owned(entry_q),
+        Table::owned(entry_scales),
+        Table::owned(entry_bias),
+    ))
+}
+
 impl NayutaEngine {
     #[inline]
     fn connection_cost(&self, prev_right: u16, left: u16) -> i32 {
@@ -2288,6 +2337,8 @@ impl NayutaEngine {
             let hr_sem_dim = bundle.param_usize(param::HR_SEM_DIM);
             let hr_hidden_dim = bundle.param_usize(param::HR_HIDDEN_DIM);
             let hr_res_dim = bundle.param_usize(param::HR_RES_DIM);
+            let (entry_q, entry_scales_f16, entry_bias_f16) =
+                residual_rows(bundle, hr_vocab, hr_res_dim)?;
             Some(HomophoneResidualTable {
                 sem_dim: hr_sem_dim,
                 hidden_dim: hr_hidden_dim,
@@ -2299,9 +2350,9 @@ impl NayutaEngine {
                 b1: bundle.table_exact("hr_b1", hr_hidden_dim)?,
                 w2: bundle.table_exact("hr_w2", hr_res_dim * hr_hidden_dim)?,
                 b2: bundle.table_exact("hr_b2", hr_res_dim)?,
-                entry_q: bundle.table_exact("hr_entry_q", hr_vocab * hr_res_dim)?,
-                entry_scales_f16: bundle.table_exact("hr_entry_scales", hr_vocab)?,
-                entry_bias_f16: bundle.table_exact("hr_entry_bias", hr_vocab)?,
+                entry_q,
+                entry_scales_f16,
+                entry_bias_f16,
             })
         } else {
             None

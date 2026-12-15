@@ -12,7 +12,13 @@
 //!   （バンドル経路）を同じ `[T]` として見せる入れ物。 `Deref<Target = [T]>` を
 //!   実装しているので、デコーダ側は従来どおり `self.conn[i]` のように書ける。
 //!
-//! ## 形式 (`NV2B`, version 1)
+//! ## 形式 (`NV2B`, version 1 / 2)
+//!
+//! version 2 はセクションの中身だけを詰めたもので、ヘッダとセクション表の
+//! 構造は version 1 と同じ。詰め方は `scripts/assets/pack_nv2b_v2.py` を参照
+//! （バケット表の統合・`entries` の 12 バイトパック・辞書形の疎テーブル化・
+//! 文字列オフセットのブロック化・同音 residual の非ゼロ行だけへの間引き）。
+//! 読み手はセクションの有無でレイアウトを判別するので、v1 のバンドルも読める。
 //!
 //! すべてリトルエンディアン。 ヘッダ 32 バイト:
 //!
@@ -37,8 +43,13 @@ use std::sync::Arc;
 
 /// バンドルのマジックナンバー。
 pub const BUNDLE_MAGIC: [u8; 4] = *b"NV2B";
-/// この実装が読める形式バージョン。
-pub const BUNDLE_VERSION: u16 = 1;
+/// この実装が書き出す形式バージョン。
+pub const BUNDLE_VERSION: u16 = 2;
+/// この実装が読める最小の形式バージョン。
+///
+/// v1 のバンドル（`scripts/assets/pack_nv2b_v2.py` を通す前のもの）も、
+/// セクションの有無でレイアウトを判別して読む。
+pub const BUNDLE_VERSION_MIN: u16 = 1;
 /// ヘッダ長（バイト）。
 pub const BUNDLE_HEADER_LEN: usize = 32;
 /// セクション表 1 エントリの長さ（バイト）。
@@ -563,7 +574,7 @@ impl Bundle {
             return Err(BundleError::BadMagic);
         }
         let version = u16::from_le_bytes([bytes[4], bytes[5]]);
-        if version != BUNDLE_VERSION {
+        if !(BUNDLE_VERSION_MIN..=BUNDLE_VERSION).contains(&version) {
             return Err(BundleError::UnsupportedVersion(version));
         }
         let total_len = read_u64(bytes, 8)? as usize;
@@ -645,6 +656,11 @@ impl Bundle {
                 String::from_utf8_lossy(&section.name[..end]).into_owned()
             })
             .collect()
+    }
+
+    /// セクションが存在するか（`NV2B` v1 / v2 のレイアウト判定に使う）。
+    pub fn has_section(&self, name: &str) -> bool {
+        self.sections.iter().any(|section| section.matches(name))
     }
 
     /// セクションの生バイト列。

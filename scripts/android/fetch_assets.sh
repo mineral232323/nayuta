@@ -346,6 +346,7 @@ fi
 # 学習済みの数値を捨てずに APK を小さくする（詳細は各スクリプトの docstring）。
 #
 #   scripts/assets/slim_nv2b.py     ... .nv2b の到達不能な意味テーブル行を削る
+#   scripts/assets/pack_nv2b_v2.py  ... .nv2b を詰めたレイアウト (v2) に組み替える
 #   scripts/assets/slim_refiner.py  ... Refiner の FP32 重みを FP16 化 + 語彙を剪定
 #
 # どちらも冪等なので、取得済みのアセットに毎回かけても差分は出ない。
@@ -368,6 +369,10 @@ if [[ "${NAYUTA_SLIM_ASSETS:-1}" == 1 ]]; then
     for bundle in "$ASSET_DIR"/dict/*.nv2b; do
         [[ -f "$bundle" ]] || continue
         "${PY[@]}" "$REPO_ROOT/scripts/assets/slim_nv2b.py" "$bundle" || exit 1
+        # 行を削ったあとにレイアウトを詰める（v1 のままなら -18 MB）。
+        # 読み手は v1 / v2 の両方を読めるので、古い APK から取り出した
+        # アセットでもそのまま動く。
+        "${PY[@]}" "$REPO_ROOT/scripts/assets/pack_nv2b_v2.py" "$bundle" || exit 1
     done
     if [[ -f "$ASSET_DIR/model/surface_refiner.onnx" && -f "$ASSET_DIR/model/unigram_vocab.tsv" ]]; then
         "${PY[@]}" "$REPO_ROOT/scripts/assets/slim_refiner.py" \
