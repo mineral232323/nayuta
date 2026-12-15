@@ -88,7 +88,11 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            // 配布 APK を小さく保つため R8 とリソース縮小を有効にする。
+            // JNI（ONNX Runtime / libnayuta_decoder）は proguard-rules.pro で keep する。
+            // Manifest / XML から参照される Service・Activity・View は AGP が自動で keep する。
+            isMinifyEnabled = true
+            isShrinkResources = true
             // 鍵が無い環境では debug 署名（従来の挙動）でビルドを通す。
             signingConfig = releaseSigningConfig
             proguardFiles(

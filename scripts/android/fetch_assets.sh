@@ -328,5 +328,44 @@ if [[ -f "$ASSET_DIR/dict/english.tsv" ]]; then
     rm -f "$ASSET_DIR/dict/english.tsv.gz"
 fi
 
+# ---------------------------------------------------------------------------
+# 取得したアセットの軽量化（再学習なし・変換結果はビット一致）
+#
+# 配布物のサイズはほぼ assets が占める。取得直後に次の 2 つを実行して、
+# 学習済みの数値を捨てずに APK を小さくする（詳細は各スクリプトの docstring）。
+#
+#   scripts/assets/slim_nv2b.py     ... .nv2b の到達不能な意味テーブル行を削る
+#   scripts/assets/slim_refiner.py  ... Refiner の FP32 重みを FP16 化 + 語彙を剪定
+#
+# どちらも冪等なので、取得済みのアセットに毎回かけても差分は出ない。
+#  無効化: NAYUTA_SLIM_ASSETS=0
+# ---------------------------------------------------------------------------
+if [[ "${NAYUTA_SLIM_ASSETS:-1}" == 1 ]]; then
+    # Refiner の軽量化は onnx（Python パッケージ）を使う。素の python3 に無ければ
+    # uv（このリポジトリの学習環境）にフォールバックする。
+    PY=( "${PYTHON:-python3}" )
+    if ! "${PY[@]}" -c 'import onnx' >/dev/null 2>&1; then
+        if command -v uv >/dev/null 2>&1 && uv run python3 -c 'import onnx' >/dev/null 2>&1; then
+            PY=( uv run python3 )
+        else
+            echo "error: onnx が入った python3 がありません。" >&2
+            echo "       pip install onnx、または uv sync を済ませてください。" >&2
+            echo "       （NAYUTA_SLIM_ASSETS=0 で軽量化を省略できます）" >&2
+            exit 1
+        fi
+    fi
+    for bundle in "$ASSET_DIR"/dict/*.nv2b; do
+        [[ -f "$bundle" ]] || continue
+        "${PY[@]}" "$REPO_ROOT/scripts/assets/slim_nv2b.py" "$bundle" || exit 1
+    done
+    if [[ -f "$ASSET_DIR/model/surface_refiner.onnx" && -f "$ASSET_DIR/model/unigram_vocab.tsv" ]]; then
+        "${PY[@]}" "$REPO_ROOT/scripts/assets/slim_refiner.py" \
+            --onnx "$ASSET_DIR/model/surface_refiner.onnx" \
+            --vocab "$ASSET_DIR/model/unigram_vocab.tsv" || exit 1
+    fi
+else
+    echo "==> NAYUTA_SLIM_ASSETS=0: アセットの軽量化を省略します"
+fi
+
 echo "==> 展開しました: $ASSET_DIR"
 find "$ASSET_DIR/dict" "$ASSET_DIR/model" -type f -printf '    %P\t%s bytes\n' 2>/dev/null | sort

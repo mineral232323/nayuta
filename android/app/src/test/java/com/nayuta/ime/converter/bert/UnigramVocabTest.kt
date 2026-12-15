@@ -58,16 +58,16 @@ class UnigramVocabTest {
          */
         private val GOLDEN: List<Pair<String, LongArray>> = listOf(
             "" to longArrayOf(),
-            "日本語" to longArrayOf(3861L),
-            "日本語の変換精度" to longArrayOf(45429L, 10112L, 23243L),
-            "ニューギャラリーの開館" to longArrayOf(6416L, 13496L, 291L, 42098L),
-            "4月1日 50cm" to longArrayOf(294L, 373L, 277L, 380L, 271L, 292L, 274L, 817L),
-            " abc ABC 123" to longArrayOf(271L, 20864L, 18367L, 271L, 277L, 279L, 289L),
-            "民意の村長" to longArrayOf(4879L, 9349L, 291L, 1963L, 1466L),
-            "🎉" to longArrayOf(55111L),
+            "日本語" to longArrayOf(1887L),
+            "日本語の変換精度" to longArrayOf(22670L, 5101L, 11867L),
+            "ニューギャラリーの開館" to longArrayOf(3145L, 6832L, 285L, 21137L),
+            "4月1日 50cm" to longArrayOf(288L, 338L, 276L, 344L, 271L, 286L, 274L, 536L),
+            " abc ABC 123" to longArrayOf(271L, 2101L, 362L, 271L, 8901L, 271L, 276L, 278L, 283L),
+            "民意の村長" to longArrayOf(2364L, 4707L, 285L, 1000L, 792L),
+            "🎉" to longArrayOf(27290L),
             "🫠" to longArrayOf(255L, 174L, 186L, 175L),
             "🤖🫠" to longArrayOf(255L, 174L, 179L, 165L, 255L, 174L, 186L, 175L),
-            "a🫠b" to longArrayOf(351L, 255L, 174L, 186L, 175L, 456L),
+            "a🫠b" to longArrayOf(323L, 255L, 174L, 186L, 175L, 379L),
         )
 
         /** `encodeContext(..., 32)` の期待値（末尾 64 文字 → 末尾 32 トークン）。 */
@@ -75,15 +75,17 @@ class UnigramVocabTest {
             "Nayuta IME の変換精度を上げるために、辞書と bigram を更新した。次は表記 Refiner の量子化を試す。きょうは いい 天気ですね。"
 
         private val LONG_CTX_GOLDEN = longArrayOf(
-            10112L, 23243L, 80249L, 275L, 25211L, 317L, 1262L, 7695L, 271L, 24309L, 455L, 278L,
-            8598L, 12473L, 271L, 75056L, 468L, 271L, 291L, 40109L, 1171L, 58778L, 278L, 71393L,
-            271L, 1567L, 271L, 8601L, 875L, 278L,
+            12871L, 305L, 271L, 379L, 3018L, 969L, 345L, 271L, 12424L, 378L, 277L, 4286L, 6329L,
+            271L, 702L, 377L, 369L, 330L, 271L, 285L, 20185L, 681L, 303L, 28310L, 277L, 35061L,
+            271L, 829L, 271L, 4289L, 562L, 277L,
         )
     }
 
     @Test
     fun `語彙サイズと特殊トークン ID は ModernBERT-ja の事前学習と一致する`() {
-        assertEquals("TSV の行数 = 語彙サイズ", 102400, vocab.size)
+        // 語彙は `scripts/assets/slim_refiner.py` が IME で読む語だけに剪定している
+        // （102400 → 49257）。ONNX の埋め込み行数もこの値に合わせて切り詰めてある。
+        assertEquals("TSV の行数 = 語彙サイズ", 49257, vocab.size)
         assertEquals("文頭 <s>", 1L, vocab.cls)
         assertEquals("文末 </s>", 2L, vocab.sep)
         assertEquals("パディング <pad>", 3L, vocab.pad)
@@ -124,7 +126,7 @@ class UnigramVocabTest {
         assertEquals("サロゲートペアを分割しない", 4, vocab.encode("🫠").size)
         assertArrayEquals(
             "前後の既知文字はそのまま",
-            longArrayOf(351L, 255L, 174L, 186L, 175L, 456L),
+            longArrayOf(323L, 255L, 174L, 186L, 175L, 379L),
             vocab.encode("a🫠b"),
         )
         assertArrayEquals(
@@ -138,7 +140,7 @@ class UnigramVocabTest {
     fun `文脈は末尾 32 トークンに切り詰める`() {
         val ids = vocab.encodeContext(LONG_CTX, 32)
         assertArrayEquals("encodeContext の期待値", LONG_CTX_GOLDEN, ids)
-        assertEquals(30, ids.size)
+        assertEquals(32, ids.size)
         assertTrue("切り詰めても末尾は文脈の末尾と一致する", ids.last() == vocab.encode(LONG_CTX).last())
     }
 

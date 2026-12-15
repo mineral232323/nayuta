@@ -107,6 +107,11 @@ cargo run -p nayuta-cli -- convert --text きょうはいいてんき
   [docs/ci-cd.md](docs/ci-cd.md)
 - **アセットの取得は `scripts/desktop/fetch_assets.py` に一本化**。sha256 の固定値は
   `scripts/android/fetch_assets.sh` と一致させる
+- **取得したアセットはその場で軽量化する**（`scripts/assets/slim_nv2b.py` /
+  `slim_refiner.py`、`fetch_assets.*` が自動で呼ぶ）。`.nv2b` の到達不能な意味テーブル行を
+  削り、Refiner の FP32 重みを FP16 化して語彙を剪定する。どちらも再学習なしで
+  変換結果はビット一致（FP16 化のみ数値誤差あり）。手で assets を差し替えたときは
+  同じスクリプトを通すこと。`NAYUTA_SLIM_ASSETS=0` で省略できる（CI の release では使わない）
 - **v2 Stage 1 のデコーダは `crates/nayuta-decoder`**。`jniLibs/arm64-v8a/libnayuta_decoder.so`
   はそのビルド成果物なので、Rust を変えたら `scripts/android/build-decoder.sh` で作り直して
   同じコミットに含める（ソースと .so がずれると端末の挙動だけが古いまま残る）

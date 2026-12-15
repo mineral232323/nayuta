@@ -26,13 +26,16 @@ from __future__ import annotations
 import argparse
 import gzip
 import hashlib
+import json
 import os
 import shutil
+import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
 import zipfile
+from collections.abc import Collection
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -119,13 +122,66 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def file_matches(path: Path, expected_sha256: str) -> bool:
-    """配置先に既に正しいファイルがあるか（sha256 未固定ならサイズだけで判定）。"""
+def file_matches(
+    path: Path, expected_sha256: str, also_ok: Collection[str] = ()
+) -> bool:
+    """配置先に既に正しいファイルがあるか（sha256 未固定ならサイズだけで判定）。
+
+    `also_ok` には「軽量化後の sha256」を渡す。取得直後に
+    `scripts/assets/slim_refiner.py` が ONNX と語彙を書き換えるため、
+    上流の sha256 とは一致しなくなる。`slim_assets.json` に残した値を
+    受け入れることで、毎回ダウンロードし直さずに済む。
+    """
     if not path.is_file():
         return False
     if not expected_sha256:
         return path.stat().st_size > 0
-    return sha256_file(path) == expected_sha256
+    actual = sha256_file(path)
+    return actual == expected_sha256 or actual in also_ok
+
+
+SLIM_STATE_NAME = "slim_assets.json"
+
+
+def load_slim_state(out: Path) -> dict[str, str]:
+    path = out / SLIM_STATE_NAME
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return {str(k): str(v) for k, v in data.items()} if isinstance(data, dict) else {}
+
+
+def save_slim_state(out: Path, state: dict[str, str]) -> None:
+    path = out / SLIM_STATE_NAME
+    write_atomic(path, json.dumps(state, indent=2, sort_keys=True).encode("utf-8"))
+
+
+def slim_assets(out: Path, rels: Collection[str]) -> dict[str, str]:
+    """`rels` の ONNX と語彙を軽量化し、軽量化後の sha256 を返す。"""
+    if os.environ.get("NAYUTA_SLIM_ASSETS", "1") != "1":
+        log("==> NAYUTA_SLIM_ASSETS=0: アセットの軽量化を省略します")
+        return {}
+    script = REPO_ROOT / "scripts" / "assets" / "slim_refiner.py"
+    onnx = out / "model/surface_refiner.onnx"
+    vocab = out / "model/unigram_vocab.tsv"
+    if "model/surface_refiner.onnx" not in rels or not onnx.is_file() or not vocab.is_file():
+        return {}
+    result = subprocess.run(
+        [sys.executable, str(script), "--onnx", str(onnx), "--vocab", str(vocab)],
+        check=False,
+    )
+    if result.returncode != 0:
+        raise FetchError(
+            "Refiner の軽量化に失敗しました"
+            "（python3 の onnx が必要です: pip install onnx）"
+        )
+    return {
+        "model/surface_refiner.onnx": sha256_file(onnx),
+        "model/unigram_vocab.tsv": sha256_file(vocab),
+    }
 
 
 def release_url(repo: str, tag: str, name: str) -> str:
@@ -140,7 +196,13 @@ def download_once(url: str, dest: Path) -> None:
             shutil.copyfileobj(response, handle, CHUNK)
 
 
-def fetch(url: str, dest: Path, expected_sha256: str = "", force: bool = False) -> None:
+def fetch(
+    url: str,
+    dest: Path,
+    expected_sha256: str = "",
+    force: bool = False,
+    slim_sha256: str = "",
+) -> None:
     """URL を `dest` に落とす。
 
     - 既に期待 sha256 と一致するファイルがあれば何もしない（再ダウンロードしない）
@@ -148,7 +210,7 @@ def fetch(url: str, dest: Path, expected_sha256: str = "", force: bool = False) 
     - 3 回までリトライする
     """
     dest.parent.mkdir(parents=True, exist_ok=True)
-    if not force and file_matches(dest, expected_sha256):
+    if not force and file_matches(dest, expected_sha256, {slim_sha256} - {""}):
         log(f"==> 取得済み: {dest}")
         return
 
@@ -186,7 +248,12 @@ def write_atomic(dest: Path, data: bytes) -> None:
 
 
 # ---------------------------------------------------------------------------
-# nayuta-assets からの取得
+# アセットの軽量化（再学習なし・Android と共通のスクリプト）
+#
+# `scripts/assets/slim_refiner.py` が Refiner の FP32 重みを FP16 化し、語彙を
+# 剪定する。上流の sha256 とは一致しなくなるので、軽量化後の sha256 を
+# `slim_assets.json` に残し、次回以降はそれも「正しいファイル」として扱う。
+#  無効化: NAYUTA_SLIM_ASSETS=0
 # ---------------------------------------------------------------------------
 
 # (リポジトリ, タグ, リリース上のファイル名, 配置先の相対パス, 期待 sha256)
@@ -327,7 +394,9 @@ def copy_local_android(out: Path, force: bool = False) -> list[tuple[str, str]]:
     return missing
 
 
-def verify_out(out: Path, skip_refiner: bool) -> list[Path]:
+def verify_out(
+    out: Path, skip_refiner: bool, slim_state: dict[str, str] | None = None
+) -> list[Path]:
     """最終状態を検証して、揃っているファイルを返す。"""
     required = [(rel, sha) for _repo, _tag, _name, rel, sha in ASSET_FILES]
     if not skip_refiner:
@@ -342,7 +411,8 @@ def verify_out(out: Path, skip_refiner: bool) -> list[Path]:
             problems.append(f"{rel}: ありません")
             continue
         actual = sha256_file(dest)
-        if expected_sha256 and actual != expected_sha256:
+        slim_sha = (slim_state or {}).get(rel, "")
+        if expected_sha256 and actual != expected_sha256 and actual != slim_sha:
             problems.append(f"{rel}: sha256 不一致 (expected {expected_sha256}, got {actual})")
             continue
         ok.append(dest)
@@ -386,6 +456,7 @@ def main(argv: list[str]) -> int:
     out: Path = args.out.expanduser().resolve()
     log(f"==> 出力先: {out}")
 
+    slim_state = load_slim_state(out)
     targets = list(ASSET_FILES)
     if not args.skip_refiner:
         targets += REFINER_FILES
@@ -394,7 +465,13 @@ def main(argv: list[str]) -> int:
 
     try:
         for repo, tag, name, rel, expected_sha256 in targets:
-            fetch(release_url(repo, tag, name), out / rel, expected_sha256, force=args.force)
+            fetch(
+                release_url(repo, tag, name),
+                out / rel,
+                expected_sha256,
+                force=args.force,
+                slim_sha256=slim_state.get(rel, ""),
+            )
 
         # english.tsv / vocab.txt はローカルの Android assets を優先し、
         # 無い場合だけベースリリース APK から抜き出す。
@@ -411,7 +488,13 @@ def main(argv: list[str]) -> int:
             log("==> ローカルに Android assets が無いためベースリリース APK を使います")
             extract_from_apk(find_base_apk(), out, needs, force=args.force)
 
-        files = verify_out(out, args.skip_refiner)
+        files = verify_out(out, args.skip_refiner, slim_state)
+        if not args.skip_refiner:
+            slim_state.update(
+                slim_assets(out, [rel for _repo, _tag, _name, rel, _sha in REFINER_FILES])
+            )
+            if slim_state:
+                save_slim_state(out, slim_state)
     except FetchError as error:
         print(f"error: {error}", file=sys.stderr)
         return 1

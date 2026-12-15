@@ -75,6 +75,9 @@ jobs:
       - name: Clippy (all targets)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Install onnx (for asset slimming)
+        run: python3 -m pip install --quiet --disable-pip-version-check "onnx==1.23.2"
+
       - name: Fetch dictionary and model assets
         run: |
           set -euo pipefail

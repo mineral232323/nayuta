@@ -58,6 +58,12 @@ runs:
       shell: bash
       run: bash scripts/android/setup_sdk.sh
 
+    # 取得直後のアセット軽量化（scripts/assets/slim_refiner.py）は onnx を使う。
+    # ビルド環境の python3 にだけ入れ、リポジトリの依存（uv）には触らない。
+    - name: Install onnx for asset slimming
+      shell: bash
+      run: python3 -m pip install --quiet --disable-pip-version-check "onnx==1.23.2"
+
     - name: Fetch model/dict assets from the latest release
       shell: bash
       env:
