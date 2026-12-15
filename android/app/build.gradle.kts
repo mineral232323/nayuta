@@ -134,7 +134,11 @@ android {
 
 dependencies {
     implementation(kotlin("stdlib"))
-    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.31.1")
+    // ONNX Runtime は arm64-v8a の本体 .so だけ最小ビルド（42 op）に差し替える。
+    // scripts/android/prepare_ort_aar.sh が Maven の AAR から
+    // `jni/arm64-v8a/libonnxruntime.so` だけを抜いて libs/ に置いたものを使い、
+    // 差し替え後の .so は src/main/jniLibs/arm64-v8a/libonnxruntime.so にある。
+    implementation(files("libs/onnxruntime-android-slim.aar"))
 
     // 設定画面を Material Design で組むための依存。
     // IME 本体（キーボード描画）は framework + 自前 View のままで、こちらには依存しない。

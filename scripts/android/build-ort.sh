@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# ---------------------------------------------------------------------------
+# Nayuta — 使う op だけ入れた ONNX Runtime をビルドする（arm64-v8a）
+#
+# 既定の `onnxruntime-android` AAR は画像・音声・学習系まで含む全 op 版で、
+# arm64 の `libonnxruntime.so` が約 34 MB ある。Nayuta が実際に使うのは
+# `assets/model` の ONNX 2 本に現れる 42 op だけなので、その設定で
+# minimal build すると約 6.6 MB になる（APK で -27.6 MB）。
+#
+#   bash scripts/android/build-ort.sh                 # ビルドして jniLibs へコピー
+#   bash scripts/android/build-ort.sh --no-copy       # ビルドだけ
+#
+# 前提: cmake / ninja / protoc、NDK（.android-sdk/ndk）、python3（*.venv* 優先）。
+# ONNX Runtime のソースは .cache/ort/onnxruntime に clone する（初回のみ）。
+#
+# 生成物は `android/app/src/main/jniLibs/arm64-v8a/libonnxruntime.so` で、
+# `libnayuta_decoder.so` と同じく追跡対象（ビルド済み .so をコミットする方針）。
+# AAR 側の .so は scripts/android/prepare_ort_aar.sh が取り除く。
+# ---------------------------------------------------------------------------
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+ORT_VERSION="${NAYUTA_ORT_VERSION:-1.31.1}"
+CACHE_DIR="$REPO_ROOT/.cache/ort"
+ORT_SRC="$CACHE_DIR/onnxruntime"
+BUILD_DIR="$CACHE_DIR/ort-build"
+NDK_DIR="$REPO_ROOT/.android-sdk/ndk"
+OUT_SO="$BUILD_DIR/MinSizeRel/libonnxruntime.so"
+DEST_SO="$REPO_ROOT/android/app/src/main/jniLibs/arm64-v8a/libonnxruntime.so"
+MODEL_DIR="$REPO_ROOT/android/app/src/main/assets/model"
+
+copy=1
+for arg in "$@"; do
+    case "$arg" in
+    --no-copy) copy=0 ;;
+    *)
+        echo "error: 不明な引数 $arg" >&2
+        exit 2
+        ;;
+    esac
+done
+
+ndk="$(ls -d "$NDK_DIR"/* 2>/dev/null | sort -V | tail -1)"
+if [[ -z "$ndk" ]]; then
+    echo "error: NDK が見つかりません（$NDK_DIR）" >&2
+    exit 1
+fi
+if [[ ! -d "$MODEL_DIR" ]]; then
+    echo "error: $MODEL_DIR がありません。先に scripts/android/fetch_assets.sh。" >&2
+    exit 1
+fi
+
+# 使う op の一覧は同梱する ONNX から機械的に作る（op を足したら作り直す）。
+PY="$REPO_ROOT/.venv/bin/python"
+[[ -x "$PY" ]] || PY=python3
+if [[ ! -d "$ORT_SRC" ]]; then
+    echo "==> onnxruntime $ORT_VERSION を clone します"
+    mkdir -p "$CACHE_DIR"
+    git clone --depth 1 --branch "v$ORT_VERSION" --recursive \
+        https://github.com/microsoft/onnxruntime "$ORT_SRC"
+fi
+OP_CONFIG="$CACHE_DIR/ops-$ORT_VERSION.config"
+"$PY" "$ORT_SRC/tools/python/create_reduced_build_config.py" -f ONNX "$MODEL_DIR" "$OP_CONFIG"
+
+# `--use_nnapi` は AAR の `libonnxruntime4j_jni.so` が
+# `OrtSessionOptionsAppendExecutionProvider_Nnapi` を未定義参照しているため必須。
+rm -rf "$BUILD_DIR"
+cd "$ORT_SRC"
+"$PY" tools/ci_build/build.py \
+    --build_dir "$BUILD_DIR" \
+    --config MinSizeRel \
+    --android --android_abi arm64-v8a --android_api 26 \
+    --android_sdk_path "$REPO_ROOT/.android-sdk" \
+    --android_ndk_path "$ndk" \
+    --minimal_build extended \
+    --include_ops_by_config "$OP_CONFIG" \
+    --disable_contrib_ops --disable_ml_ops \
+    --use_nnapi \
+    --skip_tests --build_shared_lib \
+    --parallel "$(nproc)" \
+    --update --build
+
+if [[ ! -f "$OUT_SO" ]]; then
+    echo "error: $OUT_SO が生成されていません" >&2
+    exit 1
+fi
+echo "==> ビルド結果: $(stat -c %s "$OUT_SO" 2>/dev/null || stat -f %z "$OUT_SO") bytes"
+
+if [[ $copy -eq 1 ]]; then
+    mkdir -p "$(dirname "$DEST_SO")"
+    cp "$OUT_SO" "$DEST_SO"
+    echo "==> $DEST_SO へコピーしました"
+fi

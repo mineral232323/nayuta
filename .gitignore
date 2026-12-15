@@ -43,6 +43,9 @@ docs/images/
 # 配布物の出力先
 /dist/
 
+# ONNX Runtime の AAR（scripts/android/prepare_ort_aar.sh が生成する）
+/android/app/libs/
+
 # ネイティブライブラリ
 *.so
 *.so.*

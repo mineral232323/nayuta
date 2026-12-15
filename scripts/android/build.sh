@@ -88,6 +88,17 @@ if [[ ! -f "$V2_BUNDLE" && ! -f "$ASSET_DIR/model/scorer.onnx" ]]; then
     echo "warn: model/scorer.onnx がありません。BERT 再ランクなし（unigram のみ）でビルドします。" >&2
 fi
 
+# ---------------------------------------------------------------------------
+# ONNX Runtime は最小ビルドの .so を jniLibs に置き、Maven の AAR からは
+# 同じ名前の .so を抜いたものを libs/ に使う（無いと Gradle が落ちる）。
+# ---------------------------------------------------------------------------
+if [[ -f "$ANDROID_DIR/app/src/main/jniLibs/arm64-v8a/libonnxruntime.so" ]]; then
+    bash "$REPO_ROOT/scripts/android/prepare_ort_aar.sh"
+else
+    echo "warn: jniLibs に libonnxruntime.so がありません。" >&2
+    echo "      scripts/android/build-ort.sh で最小ビルドを作ってください。" >&2
+fi
+
 if [[ $# -eq 0 ]]; then
     set -- assembleDebug
 fi
