@@ -26,7 +26,14 @@ LIBS_DIR="$REPO_ROOT/android/app/libs"
 OUT_AAR="$LIBS_DIR/onnxruntime-android-slim.aar"
 STAMP="$LIBS_DIR/.onnxruntime-slim-$ORT_VERSION"
 SRC_AAR="$CACHE_DIR/onnxruntime-android-$ORT_VERSION.aar"
-SRC_URL="https://repo1.maven.org/maven2/com/microsoft/onnxruntime/onnxruntime-android/$ORT_VERSION/onnxruntime-android-$ORT_VERSION.aar"
+SRC_PATH="com/microsoft/onnxruntime/onnxruntime-android/$ORT_VERSION/onnxruntime-android-$ORT_VERSION.aar"
+# repo1.maven.org は GitHub ランナーから 404 を返すことがある（Robolectric の
+# 取得で実際に踏んでいる）ので、到達できるミラーを順に試す。
+SRC_MIRRORS=(
+    "https://maven-central.storage-download.googleapis.com/maven2"
+    "https://repo1.maven.org/maven2"
+    "https://repo.maven.apache.org/maven2"
+)
 CUSTOM_SO="$REPO_ROOT/android/app/src/main/jniLibs/arm64-v8a/libonnxruntime.so"
 
 force=0
@@ -53,8 +60,19 @@ fi
 mkdir -p "$CACHE_DIR" "$LIBS_DIR"
 if [[ ! -f "$SRC_AAR" ]]; then
     echo "==> onnxruntime-android $ORT_VERSION の AAR を取得します"
-    curl -sSL --fail -o "$SRC_AAR.tmp" "$SRC_URL"
-    mv "$SRC_AAR.tmp" "$SRC_AAR"
+    for base in "${SRC_MIRRORS[@]}"; do
+        if curl -fsSL --retry 2 --retry-delay 3 --retry-all-errors --max-time 300 \
+            -o "$SRC_AAR.tmp" "$base/$SRC_PATH"; then
+            mv "$SRC_AAR.tmp" "$SRC_AAR"
+            break
+        fi
+        rm -f "$SRC_AAR.tmp"
+        echo "warn: 取得できませんでした: $base" >&2
+    done
+    if [[ ! -f "$SRC_AAR" ]]; then
+        echo "error: onnxruntime-android $ORT_VERSION の AAR を取得できませんでした" >&2
+        exit 1
+    fi
 fi
 
 work="$(mktemp -d)"
