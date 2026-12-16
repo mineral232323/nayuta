@@ -2,6 +2,7 @@
 
 use std::ffi::{c_char, CStr};
 use std::slice;
+use std::sync::OnceLock;
 
 use crate::bundle::{Bundle, Table};
 use crate::colloc::{collocation_key, SparseCollocation};
@@ -13,6 +14,7 @@ use crate::index::RustReadingIndex;
 use crate::simd::{active_simd_kind, dot_i8, quantize_row_i8, score_candidates_i8_batch};
 
 #[repr(C)]
+#[derive(Default)]
 pub struct CDecodeParams {
     pub beam_size: u32,
     pub max_reading_len: u32,
@@ -552,6 +554,7 @@ pub unsafe extern "C" fn nayuta_engine_create(
         collocation,
         homophone_residual: None,
         simd: active_simd_kind(),
+        left_context_surfaces: OnceLock::new(),
     };
     Box::into_raw(Box::new(engine))
 }
@@ -1401,6 +1404,25 @@ pub fn cdparams_to_profile(params: &CDecodeParams) -> Vec<f64> {
         params.katakana_prob_threshold,
         params.katakana_prob_bonus,
     ]
+}
+
+/// バンドルの `decode_profile` セクションを `f64` の並びとして読み出す。
+///
+/// セクションが無い、または 8 バイト境界が崩れている場合は空ベクタを返す
+/// （呼び出し側は [`DecoderParams::default`] へ落ちる）。
+pub fn profile_from_bundle(bundle: &Bundle) -> Vec<f64> {
+    let Ok(bytes) = bundle.raw_section("decode_profile") else {
+        return Vec::new();
+    };
+    if bytes.len() % 8 != 0 {
+        return Vec::new();
+    }
+    bytes
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|chunk| f64::from_le_bytes(*chunk))
+        .collect()
 }
 
 /// `NV2B` バンドルを開いてゼロコピーエンジンを作る。
