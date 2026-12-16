@@ -16,6 +16,9 @@
       ambiguous_focus: true,
       live_ambiguous_candidates: false,
       auto_user_dict: true,
+      user_dict_prefer_top: true,
+      english_prediction: true,
+      theme: "system",
       english_conversion: true,
       surface_refiner: true,
       auto_update_check: true,
@@ -31,6 +34,10 @@
     update_busy: false,
     user_dict: [],
     english_words: "",
+    /** `SettingsCatalog::categories(Platform::Desktop)`。文言の正はここ。 */
+    catalog: [],
+    /** 品詞の選択肢（`value` はコマンド引数、`id` は TSV、`label` は画面表示）。 */
+    pos_options: [],
   };
 
   let saveTimer = null;
@@ -49,6 +56,110 @@
     toastTimer = setTimeout(() => {
       el.hidden = true;
     }, 2400);
+  }
+
+  // ---- Settings catalog ---------------------------------------------------
+
+  function catalogCategory(id) {
+    return (state.catalog || []).find((category) => category.id === id) || null;
+  }
+
+  function catalogItem(id) {
+    for (const category of state.catalog || []) {
+      for (const item of category.items || []) {
+        if (item.id === id) return item;
+      }
+    }
+    return null;
+  }
+
+  /** `SettingControl::Choice { options }` の選択肢（serde の外部タグ形式）。 */
+  function choiceOptions(item) {
+    const control = item && item.control;
+    if (!control || typeof control !== "object") return [];
+    const choice = control.Choice;
+    return choice && Array.isArray(choice.options) ? choice.options : [];
+  }
+
+  function posOptions() {
+    return Array.isArray(state.pos_options) ? state.pos_options : [];
+  }
+
+  /**
+   * `SettingsCatalog`（Desktop スコープ）の文言を DOM へ流し込む。
+   *
+   * `data-catalog-title="<項目 ID>"` はタイトル、`data-catalog-desc` は説明文、
+   * `data-catalog-category-title` / `data-catalog-category-desc` はカテゴリ名と説明を置き換える。
+   * 手書きの HTML は JS が読めないときのフォールバックとして残す。
+   */
+  function applyCatalog() {
+    for (const el of document.querySelectorAll("[data-catalog-title]")) {
+      const item = catalogItem(el.dataset.catalogTitle);
+      if (item && item.title) el.textContent = item.title;
+    }
+    for (const el of document.querySelectorAll("[data-catalog-desc]")) {
+      const item = catalogItem(el.dataset.catalogDesc);
+      if (item && item.description) el.textContent = item.description;
+    }
+    for (const el of document.querySelectorAll("[data-catalog-category-title]")) {
+      const category = catalogCategory(el.dataset.catalogCategoryTitle);
+      if (category && category.title) el.textContent = category.title;
+    }
+    for (const el of document.querySelectorAll("[data-catalog-category-desc]")) {
+      const category = catalogCategory(el.dataset.catalogCategoryDesc);
+      if (category && category.description) el.textContent = category.description;
+    }
+    renderThemeOptions();
+    renderPosOptions();
+  }
+
+  // ---- Theme --------------------------------------------------------------
+
+  /**
+   * `config.theme` を `<html data-theme>` へ反映する。
+   *
+   * `system` のときは `data-theme="system"` のままにし、明暗の決定は CSS の
+   * `prefers-color-scheme` に任せる（OS 側の切り替えにも自動で追従する）。
+   */
+  function applyTheme(theme) {
+    const mode = theme === "light" || theme === "dark" ? theme : "system";
+    document.documentElement.dataset.theme = mode;
+  }
+
+  /** テーマの選択肢をカタログ（`theme` 項目）から組み立てる。 */
+  function renderThemeOptions() {
+    const select = $("opt-theme");
+    const options = choiceOptions(catalogItem("theme"));
+    if (options.length === 0) return;
+    const previous = select.value || state.config.theme || "system";
+    select.replaceChildren();
+    for (const option of options) {
+      const el = document.createElement("option");
+      el.value = option.value;
+      el.textContent = option.label;
+      select.appendChild(el);
+    }
+    select.value = options.some((option) => option.value === previous)
+      ? previous
+      : options[0].value;
+  }
+
+  /** 品詞ドロップダウンをカタログ（`user_dict_pos` 項目）と同じ並びで組み立てる。 */
+  function renderPosOptions() {
+    const select = $("dict-pos");
+    const options = posOptions();
+    if (options.length === 0) return;
+    const previous = select.value || "noun";
+    select.replaceChildren();
+    for (const option of options) {
+      const el = document.createElement("option");
+      el.value = option.value;
+      el.textContent = option.label;
+      select.appendChild(el);
+    }
+    select.value = options.some((option) => option.value === previous)
+      ? previous
+      : options[0].value;
   }
 
   function statusJapanese(raw) {
@@ -426,10 +537,16 @@
     $("opt-english-conversion").checked = c.english_conversion !== false;
     $("opt-surface-refiner").checked = c.surface_refiner !== false;
     $("opt-auto-user-dict").checked = c.auto_user_dict !== false;
+    $("opt-user-dict-prefer-top").checked = c.user_dict_prefer_top !== false;
     $("opt-online-learning").checked = !!c.online_learning;
     $("opt-intra-threads").value = c.intra_threads;
     $("btn-restart-for-threads").hidden =
       !state.daemon_connected || c.intra_threads === state.initial_intra_threads;
+
+    $("opt-english-prediction").checked = c.english_prediction !== false;
+
+    $("opt-theme").value = c.theme || "system";
+    applyTheme(c.theme);
 
     $("opt-shift-latin").checked = !!c.shift_latin;
     document.querySelectorAll('input[name="auto_english"]').forEach((radio) => {
@@ -531,7 +648,7 @@
     if (filtered.length === 0) {
       const tr = document.createElement("tr");
       const td = document.createElement("td");
-      td.colSpan = 3;
+      td.colSpan = 4;
       td.className = "empty-cell";
       td.textContent = query
         ? "一致する単語がありません"
@@ -552,6 +669,19 @@
       tdSurface.textContent = entry.surface;
       tr.appendChild(tdSurface);
 
+      const tdPos = document.createElement("td");
+      tdPos.className = "col-pos";
+      const badge = document.createElement("button");
+      badge.type = "button";
+      badge.className = "pos-badge";
+      badge.dataset.pos = entry.pos_id || entry.pos || "noun";
+      badge.textContent = posLabel(entry);
+      badge.title = "押すと品詞を切り替えます";
+      badge.setAttribute("aria-label", `${entry.surface} の品詞: ${posLabel(entry)}（押すと切り替え）`);
+      badge.addEventListener("click", () => cycleDictPos(entry));
+      tdPos.appendChild(badge);
+      tr.appendChild(tdPos);
+
       const tdAction = document.createElement("td");
       tdAction.className = "col-action";
       const btn = document.createElement("button");
@@ -563,6 +693,43 @@
       tr.appendChild(tdAction);
 
       tbody.appendChild(tr);
+    }
+  }
+
+  /** 一覧に出す品詞ラベル。デーモンが古くて `pos_label` が無い場合の保険付き。 */
+  function posLabel(entry) {
+    if (entry.pos_label) return entry.pos_label;
+    const known = posOptions().find(
+      (option) => option.value === entry.pos || option.id === entry.pos_id
+    );
+    return known ? known.label : "名詞";
+  }
+
+  /** バッジを押したときに切り替える次の品詞（`value`）。 */
+  function nextPosValue(entry) {
+    const options = posOptions();
+    if (options.length === 0) return null;
+    const index = options.findIndex(
+      (option) => option.value === entry.pos || option.id === entry.pos_id
+    );
+    const next = options[(index + 1) % options.length];
+    return next ? next.value : null;
+  }
+
+  async function cycleDictPos(entry) {
+    const next = nextPosValue(entry);
+    if (!next) return;
+    try {
+      state.user_dict = await invoke("user_dict_set_pos", {
+        reading: entry.reading,
+        surface: entry.surface,
+        pos: next,
+      });
+      renderDict();
+      const known = posOptions().find((option) => option.value === next);
+      showToast(`「${entry.surface}」の品詞を${known ? known.label : next}にしました`);
+    } catch (err) {
+      showToast(`品詞の変更エラー: ${err}`, true);
     }
   }
 
@@ -578,6 +745,7 @@
         initial_intra_threads: data.config.intra_threads,
       };
       $("english-words-editor").value = data.english_words || "";
+      applyCatalog();
       renderStatus();
       renderConfig();
       renderKeymap();
@@ -680,6 +848,17 @@
 
   $("opt-auto-user-dict").addEventListener("change", (e) => {
     state.config.auto_user_dict = e.target.checked;
+    scheduleSave(true);
+  });
+
+  $("opt-user-dict-prefer-top").addEventListener("change", (e) => {
+    state.config.user_dict_prefer_top = e.target.checked;
+    scheduleSave(true);
+  });
+
+  $("opt-theme").addEventListener("change", (e) => {
+    state.config.theme = e.target.value;
+    applyTheme(state.config.theme);
     scheduleSave(true);
   });
 
@@ -959,6 +1138,11 @@
   });
 
   // English input controls
+  $("opt-english-prediction").addEventListener("change", (e) => {
+    state.config.english_prediction = e.target.checked;
+    scheduleSave(true);
+  });
+
   $("opt-shift-latin").addEventListener("change", (e) => {
     state.config.shift_latin = e.target.checked;
     scheduleSave(true);
@@ -1048,9 +1232,10 @@
     e.preventDefault();
     const reading = $("dict-reading").value.trim();
     const surface = $("dict-surface").value.trim();
+    const pos = $("dict-pos").value || "noun";
     if (!reading || !surface) return;
     try {
-      state.user_dict = await invoke("user_dict_add", { reading, surface });
+      state.user_dict = await invoke("user_dict_add", { reading, surface, pos });
       if (state.status) {
         state.status.user_dict_entries = state.user_dict.length;
       }
@@ -1059,7 +1244,8 @@
       $("dict-reading").focus();
       renderDict();
       renderStatus();
-      showToast(`「${reading} → ${surface}」を登録しました`);
+      const known = posOptions().find((option) => option.value === pos);
+      showToast(`「${reading} → ${surface}」を${known ? known.label : "名詞"}として登録しました`);
     } catch (err) {
       showToast(`登録エラー: ${err}`, true);
     }
