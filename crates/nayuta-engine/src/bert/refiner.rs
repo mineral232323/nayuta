@@ -4,7 +4,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
-use ort::session::builder::GraphOptimizationLevel;
+use ort::session::builder::{GraphOptimizationLevel, SessionBuilder};
 use ort::session::{OutputSelector, RunOptions, Session, SessionInputValue};
 use ort::value::Tensor;
 
@@ -567,12 +567,18 @@ impl fmt::Debug for SurfaceRefiner {
 
 impl SurfaceRefiner {
     /// Loads `model/surface_refiner.onnx`, returning `None` when the asset is absent.
+    ///
+    /// `char_vocab` はモデルが `vocab_type = "char"` を宣言したときだけ必要で、
+    /// `vocab_type = "subword"` のモデルは `model/unigram_vocab.tsv` を読むため
+    /// `model/vocab.txt` は不要。
     pub fn load_or_none(
         model_path: impl AsRef<Path>,
-        vocab: CharVocab,
+        char_vocab: Option<CharVocab>,
         intra_threads: Option<usize>,
     ) -> Option<Self> {
-        Self::load(model_path, vocab, intra_threads).ok().flatten()
+        Self::load(model_path, char_vocab, intra_threads)
+            .ok()
+            .flatten()
     }
 
     /// Loads the refiner, failing when the asset is corrupt or the session cannot be created.
@@ -582,19 +588,19 @@ impl SurfaceRefiner {
     /// `intra_threads` caps the ONNX Runtime intra-op thread pool; `None` uses the shared default.
     pub fn load(
         model_path: impl AsRef<Path>,
-        vocab: CharVocab,
+        char_vocab: Option<CharVocab>,
         intra_threads: Option<usize>,
     ) -> Result<Option<Self>> {
         let model = model_path.as_ref().to_path_buf();
         let unigram_path = model.with_file_name("unigram_vocab.tsv");
-        Self::load_with_unigram(model, unigram_path, vocab, intra_threads)
+        Self::load_with_unigram(model, unigram_path, char_vocab, intra_threads)
     }
 
     /// Loads the refiner with an explicit `unigram_vocab.tsv` path for `vocab_type = "subword"`.
     pub fn load_with_unigram(
         model_path: impl AsRef<Path>,
         unigram_path: impl AsRef<Path>,
-        char_vocab: CharVocab,
+        char_vocab: Option<CharVocab>,
         intra_threads: Option<usize>,
     ) -> Result<Option<Self>> {
         let model = model_path.as_ref().to_path_buf();
@@ -605,6 +611,37 @@ impl SurfaceRefiner {
             );
             return Ok(None);
         }
+        let mut builder = Self::builder(intra_threads)?;
+        let session = builder
+            .commit_from_file(&model)
+            .map_err(|e| ort_error("failed to open surface_refiner.onnx", e))?;
+        Self::assemble(session, model, unigram_path.as_ref(), char_vocab)
+    }
+
+    /// 生の ONNX バイト列から読み込む（Android の `mmap` スライス経路）。
+    ///
+    /// `model_path` はモデルの同一性（ログ・`unigram_vocab.tsv` の探索先）にだけ使い、
+    /// バイト列そのものはメモリから直接セッションへ渡す。 空のバイト列は `Ok(None)`。
+    pub fn from_bytes(
+        bytes: &[u8],
+        model_path: impl AsRef<Path>,
+        char_vocab: Option<CharVocab>,
+        intra_threads: Option<usize>,
+    ) -> Result<Option<Self>> {
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        let model = model_path.as_ref().to_path_buf();
+        let unigram_path = model.with_file_name("unigram_vocab.tsv");
+        let mut builder = Self::builder(intra_threads)?;
+        let session = builder
+            .commit_from_memory(bytes)
+            .map_err(|e| ort_error("failed to open surface_refiner.onnx from memory", e))?;
+        Self::assemble(session, model, &unigram_path, char_vocab)
+    }
+
+    /// ONNX セッションのビルダ（スレッド数・最適化レベルは全読み込み経路で共通）。
+    fn builder(intra_threads: Option<usize>) -> Result<SessionBuilder> {
         let env = environment().ok_or_else(|| {
             EngineError::OrtUnavailable("ONNX Runtime library could not be loaded".to_string())
         })?;
@@ -615,13 +652,18 @@ impl SurfaceRefiner {
         let builder = builder
             .with_inter_threads(1)
             .map_err(|e| ort_error("with_inter_threads", e))?;
-        let mut builder = builder
+        builder
             .with_optimization_level(GraphOptimizationLevel::Level3)
-            .map_err(|e| ort_error("with_optimization_level", e))?;
-        let session = builder
-            .commit_from_file(&model)
-            .map_err(|e| ort_error("failed to open surface_refiner.onnx", e))?;
+            .map_err(|e| ort_error("with_optimization_level", e))
+    }
 
+    /// メタデータを読み、語彙と動作点を確定させて [`SurfaceRefiner`] を組み立てる。
+    fn assemble(
+        session: Session,
+        model: PathBuf,
+        unigram_path: &Path,
+        char_vocab: Option<CharVocab>,
+    ) -> Result<Option<Self>> {
         let (
             gamma_cand,
             max_ctx,
@@ -705,7 +747,6 @@ impl SurfaceRefiner {
         };
 
         let vocab = if vocab_type == VOCAB_TYPE_SUBWORD {
-            let unigram_path = unigram_path.as_ref();
             if !unigram_path.exists() {
                 return Err(EngineError::AssetMissing(unigram_path.to_path_buf()));
             }
@@ -718,7 +759,16 @@ impl SurfaceRefiner {
                 unk_id.unwrap_or(unigram.unk()),
             ))
         } else {
-            RefinerVocab::Char(char_vocab)
+            // 文字語彙のモデルだけが `model/vocab.txt` を要求する。
+            match char_vocab {
+                Some(char_vocab) => RefinerVocab::Char(char_vocab),
+                None => {
+                    return Err(EngineError::Inference(
+                        "vocab_type = \"char\" の surface_refiner.onnx には model/vocab.txt が必要です"
+                            .to_string(),
+                    ))
+                }
+            }
         };
 
         tracing::info!(

@@ -1,28 +1,26 @@
 //! # nayuta-engine
 //!
-//! Desktop port of the Nayuta (v0.2.17) kana-kanji conversion engine.
+//! Nayuta の v2 Hybrid 変換エンジン（`docs/rust-unification.md` §5.1）。
 //!
-//! Pipeline, matching `docs/ENGINE_SPEC.md`:
+//! パイプライン:
 //!
-//! 1. [`Dictionary`] memory-maps `dict/lexicon.ndict` (`NDX2`) and builds the word lattice
-//!    ([`lattice::build_lattice`]).
-//! 2. [`BigramLM`] guides a beam search ([`lattice::nbest`]) over that lattice.
-//! 3. [`BertScorer`] scores the spans of the surviving hypotheses
-//!    ([`lattice::rerank_scored`]).
-//! 4. [`SurfaceRefiner`] optionally repairs the winning surface sentence.
-//! 5. [`OnlineLearner`] updates a thin layer on the frozen scorer when the user confirms.
+//! 1. Stage 1 デコーダ [`nayuta_decoder`]（`dict/nayuta_v2_p6.nv2b` を `mmap`）。
+//!    確定済み左文脈は `encode_left_context` で `.nv2b` の表層テーブルから逆引きする。
+//! 2. [`BoundaryKatakanaModel`]（`model/boundary_katakana.onnx`）で境界・カタカナ確率を予測。
+//! 3. Stage 1 の n-best（最大 4 本）を取り、カスケード条件を満たしたときだけ
+//!    [`SurfaceRefiner`] の Phase C 経路比較を走らせる。
+//! 4. 文節候補は [品詞付きユーザー辞書](UserDictionary) → 英語 → Stage 1 候補 →
+//!    カタカナ → 複合数詞 → ひらがな読み、の順に組み立て、末尾の予約枠を必ず確保する。
+//! 5. 手動選択は [`ChoiceLearner`]（`choice_learner.json`）へ記録し、次回の候補順へ
+//!    有界ボーナスとして反映する。
 //!
-//! [`NayutaEngine`] wires those pieces together and implements [`Converter`]. Every ONNX
-//! dependency is optional: without ONNX Runtime or the models the engine keeps working with
-//! dictionary + bigram costs only.
+//! 旧 v1 の `lexicon.ndict` / `bigram.bin` / `scorer.onnx` は読み込まない。 ONNX 依存は
+//! すべて任意で、モデルが無ければ Stage 1 単体で動く。
 
 #![deny(missing_debug_implementations)]
 
 mod assets;
 mod bert;
-mod bigram;
-mod bytes;
-mod dictionary;
 mod engine;
 mod english;
 mod english_words;
@@ -33,34 +31,37 @@ mod unigram_vocab;
 mod user_dict;
 mod vocab;
 
-pub use assets::{resolve_assets_dir, resolve_data_dir, ASSETS_ENV, DATA_ENV};
-pub use bert::{
-    collate_refiner_batch, encode_refiner_input, encode_refiner_input_full,
-    encode_refiner_input_with_vocab, BertScorer, CollatedRefinerBatch, EncodedRefinerInput,
-    OnlineLearner, OnlineLearnerState, PhiResult, RefinerInputOptions, RefinerOutput,
-    RefinerPathRequest, RefinerVocab, SpanRequest, SurfaceRefiner, DEFAULT_INTRA_THREADS,
-    MAX_CANDIDATES as BERT_MAX_CANDIDATES, MAX_CTX as BERT_MAX_CTX, MAX_READ as BERT_MAX_READ,
-    MAX_SURF as BERT_MAX_SURF, VOCAB_TYPE_CHAR, VOCAB_TYPE_SUBWORD,
+pub use assets::{
+    find_bundle, resolve_assets_dir, resolve_data_dir, ASSETS_ENV, BUNDLE_NAMES, DATA_ENV,
 };
-pub use bigram::{BigramLM, BIGRAM_MAGIC};
-pub use dictionary::{Dictionary, NDICT_HEADER, NDICT_MAGIC, NDICT_VERSION, UNKNOWN_COST};
+pub use bert::{
+    collate_refiner_batch, encode_chars, encode_refiner_input, encode_refiner_input_full,
+    encode_refiner_input_with_vocab, parse_vocab, BoundaryKatakanaModel, BoundaryPrediction,
+    ChoiceEntry, ChoiceLearner, ChoiceLearnerState, CollatedRefinerBatch, EncodedRefinerInput,
+    RefinerInputOptions, RefinerOutput, RefinerPathRequest, RefinerVocab, SurfaceRefiner,
+    BONUS_MAX, BONUS_PER_CHOICE, BOUNDARY_ASSET, DEFAULT_INTRA_THREADS, DEFAULT_PAD_ID,
+    DEFAULT_UNK_ID, MAX_ENTRIES, STATE_KIND, STATE_VERSION, VOCAB_TYPE_CHAR, VOCAB_TYPE_SUBWORD,
+};
 pub use engine::{open_engine, Converter, EngineConfig, NayutaEngine, Segment};
 pub use english::EnglishLexicon;
 pub use english_words::EnglishWordList;
 pub use error::{EngineError, Result};
 pub use lattice::{
-    apply_surface_refiner, build_lattice, build_refiner_span_candidates, build_segment_candidates,
-    build_span_surfaces, compute_span_local_scores, evaluate_segment_ambiguity, hira2kata,
-    initial_segment_index, log_softmax, nbest, next_segment_index, rerank, rerank_scored,
-    sort_candidates_by_cost, trim_beam, Arc, ArcCandidate, BigramCost, CandidateSource,
-    DictionarySource, Hyp, Lattice, LogProbMap, RefinerApplyResult, SpanCandidates, AMBIGUITY_MARGIN,
-    BEAM, BETA, GEN_DELTA, KEY_STRIDE, MAX_CANDIDATES, MAX_SPAN_LEN, MAX_SUGGESTIONS,
-    REFINER_AMBIGUITY_ERR_THRESHOLD, REFINER_DEFAULT_LOGP, REFINER_TAU_ERR_APPLY, REFINER_TAU_MARGIN,
-    USER_COST, WANT, WORST_LOGPROB,
+    build_segment_candidates, evaluate_segment_ambiguity, fuse_path_score, hira2kata,
+    initial_segment_index, log_sigmoid, next_segment_index, AmbiguityMode, Arc, ArcCandidate,
+    SegmentCandidateInput, AMBIGUOUS_ERR_PROB, AMBIGUITY_COST_MARGIN, CANDIDATES_FOR_READING,
+    CANDIDATES_PER_SPAN, CASCADE_MARGIN, MAX_CANDIDATES, MAX_PATHS, MAX_SUGGESTIONS,
+    PATH_COST_DIV, RESERVED_TAIL_SLOTS,
 };
 pub use unigram_vocab::UnigramVocab;
 pub use user_dict::UserDictionary;
 pub use vocab::CharVocab;
 
-/// Crate version, reported by the CLI.
+/// 品詞付きユーザー辞書の型（`nayuta-proto` を直接依存させないための再エクスポート）。
+pub use nayuta_proto::{UserDictEntry, UserPos};
+
+/// IME の候補ウィンドウに出す文節候補の上限（旧 v1 の `BERT_MAX_CANDIDATES` 互換）。
+pub const BERT_MAX_CANDIDATES: usize = lattice::MAX_CANDIDATES;
+
+/// クレートバージョン（CLI が表示する）。
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

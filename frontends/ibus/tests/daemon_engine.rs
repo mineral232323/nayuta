@@ -26,12 +26,22 @@ fn assets_dir() -> Option<PathBuf> {
     if let Some(manifest) = std::env::var_os("CARGO_MANIFEST_DIR") {
         candidates.push(Path::new(&manifest).join("../../assets"));
     }
-    for relative in ["assets", "../../assets", "../../../assets"] {
+    for relative in [
+        "assets",
+        "../../assets",
+        "../../../assets",
+        "android/app/src/main/assets",
+        "../../android/app/src/main/assets",
+    ] {
         candidates.push(PathBuf::from(relative));
     }
     candidates
         .into_iter()
-        .find(|dir| dir.join("dict/lexicon.ndict").is_file())
+        .find(|dir| {
+            ["nayuta_v2_p6.nv2b", "nayuta.nv2b"]
+                .iter()
+                .any(|name| dir.join("dict").join(name).is_file())
+        })
 }
 
 /// Path of the `nayuta-daemon` binary built next to the test binaries.

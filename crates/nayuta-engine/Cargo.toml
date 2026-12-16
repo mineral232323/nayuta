@@ -3,10 +3,11 @@ name = "nayuta-engine"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Nayuta conversion engine: .ndict mmap dictionary, bigram beam search, ONNX rerankers, online learning"
+description = "Nayuta v2 Hybrid conversion engine: nv2b Stage 1 + ONNX boundary/katakana + surface refiner, POS-aware user dictionary, English predictor"
 
 [dependencies]
-memmap2.workspace = true
+nayuta_decoder = { path = "../nayuta-decoder" }
+nayuta-proto = { path = "../nayuta-proto" }
 unicode-normalization.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -10,17 +10,40 @@ use nayuta_daemon::{DaemonConfig, DaemonError, DaemonHandle, DaemonServer};
 use nayuta_proto::keymap::{Action, Binding, Chord, KeyName, Keymap};
 use nayuta_proto::{EngineStatus, KeyCode, KeyEvent, Request, Response};
 
+/// v2 Stage 1 バンドルのファイル名（優先順）。
+const BUNDLE_NAMES: [&str; 2] = ["nayuta_v2_p6.nv2b", "nayuta.nv2b"];
+
+/// v2 アセット一式（`dict/*.nv2b`）を含むディレクトリを探す。
 fn assets_dir() -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Some(dir) = std::env::var_os("NAYUTA_ASSETS_DIR") {
-        candidates.push(PathBuf::from(dir));
+        let dir = PathBuf::from(dir);
+        candidates.push(dir.clone());
+        if let Ok(cwd) = std::env::current_dir() {
+            candidates.push(cwd.join(&dir));
+            candidates.push(cwd.join("..").join(&dir));
+        }
     }
-    for relative in ["assets", "../assets", "../../assets"] {
+    for relative in [
+        "assets",
+        "../assets",
+        "../../assets",
+        "android/app/src/main/assets",
+        "../../android/app/src/main/assets",
+    ] {
         candidates.push(PathBuf::from(relative));
     }
-    candidates
-        .into_iter()
-        .find(|dir| dir.join("dict/lexicon.ndict").is_file())
+    if let Some(manifest) = std::env::var_os("CARGO_MANIFEST_DIR") {
+        let manifest = PathBuf::from(manifest);
+        for relative in ["../../assets", "../../android/app/src/main/assets"] {
+            candidates.push(manifest.join(relative));
+        }
+    }
+    candidates.into_iter().find(|dir| {
+        BUNDLE_NAMES
+            .iter()
+            .any(|name| dir.join("dict").join(name).is_file())
+    })
 }
 
 struct Fixture {
@@ -161,18 +184,17 @@ fn real_conversion_live_converts_and_commits_over_the_socket() {
     assert_eq!(update.commit_text.as_deref(), Some(converted.as_str()));
     assert!(update.preedit.is_empty());
 
+    // v2 の確定履歴学習（`ChoiceLearner`）は常に利用可能で、上の `online_learning = true`
+    // により確定が学習される（旧 v1 の `scorer.onnx` / `phi` は使わない）。
     let status = client.status().unwrap();
-    let supports_online = nayuta_engine::CharVocab::open(assets.join("model/vocab.txt"))
-        .ok()
-        .and_then(|v| {
-            nayuta_engine::BertScorer::load(assets.join("model/scorer.onnx"), v, Some(1)).ok()
-        })
-        .is_some_and(|s| s.supports_online_learning());
-    if supports_online {
-        assert!(status.online_updates > 0, "commit must feed the online learner");
-    } else {
-        assert_eq!(status.online_updates, 0);
-    }
+    assert!(
+        status.has_scorer,
+        "v2 asset ({assets:?}) should load a boundary/refiner model"
+    );
+    assert!(
+        status.online_updates > 0,
+        "commit must feed the choice learner"
+    );
 
     client.destroy_session(session).unwrap();
     handle.shutdown();
