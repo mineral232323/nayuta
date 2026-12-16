@@ -1,21 +1,25 @@
-//! ONNX Runtime glue: stage-1 scorer, stage-2 surface refiner, online learner.
+//! ONNX Runtime まわり: 境界・カタカナ予測、Stage 2 表記 Refiner、確定履歴学習。
 
+mod boundary;
 mod learner;
 mod refiner;
-mod scorer;
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-pub use learner::{OnlineLearner, OnlineLearnerState};
+pub use boundary::{
+    encode_chars, parse_vocab, BoundaryKatakanaModel, BoundaryPrediction, BOUNDARY_ASSET,
+    DEFAULT_PAD_ID, DEFAULT_UNK_ID,
+};
+pub use learner::{
+    ChoiceEntry, ChoiceLearner, ChoiceLearnerState, BONUS_MAX, BONUS_PER_CHOICE, MAX_ENTRIES,
+    STATE_KIND, STATE_VERSION,
+};
 pub use refiner::{
     collate_refiner_batch, encode_refiner_input, encode_refiner_input_full,
     encode_refiner_input_with_vocab, CollatedRefinerBatch, EncodedRefinerInput, RefinerInputOptions,
     RefinerOutput, RefinerPathRequest, RefinerVocab, SurfaceRefiner, VOCAB_TYPE_CHAR,
     VOCAB_TYPE_SUBWORD,
-};
-pub use scorer::{
-    BertScorer, PhiResult, SpanRequest, MAX_CANDIDATES, MAX_CTX, MAX_READ, MAX_SURF,
 };
 
 use ort::environment::{Environment, EnvironmentBuilder};
@@ -146,14 +150,6 @@ pub(crate) fn tail_chars(text: &str, max: usize) -> String {
         return text.to_string();
     }
     text.chars().skip(count - max).collect()
-}
-
-/// First `max` characters of `text`.
-pub(crate) fn head_chars(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        return text.to_string();
-    }
-    text.chars().take(max).collect()
 }
 
 #[cfg(test)]

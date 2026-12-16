@@ -58,12 +58,21 @@ fn assets_dir() -> Option<std::path::PathBuf> {
     if let Some(manifest) = std::env::var_os("CARGO_MANIFEST_DIR") {
         candidates.push(Path::new(&manifest).join("../../assets"));
     }
-    for relative in ["assets", "../../assets"] {
+    for relative in [
+        "assets",
+        "../../assets",
+        "android/app/src/main/assets",
+        "../../android/app/src/main/assets",
+    ] {
         candidates.push(std::path::PathBuf::from(relative));
     }
     candidates
         .into_iter()
-        .find(|dir| dir.join("dict/lexicon.ndict").is_file())
+        .find(|dir| {
+            ["nayuta_v2_p6.nv2b", "nayuta.nv2b"]
+                .iter()
+                .any(|name| dir.join("dict").join(name).is_file())
+        })
 }
 
 fn daemon_binary() -> std::path::PathBuf {
