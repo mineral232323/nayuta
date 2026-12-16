@@ -1,21 +1,23 @@
 //! # nayuta-daemon
 //!
-//! Resident conversion daemon: binds the local socket immediately, loads
-//! [`NayutaEngine`](nayuta_engine::NayutaEngine) in the background, then serves every
-//! `nayuta-proto` request from a thread per connection.
+//! 常駐変換デーモン。ローカルソケットを即座にバインドし、エンジンは
+//! [`nayuta_runtime::NayutaRuntime`] がバックグラウンドで読み込み、接続ごとのスレッドが
+//! `nayuta-proto` の [`Request`] を [`NayutaRuntime::handle_request`] へ渡すだけの薄い層。
 //!
-//! The library half ([`DaemonServer`], [`DaemonConfig`]) is what the `nayuta-daemon` binary runs
-//! and what integration tests drive in-process on a temporary socket.
+//! このクレートが持つのはソケット / 名前付きパイプの待受、Windows AppContainer ACL、
+//! PID ロック、シグナル待機だけ。エンジン・セッション・設定の状態はすべてランタイム側に
+//! あるため、Android JNI（インプロセス）と同じコードが動く。
+//!
+//! ライブラリ半分（[`DaemonServer`], [`DaemonConfig`]）は `nayuta-daemon` バイナリが実行する
+//! ものであり、統合テストが一時ソケット上でインプロセスに動かすものでもある。
 
 #![deny(missing_debug_implementations)]
 
-use std::collections::HashMap;
 use std::io;
 #[cfg(unix)]
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -23,22 +25,21 @@ use interprocess::local_socket::{
     prelude::*, ConnectOptions, Listener as LocalSocketListener, ListenerNonblockingMode,
     ListenerOptions, Stream as LocalSocketStream,
 };
-use nayuta_engine::{Converter, EngineConfig, NayutaEngine};
 #[cfg(unix)]
 use nayuta_proto::endpoint_parent_dir;
 use nayuta_proto::{
-    default_config_path, default_endpoint, read_frame, to_name, write_frame, EngineStatus,
-    NayutaConfig, Request, Response, SessionId, PROTOCOL_VERSION,
+    default_endpoint, read_frame, to_name, write_frame, EngineStatus, NayutaConfig, Request,
+    Response, PROTOCOL_VERSION,
 };
-use nayuta_session::{
-    auto_english_from_env, live_delay_from_env, AutoEnglishMode, NullConverter, Session,
-};
+use nayuta_runtime::{NayutaRuntime, RuntimeConfig};
+use nayuta_session::{auto_english_from_env, live_delay_from_env, AutoEnglishMode};
 
 pub mod config_store;
 mod signals;
 pub mod windows_acl;
 
 pub use config_store::{load_config_file, save_config_file};
+pub use nayuta_runtime::{RuntimeError, RuntimeStatus};
 pub use signals::{install_signal_handlers, reset_signal_flag, stop_requested};
 
 /// Live-conversion delay used when neither the CLI nor `NAYUTA_LIVE_CONVERSION_MS` sets one.
@@ -57,7 +58,7 @@ pub struct DaemonConfig {
     pub socket: String,
     /// Assets directory (`dict/`, `model/`); `None` auto-discovers.
     pub assets: Option<PathBuf>,
-    /// Data directory (`user_dict.tsv`, `online_learner.json`); `None` auto-discovers.
+    /// Data directory (`user_dict.tsv`, `choice_learner.json`); `None` auto-discovers.
     pub data: Option<PathBuf>,
     /// Live-conversion delay advertised to frontends (`0` disables the timer).
     pub live_ms: u32,
@@ -80,7 +81,7 @@ impl Default for DaemonConfig {
             live_ms: live_delay_from_env(),
             intra_threads: None,
             auto_english: auto_english_from_env(),
-            config_path: default_config_path(),
+            config_path: RuntimeConfig::default_config_path(),
             user_config: None,
         }
     }
@@ -114,6 +115,16 @@ impl DaemonConfig {
         }
         cfg.sanitized()
     }
+
+    /// ランタイムへ渡す初期化パラメータ。
+    fn runtime_config(&self) -> RuntimeConfig {
+        RuntimeConfig {
+            assets: self.assets.clone(),
+            data: self.data.clone(),
+            config_path: Some(self.config_path.clone()),
+            intra_threads: self.intra_threads,
+        }
+    }
 }
 
 /// Daemon failures.
@@ -133,460 +144,9 @@ pub enum DaemonError {
     AlreadyRunning(String),
 }
 
-fn status_code(status: EngineStatus) -> u8 {
-    match status {
-        EngineStatus::Loading => 0,
-        EngineStatus::Ready => 1,
-        EngineStatus::Degraded => 2,
-        EngineStatus::Failed => 3,
-    }
-}
-
-fn status_from_code(code: u8) -> EngineStatus {
-    match code {
-        1 => EngineStatus::Ready,
-        2 => EngineStatus::Degraded,
-        3 => EngineStatus::Failed,
-        _ => EngineStatus::Loading,
-    }
-}
-
-/// State shared by the accept loop and every connection thread.
-#[derive(Debug)]
-struct Shared {
-    engine: RwLock<Option<Arc<NayutaEngine>>>,
-    status: AtomicU8,
-    sessions: Mutex<HashMap<SessionId, Arc<Mutex<Session>>>>,
-    next_session: AtomicU64,
-    shutdown: AtomicBool,
-    user_config: RwLock<NayutaConfig>,
-    config_path: PathBuf,
-}
-
-impl Shared {
-    fn new(user_config: NayutaConfig, config_path: PathBuf) -> Self {
-        Shared {
-            engine: RwLock::new(None),
-            status: AtomicU8::new(status_code(EngineStatus::Loading)),
-            sessions: Mutex::new(HashMap::new()),
-            next_session: AtomicU64::new(1),
-            shutdown: AtomicBool::new(false),
-            user_config: RwLock::new(user_config),
-            config_path,
-        }
-    }
-
-    fn current_config(&self) -> NayutaConfig {
-        self.user_config
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
-    fn apply_config(&self, config: NayutaConfig) -> io::Result<NayutaConfig> {
-        let sanitized = config.sanitized();
-        save_config_file(&self.config_path, &sanitized)?;
-        *self
-            .user_config
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = sanitized.clone();
-        let sessions = self
-            .sessions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for session in sessions.values() {
-            session
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .apply_config(&sanitized);
-        }
-        if let Some(engine) = self.engine() {
-            engine.set_english_enabled(sanitized.english_conversion);
-            engine.set_surface_refiner_enabled(sanitized.surface_refiner);
-            engine.set_online_learning_enabled(sanitized.online_learning);
-        }
-        Ok(sanitized)
-    }
-
-    fn engine_status(&self) -> EngineStatus {
-        status_from_code(self.status.load(Ordering::SeqCst))
-    }
-
-    fn set_engine_status(&self, status: EngineStatus) {
-        self.status.store(status_code(status), Ordering::SeqCst);
-    }
-
-    fn engine(&self) -> Option<Arc<NayutaEngine>> {
-        self.engine
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
-    fn set_engine(&self, engine: Option<Arc<NayutaEngine>>) {
-        *self
-            .engine
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = engine;
-    }
-
-    fn is_shutdown(&self) -> bool {
-        self.shutdown.load(Ordering::SeqCst)
-    }
-
-    fn shutdown(&self) {
-        self.shutdown.store(true, Ordering::SeqCst);
-    }
-
-    fn session(&self, session_id: SessionId) -> Option<Arc<Mutex<Session>>> {
-        self.sessions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&session_id)
-            .cloned()
-    }
-
-    fn status_response(&self) -> Response {
-        let engine = self.engine();
-        Response::Status {
-            engine_status: self.engine_status(),
-            has_scorer: engine.as_ref().is_some_and(|engine| engine.has_scorer()),
-            has_refiner: engine.as_ref().is_some_and(|engine| engine.has_refiner()),
-            online_updates: engine
-                .as_ref()
-                .map(|engine| engine.online_update_count())
-                .unwrap_or(0),
-            user_dict_entries: engine
-                .as_ref()
-                .map(|engine| engine.user_dict_len())
-                .unwrap_or(0),
-        }
-    }
-
-    /// Handles one request; the boolean is `true` when the daemon must stop after replying.
-    fn handle(&self, request: &Request) -> (Response, bool) {
-        static NULL_CONVERTER: NullConverter = NullConverter;
-        let engine = self.engine();
-        let converter: &dyn Converter = match engine.as_deref() {
-            Some(engine) => engine,
-            None => &NULL_CONVERTER,
-        };
-
-        match request {
-            Request::Hello {
-                protocol_version,
-                client_name,
-            } => {
-                if *protocol_version != PROTOCOL_VERSION {
-                    return (
-                        Response::Error {
-                            message: format!(
-                                "protocol version mismatch: daemon {PROTOCOL_VERSION}, client {protocol_version}"
-                            ),
-                        },
-                        false,
-                    );
-                }
-                tracing::debug!(client = %client_name, "client connected");
-                (
-                    Response::Hello {
-                        protocol_version: PROTOCOL_VERSION,
-                        engine_status: self.engine_status(),
-                        daemon_pid: std::process::id(),
-                    },
-                    false,
-                )
-            }
-            Request::Status => (self.status_response(), false),
-            Request::CreateSession => {
-                let session_id = self.next_session.fetch_add(1, Ordering::SeqCst);
-                let cfg = self.current_config();
-                let session = Session::from_config(&cfg);
-                self.sessions
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(session_id, Arc::new(Mutex::new(session)));
-                (Response::SessionCreated { session_id }, false)
-            }
-            Request::DestroySession { session_id } => {
-                self.sessions
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(session_id);
-                (Response::Ok, false)
-            }
-            Request::ProcessKey {
-                session_id,
-                key,
-                surrounding_context,
-                surrounding_context_after,
-            } => {
-                let Some(session) = self.session(*session_id) else {
-                    return (unknown_session(*session_id), false);
-                };
-                let status = self.engine_status();
-                let mut session = session
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let update = session.process_key(
-                    key,
-                    surrounding_context.as_deref(),
-                    surrounding_context_after.as_deref(),
-                    converter,
-                    status,
-                );
-                (Response::Ui(update), false)
-            }
-            Request::TriggerLiveConvert {
-                session_id,
-                surrounding_context,
-                surrounding_context_after,
-            } => {
-                let Some(session) = self.session(*session_id) else {
-                    return (unknown_session(*session_id), false);
-                };
-                let status = self.engine_status();
-                let mut session = session
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let update = session.trigger_live_convert(
-                    surrounding_context.as_deref(),
-                    surrounding_context_after.as_deref(),
-                    converter,
-                    status,
-                );
-                (Response::Ui(update), false)
-            }
-            Request::SelectCandidate {
-                session_id,
-                index,
-                surrounding_context,
-                surrounding_context_after,
-            } => {
-                let Some(session) = self.session(*session_id) else {
-                    return (unknown_session(*session_id), false);
-                };
-                let mut session = session
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let update = session.select_candidate(
-                    *index,
-                    surrounding_context.as_deref(),
-                    surrounding_context_after.as_deref(),
-                    converter,
-                );
-                (Response::Ui(update), false)
-            }
-            Request::FocusOut { session_id } => {
-                let Some(session) = self.session(*session_id) else {
-                    return (unknown_session(*session_id), false);
-                };
-                let update = session
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .focus_out();
-                (Response::Ui(update), false)
-            }
-            Request::Reset { session_id } => {
-                let Some(session) = self.session(*session_id) else {
-                    return (unknown_session(*session_id), false);
-                };
-                let update = session
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .reset();
-                (Response::Ui(update), false)
-            }
-            Request::SetInputMode { session_id, mode } => {
-                let Some(session) = self.session(*session_id) else {
-                    return (unknown_session(*session_id), false);
-                };
-                // Commits a pending composition, like a mode key in MS-IME.
-                let update = session
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .set_input_mode(*mode);
-                (Response::Ui(update), false)
-            }
-            Request::UserDictAdd { reading, surface } => {
-                let Some(engine) = engine.as_deref() else {
-                    return (engine_unavailable(), false);
-                };
-                match engine.add_user_entry(reading, surface) {
-                    Ok(_changed) => (Response::Ok, false),
-                    Err(error) => (
-                        Response::Error {
-                            message: error.to_string(),
-                        },
-                        false,
-                    ),
-                }
-            }
-            Request::UserDictRemove { reading, surface } => {
-                let Some(engine) = engine.as_deref() else {
-                    return (engine_unavailable(), false);
-                };
-                match engine.remove_user_entry(reading, surface) {
-                    Ok(_changed) => (Response::Ok, false),
-                    Err(error) => (
-                        Response::Error {
-                            message: error.to_string(),
-                        },
-                        false,
-                    ),
-                }
-            }
-            Request::UserDictList => {
-                let Some(engine) = engine.as_deref() else {
-                    return (engine_unavailable(), false);
-                };
-                (Response::UserDictEntries(engine.user_dict_all_entries()), false)
-            }
-            Request::UserDictExport => {
-                let Some(engine) = engine.as_deref() else {
-                    return (engine_unavailable(), false);
-                };
-                (Response::UserDictTsv(engine.export_user_dict_tsv()), false)
-            }
-            Request::UserDictImport { tsv } => {
-                let Some(engine) = engine.as_deref() else {
-                    return (engine_unavailable(), false);
-                };
-                match engine.import_user_dict_tsv(tsv) {
-                    Ok(count) => (Response::ImportedCount(count), false),
-                    Err(error) => (
-                        Response::Error {
-                            message: error.to_string(),
-                        },
-                        false,
-                    ),
-                }
-            }
-            Request::UserDictClear => {
-                let Some(engine) = engine.as_deref() else {
-                    return (engine_unavailable(), false);
-                };
-                match engine.clear_user_dict() {
-                    Ok(()) => (Response::Ok, false),
-                    Err(error) => (
-                        Response::Error {
-                            message: error.to_string(),
-                        },
-                        false,
-                    ),
-                }
-            }
-            Request::Shutdown => {
-                self.shutdown();
-                (Response::Ok, true)
-            }
-            Request::GetConfig => (Response::Config(self.current_config()), false),
-            Request::SetConfig(new_config) => match self.apply_config(new_config.clone()) {
-                Ok(saved) => (Response::Config(saved), false),
-                Err(error) => (
-                    Response::Error {
-                        message: format!("failed to save config: {error}"),
-                    },
-                    false,
-                ),
-            },
-            Request::ResetLearning => {
-                let Some(engine) = engine.as_deref() else {
-                    return (engine_unavailable(), false);
-                };
-                match engine.reset_online_learning() {
-                    Ok(()) => (Response::Ok, false),
-                    Err(error) => (
-                        Response::Error {
-                            message: error.to_string(),
-                        },
-                        false,
-                    ),
-                }
-            }
-            Request::LearningExport => {
-                let Some(engine) = engine.as_deref() else {
-                    return (engine_unavailable(), false);
-                };
-                match engine.export_online_learning_json() {
-                    Ok(json) => (Response::LearningJson(json), false),
-                    Err(error) => (
-                        Response::Error {
-                            message: error.to_string(),
-                        },
-                        false,
-                    ),
-                }
-            }
-            Request::LearningImport { json } => {
-                let Some(engine) = engine.as_deref() else {
-                    return (engine_unavailable(), false);
-                };
-                match engine.import_online_learning_json(json) {
-                    Ok(updates) => (Response::LearningUpdates(updates), false),
-                    Err(error) => (
-                        Response::Error {
-                            message: error.to_string(),
-                        },
-                        false,
-                    ),
-                }
-            }
-            Request::EnglishWordsGet => {
-                let Some(engine) = engine.as_deref() else {
-                    return (engine_unavailable(), false);
-                };
-                match engine.read_user_english_words() {
-                    Ok(content) => (Response::EnglishWords(content), false),
-                    Err(error) => (
-                        Response::Error {
-                            message: error.to_string(),
-                        },
-                        false,
-                    ),
-                }
-            }
-            Request::EnglishWordsSet { content } => {
-                let Some(engine) = engine.as_deref() else {
-                    return (engine_unavailable(), false);
-                };
-                match engine.write_user_english_words(content) {
-                    Ok(()) => (Response::Ok, false),
-                    Err(error) => (
-                        Response::Error {
-                            message: error.to_string(),
-                        },
-                        false,
-                    ),
-                }
-            }
-            // `nayuta-proto` が先行して定義した要求（品詞付きユーザー辞書・論理入力アクション）は、
-            // 対応するエンジン側の実装が入るまで未対応として返す。網羅 match を保つための受け皿。
-            _ => (
-                Response::Error {
-                    message: "unsupported request in this daemon build".to_string(),
-                },
-                false,
-            ),
-        }
-    }
-}
-
-fn unknown_session(session_id: SessionId) -> Response {
-    Response::Error {
-        message: format!("unknown session {session_id}"),
-    }
-}
-
-fn engine_unavailable() -> Response {
-    Response::Error {
-        message: "engine is not ready yet".to_string(),
-    }
-}
-
 /// A bound, serving daemon.
 pub struct DaemonServer {
-    shared: Arc<Shared>,
+    runtime: Arc<NayutaRuntime>,
     listener: Option<LocalSocketListener>,
     loader: Option<JoinHandle<()>>,
     config: DaemonConfig,
@@ -605,7 +165,7 @@ impl std::fmt::Debug for DaemonServer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DaemonServer")
             .field("socket", &self.config.socket)
-            .field("engine_status", &self.shared.engine_status())
+            .field("engine_status", &self.runtime.engine_status())
             .finish()
     }
 }
@@ -652,11 +212,14 @@ impl DaemonServer {
         tighten_socket_permissions(&config.socket);
 
         let user_config = config.resolved_user_config();
-        let shared = Arc::new(Shared::new(user_config.clone(), config.config_path.clone()));
-        let loader = start_engine_load(&shared, &config, user_config.intra_threads);
+        let runtime = Arc::new(NayutaRuntime::with_user_config(
+            config.runtime_config(),
+            user_config.clone(),
+        ));
+        let loader = runtime.start_engine_load(user_config.intra_threads);
         tracing::info!(socket = %config.socket, "nayuta-daemon listening");
         Ok(DaemonServer {
-            shared,
+            runtime,
             listener: Some(listener),
             loader,
             config,
@@ -670,24 +233,24 @@ impl DaemonServer {
 
     /// Current engine status.
     pub fn engine_status(&self) -> EngineStatus {
-        self.shared.engine_status()
+        self.runtime.engine_status()
     }
 
     /// Blocks, serving clients until `Shutdown` or a signal.
     pub fn serve(mut self) -> Result<(), DaemonError> {
-        let shared = Arc::clone(&self.shared);
+        let runtime = Arc::clone(&self.runtime);
         let listener = self.listener.take();
         let socket = self.config.socket.clone();
         if let Some(listener) = listener {
             let incoming = listener.incoming();
             for connection in incoming {
-                if shared.is_shutdown() || stop_requested() {
+                if runtime.is_shutdown() || stop_requested() {
                     break;
                 }
                 match connection {
                     Ok(stream) => {
-                        let shared = Arc::clone(&shared);
-                        std::thread::spawn(move || serve_connection(shared, stream));
+                        let runtime = Arc::clone(&runtime);
+                        std::thread::spawn(move || serve_connection(runtime, stream));
                     }
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                         std::thread::sleep(ACCEPT_POLL);
@@ -710,7 +273,7 @@ impl DaemonServer {
 
     /// Serves on a background thread and returns a handle for shutdown/join.
     pub fn spawn(self) -> DaemonHandle {
-        let shared = Arc::clone(&self.shared);
+        let runtime = Arc::clone(&self.runtime);
         let endpoint = self.config.socket.clone();
         let handle = std::thread::Builder::new()
             .name("nayuta-daemon".to_string())
@@ -721,7 +284,7 @@ impl DaemonServer {
             })
             .expect("failed to spawn the daemon thread");
         DaemonHandle {
-            shared,
+            runtime,
             endpoint,
             thread: Some(handle),
         }
@@ -731,7 +294,7 @@ impl DaemonServer {
 /// Handle to a daemon serving on a background thread.
 #[derive(Debug)]
 pub struct DaemonHandle {
-    shared: Arc<Shared>,
+    runtime: Arc<NayutaRuntime>,
     endpoint: String,
     thread: Option<JoinHandle<()>>,
 }
@@ -744,12 +307,12 @@ impl DaemonHandle {
 
     /// Current engine status.
     pub fn engine_status(&self) -> EngineStatus {
-        self.shared.engine_status()
+        self.runtime.engine_status()
     }
 
     /// Asks the daemon to stop after the current request.
     pub fn shutdown(&self) {
-        self.shared.shutdown();
+        self.runtime.shutdown();
     }
 
     /// Waits for the accept loop to finish.
@@ -760,58 +323,7 @@ impl DaemonHandle {
     }
 }
 
-fn start_engine_load(
-    shared: &Arc<Shared>,
-    config: &DaemonConfig,
-    intra_threads: usize,
-) -> Option<JoinHandle<()>> {
-    let loader = Arc::clone(shared);
-    let config = config.clone();
-    let spawned = std::thread::Builder::new()
-        .name("nayuta-engine-load".to_string())
-        .spawn(move || {
-            let cfg = loader.current_config();
-            let engine_config = EngineConfig {
-                assets_dir: config.assets.clone(),
-                data_dir: config.data.clone(),
-                intra_threads: Some(config.intra_threads.unwrap_or(intra_threads)),
-                // The learner only loads when the user enabled it, so read the setting before
-                // opening the engine.
-                online_learning_enabled: Some(cfg.online_learning),
-                ..EngineConfig::default()
-            };
-            match NayutaEngine::open(engine_config) {
-                Ok(engine) => {
-                    engine.set_english_enabled(cfg.english_conversion);
-                    engine.set_surface_refiner_enabled(cfg.surface_refiner);
-                    engine.set_online_learning_enabled(cfg.online_learning);
-                    let status = if engine.has_scorer() {
-                        EngineStatus::Ready
-                    } else {
-                        EngineStatus::Degraded
-                    };
-                    loader.set_engine(Some(Arc::new(engine)));
-                    loader.set_engine_status(status);
-                    tracing::info!("engine ready ({status:?})");
-                }
-                Err(error) => {
-                    loader.set_engine(None);
-                    loader.set_engine_status(EngineStatus::Failed);
-                    tracing::error!("engine failed to load: {error}");
-                }
-            }
-        });
-    match spawned {
-        Ok(handle) => Some(handle),
-        Err(error) => {
-            tracing::error!("could not start the engine loader: {error}");
-            shared.set_engine_status(EngineStatus::Failed);
-            None
-        }
-    }
-}
-
-fn serve_connection(shared: Arc<Shared>, mut stream: LocalSocketStream) {
+fn serve_connection(runtime: Arc<NayutaRuntime>, mut stream: LocalSocketStream) {
     loop {
         let request = match read_frame::<_, Request>(&mut stream) {
             Ok(Some(request)) => request,
@@ -821,7 +333,7 @@ fn serve_connection(shared: Arc<Shared>, mut stream: LocalSocketStream) {
                 break;
             }
         };
-        let (response, stop) = shared.handle(&request);
+        let (response, stop) = runtime.handle_request(&request);
         if let Err(error) = write_frame(&mut stream, &response) {
             tracing::debug!("failed to reply: {error}");
             break;

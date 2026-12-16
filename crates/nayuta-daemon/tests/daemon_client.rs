@@ -8,7 +8,10 @@ use std::time::{Duration, Instant};
 use nayuta_client::{ClientConfig, ClientError, NayutaClient};
 use nayuta_daemon::{DaemonConfig, DaemonError, DaemonHandle, DaemonServer};
 use nayuta_proto::keymap::{Action, Binding, Chord, KeyName, Keymap};
-use nayuta_proto::{EngineStatus, KeyCode, KeyEvent, Request, Response};
+use nayuta_proto::{
+    EngineStatus, InputAction, KeyCode, KeyEvent, Request, Response, SessionAction, UserDictEntry,
+    UserPos,
+};
 
 /// v2 Stage 1 バンドルのファイル名（優先順）。
 const BUNDLE_NAMES: [&str; 2] = ["nayuta_v2_p6.nv2b", "nayuta.nv2b"];
@@ -599,6 +602,149 @@ fn keymap_survives_a_set_config_round_trip_and_drops_reserved_chords() {
     // ...and it is on disk, so a daemon restart serves the same bindings.
     let reloaded = nayuta_daemon::load_config_file(&config_path);
     assert_eq!(reloaded.keymap, saved.keymap);
+
+    handle.shutdown();
+    handle.join();
+}
+
+#[test]
+fn session_actions_are_dispatched_over_the_socket() {
+    let fixture = fixture("session-action");
+    let handle = start(&fixture);
+    let mut client = client(&fixture);
+
+    let session = client.create_session().unwrap();
+
+    // かな直接入力（Android のフリック入力と同じ論理アクション）がソケット越しに通る。
+    let response = client
+        .send(&Request::SessionAction(SessionAction::new(
+            session,
+            InputAction::InsertKana("か".to_string()),
+        )))
+        .unwrap();
+    let Response::Ui(update) = response else {
+        panic!("expected Ui, got {response:?}");
+    };
+    assert!(update.handled);
+    assert_eq!(update.preedit[0].text, "か");
+
+    // 同じセッションで確定まで流せる。
+    let response = client
+        .send(&Request::SessionAction(SessionAction::new(
+            session,
+            InputAction::Commit,
+        )))
+        .unwrap();
+    let Response::Ui(update) = response else {
+        panic!("expected Ui, got {response:?}");
+    };
+    assert_eq!(update.commit_text.as_deref(), Some("か"));
+    assert!(update.preedit.is_empty());
+
+    client.destroy_session(session).unwrap();
+    handle.shutdown();
+    handle.join();
+}
+
+#[test]
+fn user_dict_prefer_top_survives_a_set_config_round_trip() {
+    let fixture = fixture("prefer-top");
+    let config_path = fixture._dir.path().join("config.toml");
+    let handle = DaemonServer::bind(DaemonConfig {
+        socket: fixture.socket.to_string_lossy().into_owned(),
+        data: Some(fixture.data.clone()),
+        config_path: config_path.clone(),
+        ..DaemonConfig::default()
+    })
+    .unwrap()
+    .spawn();
+
+    let mut client = connect(&fixture.socket.to_string_lossy());
+    let mut config = client.get_config().unwrap();
+    assert!(
+        config.user_dict_prefer_top,
+        "default is 全登録語を先頭固定"
+    );
+
+    config.user_dict_prefer_top = false;
+    let saved = client.set_config(&config).unwrap();
+    assert!(!saved.user_dict_prefer_top);
+    assert!(!client.get_config().unwrap().user_dict_prefer_top);
+
+    // ディスクに落ちるので、再起動しても設定画面の表示がぶれない。
+    let text = std::fs::read_to_string(&config_path).unwrap();
+    assert!(
+        text.contains("user_dict_prefer_top = false"),
+        "config.toml must carry the switch: {text}"
+    );
+    let reloaded = nayuta_daemon::load_config_file(&config_path);
+    assert!(!reloaded.user_dict_prefer_top);
+    assert_eq!(reloaded, saved);
+
+    handle.shutdown();
+    handle.join();
+}
+
+#[test]
+fn user_dictionary_with_pos_round_trips_through_the_daemon() {
+    let Some(_assets) = assets_dir() else {
+        eprintln!("skipping: assets not available");
+        return;
+    };
+    let fixture = fixture("user-dict-pos");
+    let handle = start(&fixture);
+    let mut client = client(&fixture);
+    wait_for_engine(&mut client);
+
+    let response = client
+        .send(&Request::UserDictAddWithPos {
+            reading: "なゆた".to_string(),
+            surface: "Nayuta".to_string(),
+            pos: UserPos::ProperNoun,
+        })
+        .unwrap();
+    assert!(matches!(response, Response::Ok), "got {response:?}");
+
+    let response = client.send(&Request::UserDictListWithPos).unwrap();
+    let Response::UserDictEntriesWithPos(entries) = response else {
+        panic!("expected UserDictEntriesWithPos, got {response:?}");
+    };
+    assert_eq!(
+        entries,
+        vec![UserDictEntry::with_pos(
+            "なゆた",
+            "Nayuta",
+            UserPos::ProperNoun
+        )]
+    );
+
+    // 品詞の更新が反映される。
+    let response = client
+        .send(&Request::UserDictSetPos {
+            reading: "なゆた".to_string(),
+            surface: "Nayuta".to_string(),
+            pos: UserPos::Person,
+        })
+        .unwrap();
+    assert!(matches!(response, Response::Ok), "got {response:?}");
+    let response = client.send(&Request::UserDictListWithPos).unwrap();
+    let Response::UserDictEntriesWithPos(entries) = response else {
+        panic!("expected UserDictEntriesWithPos, got {response:?}");
+    };
+    assert_eq!(entries[0].pos, UserPos::Person);
+
+    // 未登録の語への品詞指定はエラー（黙って `Ok` にしない）。
+    let response = client
+        .send(&Request::UserDictSetPos {
+            reading: "なゆた".to_string(),
+            surface: "Nope".to_string(),
+            pos: UserPos::Noun,
+        })
+        .unwrap();
+    assert!(matches!(response, Response::Error { .. }), "got {response:?}");
+
+    let tsv = client.user_dict_export().unwrap();
+    assert_eq!(tsv, "なゆた\tNayuta\tperson\n");
 
     handle.shutdown();
     handle.join();
