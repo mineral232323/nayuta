@@ -147,11 +147,39 @@ fn asset_fd(fd: i32, offset: u64, length: u64) -> Option<nayuta_engine::EngineAs
     spec.is_usable().then_some(spec)
 }
 
+/// 呼び出し側（Kotlin `AssetFileDescriptor.use {}`）が `create_runtime` 復帰直後に
+/// 元 fd を閉じてもバックグラウンド読み込みスレッドが安全に読めるよう、同期的に fd を複製する。
+#[cfg(unix)]
+fn dup_asset_fds(assets: &mut EngineAssetOverrides) -> Vec<std::os::fd::OwnedFd> {
+    use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
+
+    let mut owned: Vec<OwnedFd> = Vec::with_capacity(3);
+    for slot in [&mut assets.bundle_fd, &mut assets.boundary_fd, &mut assets.refiner_fd] {
+        let Some(spec) = slot.as_mut() else {
+            continue;
+        };
+        // SAFETY: `create_runtime` の呼び出し中は Kotlin 側の `AssetFileDescriptor` が
+        // まだ開いている前提で、非負の fd から `F_DUPFD_CLOEXEC` で独立した所有 fd を得る。
+        let cloned = unsafe { BorrowedFd::borrow_raw(spec.fd) }.try_clone_to_owned();
+        match cloned {
+            Ok(dup_fd) => {
+                spec.fd = dup_fd.as_raw_fd();
+                owned.push(dup_fd);
+            }
+            Err(error) => {
+                tracing::warn!("failed to duplicate asset fd {}: {error}", spec.fd);
+                *slot = None;
+            }
+        }
+    }
+    owned
+}
+
 /// ランタイムを作り、エンジンの読み込みをバックグラウンドで始める。
 ///
 /// 返るハンドルは [`destroy_runtime`] で破棄する。 エンジンの読み込み完了は
 /// [`await_engine_ready`] で待てる（待たずに [`status_json`] を叩いてもよい）。
-pub fn create_runtime(params: CreateRuntimeParams) -> u64 {
+pub fn create_runtime(mut params: CreateRuntimeParams) -> u64 {
     let intra_threads = params.intra_threads.unwrap_or(DEFAULT_INTRA_THREADS);
     let runtime_config = RuntimeConfig {
         assets: params.assets_dir,
@@ -159,6 +187,8 @@ pub fn create_runtime(params: CreateRuntimeParams) -> u64 {
         config_path: params.config_path,
         intra_threads: params.intra_threads,
     };
+    #[cfg(unix)]
+    let owned_fds = dup_asset_fds(&mut params.assets);
     // 上書きが 1 つも無ければ Desktop と同じファイル読み込みへ戻す。
     let assets_override = Some(params.assets).filter(|assets| !assets.is_empty());
     let runtime = Arc::new(NayutaRuntime::new_with_engine_assets(
@@ -166,7 +196,15 @@ pub fn create_runtime(params: CreateRuntimeParams) -> u64 {
         assets_override,
         params.ort_dylib_path,
     ));
-    let loader = runtime.start_engine_load(intra_threads);
+    let loader_runtime = Arc::clone(&runtime);
+    let loader = std::thread::Builder::new()
+        .name("nayuta-engine-load".to_string())
+        .spawn(move || {
+            #[cfg(unix)]
+            let _keep_fds_until_loaded = owned_fds;
+            loader_runtime.load_engine_sync(intra_threads);
+        })
+        .ok();
     if loader.is_none() {
         tracing::error!("could not start the engine loader thread");
     }
