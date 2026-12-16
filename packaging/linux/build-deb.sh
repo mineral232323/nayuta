@@ -98,8 +98,19 @@ install -m 0755 "$BUNDLE/bin/ibus-engine-nayuta" "$STAGE/usr/bin/"
 install -m 0755 "$BUNDLE/lib/nayuta/libonnxruntime.so" "$STAGE/usr/lib/nayuta/"
 install -m 0755 "$BUNDLE/lib/fcitx5/nayuta.so" "$STAGE/usr/lib/$MULTIARCH/fcitx5/"
 
+# v2 Hybrid の必須アセットがバンドルに入っていることを確認してから詰める。
+# 辞書は .nv2b、文字境界/カタカナ予測は boundary_katakana.onnx が無いと変換できない。
+for required in dict/nayuta_v2_p6.nv2b model/boundary_katakana.onnx; do
+  [ -f "$BUNDLE/share/nayuta/assets/$required" ] ||
+    die "the bundle lacks assets/$required; rebuild it with packaging/linux/build-bundle.sh"
+done
 cp -R "$BUNDLE/share/nayuta/assets" "$STAGE/usr/share/nayuta/"
 chmod -R u+rwX,go+rX,go-w "$STAGE/usr/share/nayuta/assets"
+# 2 段目 Refiner と英単語辞書は任意（無くても変換は動く）。
+for optional in model/surface_refiner.onnx model/unigram_vocab.tsv dict/english.tsv; do
+  [ -f "$STAGE/usr/share/nayuta/assets/$optional" ] ||
+    log "warning: assets/$optional is missing (optional)"
+done
 
 # Installed into the compile-time addon directory, so the bare library name resolves.
 install -m 0644 "$BUNDLE/share/fcitx5/addon/nayuta.conf" "$STAGE/usr/share/fcitx5/addon/"
