@@ -498,8 +498,8 @@ impl Session {
     /// `surrounding_context_after` はカーソル後の確定済みテキスト（右文脈）。
     ///
     /// [`InputAction::SuggestEnglish`] と [`InputAction::RecordAcceptedEnglish`] は
-    /// [`Converter`] が語彙引きしか公開していないため、セッション側では候補を 1 件返すか
-    /// 何もしない安全な扱いに留める（予測候補のキャッシュはフロント側の責務）。
+    /// [`Converter::suggest_english_words`] / [`Converter::record_accepted_english`] へ委譲し、
+    /// 変換状態を変えずに候補一覧だけを返す（`Alphanumeric` モードでもそのまま動く）。
     pub fn process_action(
         &mut self,
         action: &InputAction,
@@ -510,7 +510,15 @@ impl Session {
     ) -> UiUpdate {
         self.set_right_context(surrounding_context_after);
         // 英字/直接入力 mode: かな挿入も文節操作も対象が無いのでアプリへ素通しする。
-        if self.mode == InputMode::Alphanumeric && !matches!(action, InputAction::Key(_)) {
+        // ただし物理キーと英単語予測（`SuggestEnglish` / `RecordAcceptedEnglish`）は通す。
+        if self.mode == InputMode::Alphanumeric
+            && !matches!(
+                action,
+                InputAction::Key(_)
+                    | InputAction::SuggestEnglish { .. }
+                    | InputAction::RecordAcceptedEnglish(_)
+            )
+        {
             return UiUpdate::passthrough();
         }
         match action {
@@ -550,9 +558,12 @@ impl Session {
             InputAction::SuggestEnglish { prefix, limit } => {
                 suggest_english(prefix, *limit, converter)
             }
-            // 予測候補の採用記録はフロント側の語彙キャッシュが持つ。セッションの
-            // 変換状態は変えないので、安全な no-op として扱う。
-            InputAction::RecordAcceptedEnglish(_) => UiUpdate::passthrough(),
+            InputAction::RecordAcceptedEnglish(word) => {
+                if !word.trim().is_empty() {
+                    converter.record_accepted_english(word);
+                }
+                UiUpdate::passthrough()
+            }
         }
     }
 
@@ -2168,18 +2179,16 @@ impl Session {
 
 /// 英単語予測クエリ（[`InputAction::SuggestEnglish`]）。
 ///
-/// [`Converter`] は英単語の語彙引き（[`Converter::english_word`]）しか公開していないため、
-/// セッション側では接頭辞に一致する正規表記を 1 件だけ候補として返す。予測候補の
-/// ランキングとキャッシュはフロント（Android の `AlphabetInputController`）の責務で、
-/// ここでは「候補が無いときは何もしない」安全側の実装に留める。
+/// [`Converter::suggest_english_words`] で前方一致・距離 1 スペル補完を引いて
+/// 候補一覧として返す。セッションの変換状態自体は変更しない。
 fn suggest_english(prefix: &str, limit: usize, converter: &dyn Converter) -> UiUpdate {
     if prefix.is_empty() || limit == 0 {
         return UiUpdate::passthrough();
     }
-    let Some(word) = converter.english_word(prefix) else {
+    let items = converter.suggest_english_words(prefix, limit);
+    if items.is_empty() {
         return UiUpdate::passthrough();
-    };
-    let items: Vec<String> = std::iter::once(word).take(limit).collect();
+    }
     UiUpdate::passthrough().candidates(Some(CandidateList::new(items, 0)))
 }
 

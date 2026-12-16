@@ -160,9 +160,9 @@ jobs:
           test -f "$prefix/share/nayuta/assets/model/boundary_katakana.onnx"
 
           # The CLI takes kana; romaji is converted by the frontends (see the e2e harness).
-          "$prefix/bin/nayuta-cli" convert --text きょう | tee "$work/convert.txt"
-          head -n1 "$work/convert.txt" | grep -qx "今日" ||
-            { echo "きょう did not convert to 今日" >&2; cat "$work/daemon.log"; exit 1; }
+          "$prefix/bin/nayuta-cli" convert --text きょうはいいてんき | tee "$work/convert.txt"
+          head -n1 "$work/convert.txt" | grep -qx "今日はいい天気" ||
+            { echo "きょうはいいてんき did not convert to 今日はいい天気" >&2; cat "$work/daemon.log"; exit 1; }
 
           # Every shipped ELF object resolves its libraries in the bundle.
           for so in "$prefix/lib/fcitx5/nayuta.so" "$prefix/lib/nayuta/libonnxruntime.so"; do

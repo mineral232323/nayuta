@@ -143,15 +143,15 @@ impl EnglishWordList {
     /// （`<data_dir>/en_words.txt`）から組み立てる。
     pub fn build(lexicon: Option<&EnglishLexicon>, user_file: Option<&Path>) -> Self {
         let mut list = EnglishWordList::empty();
-        // 読み込み順が固有表記の優先順になる:
-        // english.tsv（`Android` / `GitHub` などの固有名詞）→ 頻出語 → 技術語 → ユーザー語。
+        // 読み込み順が頻度ランクと固有表記の優先順になる:
+        // 頻出語（`the`, `Android`, `GitHub` 等の頻度順）→ 技術語 → english.tsv → ユーザー語。
+        list.load_lines(BUNDLED_COMMON, false);
+        list.load_lines(BUNDLED_TECH, false);
         if let Some(lex) = lexicon {
             for surface in lex.values() {
                 list.insert(surface, false);
             }
         }
-        list.load_lines(BUNDLED_COMMON, false);
-        list.load_lines(BUNDLED_TECH, false);
         if let Some(path) = user_file {
             if let Ok(text) = std::fs::read_to_string(path) {
                 list.load_lines(&text, true);

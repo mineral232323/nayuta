@@ -25,7 +25,7 @@ struct MockConverter {
     candidates: HashMap<String, Vec<String>>,
     /// reading → whole-sentence candidates
     sentences: HashMap<String, Vec<String>>,
-    english_words: Option<EnglishWordList>,
+    english_words: Mutex<Option<EnglishWordList>>,
     learned: Mutex<Vec<Learned>>,
     remembered: Mutex<Vec<(String, String)>>,
     /// Right contexts the session passed to the converter, in call order.
@@ -49,7 +49,7 @@ impl MockConverter {
 
     fn with_english(words: &[&str]) -> Self {
         MockConverter {
-            english_words: Some(EnglishWordList::from_words(words)),
+            english_words: Mutex::new(Some(EnglishWordList::from_words(words))),
             ..MockConverter::default()
         }
     }
@@ -163,6 +163,8 @@ impl Converter for MockConverter {
 
     fn english_word(&self, word: &str) -> Option<String> {
         self.english_words
+            .lock()
+            .unwrap()
             .as_ref()
             .and_then(|list| list.lookup(word))
             .map(str::to_string)
@@ -170,6 +172,8 @@ impl Converter for MockConverter {
 
     fn has_english_prefix(&self, prefix: &str) -> bool {
         self.english_words
+            .lock()
+            .unwrap()
             .as_ref()
             .is_some_and(|list| list.has_prefix(prefix))
     }
@@ -179,6 +183,21 @@ impl Converter for MockConverter {
             .lock()
             .unwrap()
             .push((reading.to_string(), surface.to_string()));
+    }
+
+    fn suggest_english_words(&self, prefix: &str, limit: usize) -> Vec<String> {
+        self.english_words
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|list| list.suggest(prefix, limit))
+            .unwrap_or_default()
+    }
+
+    fn record_accepted_english(&self, word: &str) {
+        if let Some(list) = self.english_words.lock().unwrap().as_mut() {
+            list.record_accepted(word);
+        }
     }
 }
 
@@ -1951,25 +1970,12 @@ fn backspace_action_releases_a_conversion_without_committing() {
 }
 
 #[test]
-fn suggest_english_returns_the_canonical_word_and_recording_is_a_noop() {
-    let converter = MockConverter::with_english(&["hello"]);
+fn suggest_english_queries_converter_and_records_accepted_words_even_in_alphanumeric_mode() {
+    let converter = MockConverter::with_english(&["hello", "help"]);
     let mut session = session();
+    session.set_input_mode(InputMode::Alphanumeric);
 
-    let update = send_action(
-        &mut session,
-        InputAction::SuggestEnglish {
-            prefix: "hello".to_string(),
-            limit: 5,
-        },
-        &converter,
-    );
-    let candidates = update.candidates.expect("candidate list");
-    assert_eq!(candidates.items.len(), 1);
-    assert_eq!(candidates.items[0].surface, "hello");
-    // 予測クエリはキー入力ではないので、消費済みとしては報告しない。
-    assert!(!update.handled);
-
-    // 語彙に無い接頭辞・0 件指定では候補を返さない。
+    // 前方一致が複数返る（英字モードでも動作する）。
     let update = send_action(
         &mut session,
         InputAction::SuggestEnglish {
@@ -1978,23 +1984,42 @@ fn suggest_english_returns_the_canonical_word_and_recording_is_a_noop() {
         },
         &converter,
     );
-    assert!(update.candidates.is_none());
-    let update = send_action(
-        &mut session,
-        InputAction::SuggestEnglish {
-            prefix: "hello".to_string(),
-            limit: 0,
-        },
-        &converter,
-    );
-    assert!(update.candidates.is_none());
+    let candidates = update.candidates.expect("candidate list");
+    let surfaces: Vec<&str> = candidates.items.iter().map(|c| c.surface.as_str()).collect();
+    assert_eq!(surfaces, vec!["hello", "help"]);
+    // 予測クエリはキー入力ではないので、消費済みとしては報告しない。
+    assert!(!update.handled);
 
+    // 空文字・0 件指定・未登録接頭辞では候補を返さない。
+    for (prefix, limit) in [("", 5usize), ("hel", 0usize), ("zzz", 5usize)] {
+        let update = send_action(
+            &mut session,
+            InputAction::SuggestEnglish {
+                prefix: prefix.to_string(),
+                limit,
+            },
+            &converter,
+        );
+        assert!(update.candidates.is_none());
+    }
+
+    // 採用記録した新しい語が次回以降の予測に現れる。
     let update = send_action(
         &mut session,
-        InputAction::RecordAcceptedEnglish("hello".to_string()),
+        InputAction::RecordAcceptedEnglish("helix".to_string()),
         &converter,
     );
     assert!(!update.handled);
+    let update = send_action(
+        &mut session,
+        InputAction::SuggestEnglish {
+            prefix: "heli".to_string(),
+            limit: 5,
+        },
+        &converter,
+    );
+    let candidates = update.candidates.expect("learned candidate");
+    assert_eq!(candidates.items[0].surface, "helix");
     assert_eq!(session.state(), SessionState::Idle);
 }
 

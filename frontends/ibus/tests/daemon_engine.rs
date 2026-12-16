@@ -133,8 +133,8 @@ fn compose_live_convert_and_commit_through_the_engine_handler() {
     let backend = DaemonBackend::for_socket(Some(&daemon.endpoint()));
     let mut handler = EngineHandler::new(backend, RecordingSink::new());
 
-    // "kyou" in romaji becomes きょう and arms the live-conversion timer.
-    for keyval in *b"kyou" {
+    // "kyouha" in romaji becomes きょうは and arms the live-conversion timer.
+    for keyval in *b"kyouha" {
         assert!(
             handler.process_keyval(u32::from(keyval), 0),
             "romaji key {} must be consumed",
@@ -148,13 +148,13 @@ fn compose_live_convert_and_commit_through_the_engine_handler() {
 
     let events = handler.sink_mut().take();
     let composing_text = preedit_text(&events).expect("a preedit event");
-    assert_eq!(composing_text, "きょう");
+    assert_eq!(composing_text, "きょうは");
 
     // The timer fires: the daemon replaces the reading with the converted word.
     assert!(handler.on_live_timer(live_request.generation));
     let events = handler.sink_mut().take();
     let live_text = preedit_text(&events).expect("live conversion produces a preedit");
-    assert_ne!(live_text, "きょう", "live conversion must change the text");
+    assert_ne!(live_text, "きょうは", "live conversion must change the text");
 
     // Space opens the candidate window for the converted reading.
     assert!(handler.process_keyval(SPACE, 0));
@@ -162,7 +162,7 @@ fn compose_live_convert_and_commit_through_the_engine_handler() {
     let table = lookup_table(&events).expect("Space shows the candidate window");
     assert_eq!(table.candidates.len(), table.labels.len());
     assert!(!table.candidates.is_empty());
-    assert_eq!(table.candidates[0].text, live_text);
+    assert_eq!(table.candidates[0].text, "今日");
     assert_eq!(table.labels[0].text, "1");
 
     // Enter commits the selected candidate.
@@ -170,7 +170,7 @@ fn compose_live_convert_and_commit_through_the_engine_handler() {
     let events = handler.sink_mut().take();
     let commit = commit_text(&events).expect("Enter commits");
     assert_eq!(commit, live_text);
-    assert_eq!(commit, "今日");
+    assert_eq!(commit, "今日は");
     // Preedit and lookup table disappear with the commit.
     assert!(events.contains(&EngineEvent::HidePreeditText));
     assert!(events.contains(&EngineEvent::HideLookupTable));

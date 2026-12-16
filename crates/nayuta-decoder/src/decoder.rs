@@ -563,21 +563,24 @@ impl LeftContextEncoded {
 /// にし（`0` が空きスロット）、キーの照合は
 /// [`RustReadingIndex::surface`] から引き直した表層との比較で行う。
 pub(crate) struct SurfaceHash {
-    /// 各スロットの `entry_idx + 1`。
+    /// 各スロットの `entry_idx + 1`。同じ表層では最小 `word_cost` のエントリが先頭。
     slots: Vec<u32>,
+    /// 同じ表層を持つ次のエントリの `entry_idx + 1`（`0` は終端）。
+    next: Vec<u32>,
 }
 
 impl SurfaceHash {
     /// `index` の全エントリから組む。
     ///
     /// 同じ表層が複数のエントリ（別の品詞行）を持つときは `word_cost` が最小の
-    /// 1 件だけを残す。
+    /// 1 件を先頭にし、残りを `next` 連鎖で保持して左文脈の連接コスト選別で参照する。
     fn build(index: &RustReadingIndex) -> Self {
         let n = index.n_entries();
         // 使用率を半分以下に保ち、線形探索の平均プローブ数を 1.5 前後に抑える。
         let capacity = n.saturating_mul(2).max(64).next_power_of_two();
         let mut table = Self {
             slots: vec![0u32; capacity],
+            next: vec![0u32; n],
         };
         for entry_idx in 0..n {
             table.insert(index, entry_idx);
@@ -600,10 +603,17 @@ impl SurfaceHash {
                 self.slots[slot] = entry_idx as u32 + 1;
                 return;
             }
-            let other = index.entry(current as usize - 1);
+            let other_idx = current as usize - 1;
+            let other = index.entry(other_idx);
             if index.surface(other.surface_id) == surface {
                 if entry.word_cost < other.word_cost {
+                    // より安価なエントリを先頭に差し替え、旧先頭を次へ繋ぐ。
+                    self.next[entry_idx] = current;
                     self.slots[slot] = entry_idx as u32 + 1;
+                } else {
+                    // 先頭は変えず、先頭の直後にぶら下げる。
+                    self.next[entry_idx] = self.next[other_idx];
+                    self.next[other_idx] = entry_idx as u32 + 1;
                 }
                 return;
             }
@@ -630,6 +640,35 @@ impl SurfaceHash {
             slot = (slot + 1) & mask;
         }
     }
+
+    /// `surface` に一致する全エントリを `(left_id, right_id)` ごとの最安コスト順に返す。
+    fn collect_entries(&self, index: &RustReadingIndex, surface: &str) -> Vec<usize> {
+        let Some(head) = self.get(index, surface) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut cur = head as u32 + 1;
+        while cur != 0 {
+            let idx = cur as usize - 1;
+            let e = index.entry(idx);
+            // 同一 (left_id, right_id) でより高い行は Viterbi 上で勝てないため省く。
+            if let Some(pos) = out.iter().position(|&prev_idx: &usize| {
+                let p = index.entry(prev_idx);
+                p.left_id == e.left_id && p.right_id == e.right_id
+            }) {
+                if e.word_cost < index.entry(out[pos]).word_cost {
+                    out[pos] = idx;
+                }
+            } else {
+                out.push(idx);
+                if out.len() >= 64 {
+                    break;
+                }
+            }
+            cur = self.next.get(idx).copied().unwrap_or(0);
+        }
+        out
+    }
 }
 
 /// 表層キーの FNV-1a 64bit ハッシュ（[`crate::index::FnvHasher`] と同じ関数）。
@@ -645,14 +684,6 @@ fn char_bounds(text: &str) -> Vec<usize> {
     let mut bounds: Vec<usize> = text.char_indices().map(|(b, _)| b).collect();
     bounds.push(text.len());
     bounds
-}
-
-/// `text[..start]` の最後の文字の開始バイト位置。
-fn prev_char_start(text: &str, start: usize) -> Option<usize> {
-    text.get(..start)?
-        .char_indices()
-        .next_back()
-        .map(|(b, _)| b)
 }
 
 /// 左文脈エンコードで拾う語の最大数（既定）。
@@ -2642,21 +2673,61 @@ impl NayutaEngine {
         }
         let table = self.surface_hash();
 
-        // 末尾の助詞を切り離し、直前の内容語を seed にする。
-        let (body, particle) = self.split_trailing_particle(left_context, table);
-        let mut words = self.walk_back(body, max_slots, table);
-        let mut particle = particle;
-        if words.is_empty() && !particle.is_empty() {
-            // 助詞の前が辞書語でなければ助詞を戻し、文脈全体で分割し直す。
-            words = self.walk_back(left_context, max_slots, table);
-            particle = "";
+        // 先に文脈全体で最長一致分割を行う。「こんにちは」や「走った」のように末尾に
+        // 助詞と同じ文字を含む 1 語を誤って「こんにち + は」へ引き裂かないため。
+        let mut words = self.walk_back(left_context, max_slots + MAX_PARTICLE_CHARS, table);
+        if words.is_empty() {
+            return encoded;
         }
-        let Some(&nearest_idx) = words.first() else {
+        // 同じ表記に複数の品詞行（「の」の終助詞と連体化など）があるとき、
+        // 直前語との Mozc 連接コストを含めて自然な品詞行へ絞り込む。
+        self.disambiguate_word_pos(left_context, &mut words, table);
+
+        // 末尾に辞書未登録の助詞文字列（例: ミニテスト辞書に「を」が無い「汽車を」）が
+        // 残っている場合だけ、未一致末尾を助詞として切り出す。
+        let mut trailing_right_id = None;
+        let mut particle = String::new();
+        let last_end = words[0].2;
+        if last_end < left_context.len() {
+            let tail = &left_context[last_end..];
+            if tail.chars().count() <= MAX_PARTICLE_CHARS
+                && self.is_particle_surface(tail, table)
+            {
+                particle = tail.to_string();
+            }
+        } else {
+            // 末尾が辞書語として一致した場合、それが助詞（かつ前に別の語がある）なら
+            // seed_particle へ移し、文末の Mozc right_id だけは助詞側の値を残す。
+            let mut popped = 0usize;
+            let mut particle_chars = 0usize;
+            while popped + 1 < words.len() {
+                let (entry_idx, start, end) = words[popped];
+                let slice = &left_context[start..end];
+                let chars = slice.chars().count();
+                if particle_chars + chars > MAX_PARTICLE_CHARS || !self.is_particle_entry(entry_idx, slice) {
+                    break;
+                }
+                if trailing_right_id.is_none() {
+                    trailing_right_id = Some(self.index.entry(entry_idx).right_id);
+                }
+                particle_chars += chars;
+                popped += 1;
+            }
+            if popped > 0 {
+                for &(_, start, end) in words[..popped].iter().rev() {
+                    particle.push_str(&left_context[start..end]);
+                }
+                words.drain(..popped);
+            }
+        }
+
+        words.truncate(max_slots);
+        let Some(&(nearest_idx, _, _)) = words.first() else {
             return encoded;
         };
 
         // 履歴は古い順に並べる（`words` は直近順）。
-        for &entry_idx in words.iter().rev() {
+        for &(entry_idx, _, _) in words.iter().rev() {
             let entry = self.index.entry(entry_idx);
             encoded.hist_ids.push(entry.sem_id);
             encoded
@@ -2665,37 +2736,43 @@ impl NayutaEngine {
         }
 
         let nearest = self.index.entry(nearest_idx);
-        encoded.seed_right_id = nearest.right_id;
+        // seed_right_id は直後に続く「読み」と連接する実際の末尾トークンの right_id。
+        encoded.seed_right_id = trailing_right_id.unwrap_or(nearest.right_id);
         // seed に使えるのは内容語だけ。直前が助詞などの機能語なら接続状態
         // （`seed_right_id`）だけを引き継ぎ、表記は空に戻す。
         if !encoded.hist_func[encoded.hist_func.len() - 1] {
             encoded.seed_surface = self.index.surface(nearest.surface_id).to_string();
             encoded.seed_lemma = self.index.lemma(nearest.surface_id).to_string();
-            encoded.seed_particle = particle.to_string();
+            encoded.seed_particle = particle;
         }
         encoded
     }
 
     /// `text` の末尾から最大 `max_slots` 語を後ろ向きに最長一致で拾う。
     ///
-    /// 返すのは直近順のエントリ番号で、先頭が文脈を終える語。 未知の 1 文字は
-    /// 語として数えずに読み飛ばすので、`.nv2b` に載らない漢字を挟んでいても
+    /// 返すのは直近順の `(entry_idx, start_byte, end_byte)` で、先頭が文脈を終える語。
+    /// 未知の 1 文字は語として数えずに読み飛ばすので、`.nv2b` に載らない漢字を挟んでいても
     /// その手前の語は拾える。
-    fn walk_back(&self, text: &str, max_slots: usize, table: &SurfaceHash) -> Vec<usize> {
+    fn walk_back(
+        &self,
+        text: &str,
+        max_slots: usize,
+        table: &SurfaceHash,
+    ) -> Vec<(usize, usize, usize)> {
         let bounds = char_bounds(text);
-        let mut words: Vec<usize> = Vec::with_capacity(max_slots);
+        let mut words: Vec<(usize, usize, usize)> = Vec::with_capacity(max_slots);
         let mut end = bounds.len() - 1;
         while words.len() < max_slots && end > 0 {
             let mut hit = None;
             for start in end.saturating_sub(MAX_SURFACE_CHARS)..end {
                 if let Some(entry_idx) = table.get(&self.index, &text[bounds[start]..bounds[end]]) {
-                    hit = Some((entry_idx, start));
+                    hit = Some((entry_idx, bounds[start], bounds[end], start));
                     break;
                 }
             }
             match hit {
-                Some((entry_idx, start)) => {
-                    words.push(entry_idx);
+                Some((entry_idx, sb, eb, start)) => {
+                    words.push((entry_idx, sb, eb));
                     end = start;
                 }
                 None => end -= 1,
@@ -2704,30 +2781,86 @@ impl NayutaEngine {
         words
     }
 
-    /// 文脈末尾の助詞（最大 3 文字）を本文から切り離す。
-    ///
-    /// 助詞の判定は `pos_is_particle` を優先し、表に助詞フラグが無いバンドルでは
-    /// `PARTICLE_CHARS` の文字集合で代用する。
-    fn split_trailing_particle<'a>(
+    /// `walk_back` が拾った語列（直近順）の各語に対し、同表記の別品詞行を含めて
+    /// `word_cost + connection_cost` 最小の品詞行へ割り当て直す。
+    fn disambiguate_word_pos(
         &self,
-        text: &'a str,
+        text: &str,
+        words: &mut [(usize, usize, usize)],
         table: &SurfaceHash,
-    ) -> (&'a str, &'a str) {
-        let mut split = None;
-        let mut start = text.len();
-        for _ in 0..MAX_PARTICLE_CHARS {
-            let Some(prev) = prev_char_start(text, start) else {
-                break;
-            };
-            if self.is_particle_surface(&text[prev..], table) {
-                split = Some(prev);
+    ) {
+        let n = words.len();
+        if n == 0 {
+            return;
+        }
+        // 前向き（古い語→新しい語）に並べて各位置の品詞候補を集める。
+        let mut cands: Vec<Vec<usize>> = Vec::with_capacity(n);
+        for &(default_idx, start, end) in words.iter().rev() {
+            let entries = table.collect_entries(&self.index, &text[start..end]);
+            cands.push(if entries.is_empty() {
+                vec![default_idx]
+            } else {
+                entries
+            });
+        }
+        let mut dp: Vec<Vec<i64>> = Vec::with_capacity(n);
+        let mut back: Vec<Vec<usize>> = Vec::with_capacity(n);
+        for t in 0..n {
+            // `words` は逆順なので、前向き位置 t に対応する元要素は `n - 1 - t`。
+            let (_, start, _) = words[n - 1 - t];
+            let has_gap = t > 0 && words[n - t].2 != start;
+            let k = cands[t].len();
+            let mut costs = vec![0i64; k];
+            let mut prevs = vec![0usize; k];
+            for (c_i, &c_idx) in cands[t].iter().enumerate() {
+                let c_ent = self.index.entry(c_idx);
+                if t == 0 || has_gap {
+                    costs[c_i] = c_ent.word_cost as i64
+                        + self.connection_cost(BOS_RIGHT_ID, c_ent.left_id) as i64;
+                } else {
+                    let mut best = i64::MAX;
+                    let mut best_p = 0usize;
+                    for (p_i, &p_idx) in cands[t - 1].iter().enumerate() {
+                        let p_ent = self.index.entry(p_idx);
+                        let score = dp[t - 1][p_i]
+                            + c_ent.word_cost as i64
+                            + self.connection_cost(p_ent.right_id, c_ent.left_id) as i64;
+                        if score < best {
+                            best = score;
+                            best_p = p_i;
+                        }
+                    }
+                    costs[c_i] = best;
+                    prevs[c_i] = best_p;
+                }
             }
-            start = prev;
+            dp.push(costs);
+            back.push(prevs);
         }
-        match split {
-            Some(pos) => (&text[..pos], &text[pos..]),
-            None => (text, ""),
+        let mut cur = dp[n - 1]
+            .iter()
+            .enumerate()
+            .min_by_key(|&(_, &c)| c)
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        for t in (0..n).rev() {
+            words[n - 1 - t].0 = cands[t][cur];
+            cur = back[t][cur];
         }
+    }
+
+    /// 辞書エントリが助詞か（`pos_is_particle` 優先、表が空なら `PARTICLE_CHARS` 互換）。
+    fn is_particle_entry(&self, entry_idx: usize, slice: &str) -> bool {
+        let entry = self.index.entry(entry_idx);
+        if !self.pos_is_particle.is_empty() {
+            return self
+                .pos_is_particle
+                .get(entry.left_id as usize)
+                .copied()
+                .unwrap_or(0)
+                != 0;
+        }
+        !slice.is_empty() && slice.chars().all(|ch| PARTICLE_CHARS.contains(ch))
     }
 
     /// `slice` を助詞として扱えるか。
@@ -2736,16 +2869,7 @@ impl NayutaEngine {
             return false;
         }
         if let Some(entry_idx) = table.get(&self.index, slice) {
-            let entry = self.index.entry(entry_idx);
-            if self
-                .pos_is_particle
-                .get(entry.left_id as usize)
-                .copied()
-                .unwrap_or(0)
-                != 0
-            {
-                return true;
-            }
+            return self.is_particle_entry(entry_idx, slice);
         }
         slice.chars().all(|ch| PARTICLE_CHARS.contains(ch))
     }
@@ -4842,19 +4966,21 @@ mod left_context_tests {
     ///
     /// `left_id` は品詞 id（`0` 名詞 / `1` 助詞 / `2` 動詞）。 最後の 1 件は同じ
     /// 表記が別の読みで載る例で、表層表が最も安い 1 件だけを残すことを見る。
-    const ENTRIES: [(&str, u32, u16, u16, i32, i32); 7] = [
+    const ENTRIES: [(&str, u32, u16, u16, i32, i32); 9] = [
         ("えき", 3, 0, 12, 3000, 8),
         ("きしゃ", 2, 0, 12, 4000, 7),
         ("てつどうはくぶつかん", 0, 0, 12, 5000, 42),
         ("で", 4, 1, 31, 800, -1),
         ("の", 1, 1, 31, 900, -1),
         ("はしった", 5, 2, 40, 6000, 11),
+        ("こんにちは", 6, 0, 50, 4500, 15),
+        ("にち", 7, 0, 12, 5500, 16),
         ("きしや", 2, 0, 12, 2000, 7),
     ];
     /// 表記 id 順の表層。
-    const SURFACES: [&str; 6] = ["鉄道博物館", "の", "汽車", "駅", "で", "走った"];
+    const SURFACES: [&str; 8] = ["鉄道博物館", "の", "汽車", "駅", "で", "走った", "こんにちは", "にち"];
     /// 同じ並びの辞書形。
-    const LEMMAS: [&str; 6] = ["鉄道博物館", "の", "汽車", "駅", "で", "走る"];
+    const LEMMAS: [&str; 8] = ["鉄道博物館", "の", "汽車", "駅", "で", "走る", "こんにちは", "にち"];
 
     fn u32_bytes(values: &[u32]) -> Vec<u8> {
         values.iter().flat_map(|v| v.to_le_bytes()).collect()
@@ -5059,7 +5185,8 @@ mod left_context_tests {
         assert_eq!(encoded.seed_surface, "鉄道博物館");
         assert_eq!(encoded.seed_lemma, "鉄道博物館");
         assert_eq!(encoded.seed_particle, "の");
-        assert_eq!(encoded.seed_right_id, 12);
+        // 直後の読みは「の」(right_id=31) から接続する。
+        assert_eq!(encoded.seed_right_id, 31);
         // 助詞は seed 側に回るので履歴には残さない。
         assert_eq!(encoded.hist_ids, vec![42]);
         assert_eq!(encoded.hist_func, vec![false]);
@@ -5113,6 +5240,18 @@ mod left_context_tests {
         assert_eq!(encoded.seed_lemma, "走る");
         assert_eq!(encoded.seed_particle, "");
         assert_eq!(encoded.seed_right_id, 40);
+    }
+
+    #[test]
+    fn a_non_particle_word_ending_with_a_particle_char_is_not_split() {
+        let engine = engine();
+        // 「にち」が辞書に載っていても、「こんにちは」全体が 1 語なら末尾「は」を引き剥がさない。
+        let encoded = engine.encode_left_context("こんにちは");
+        assert_eq!(encoded.seed_surface, "こんにちは");
+        assert_eq!(encoded.seed_particle, "");
+        assert_eq!(encoded.seed_right_id, 50);
+        assert_eq!(encoded.hist_ids, vec![15]);
+        assert_eq!(encoded.hist_func, vec![false]);
     }
 
     #[test]

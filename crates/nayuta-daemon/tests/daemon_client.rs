@@ -160,8 +160,13 @@ fn real_conversion_live_converts_and_commits_over_the_socket() {
     assert_eq!(update.preedit[0].text, "きょ");
     update = client.process_key(session, &KeyEvent::ch('u'), None, None).unwrap();
     assert_eq!(update.live_convert_after_ms, Some(500));
-    assert_eq!(update.preedit.len(), 1);
     assert_eq!(update.preedit[0].text, "きょう");
+    update = client.process_key(session, &KeyEvent::ch('h'), None, None).unwrap();
+    assert_eq!(update.live_convert_after_ms, None);
+    update = client.process_key(session, &KeyEvent::ch('a'), None, None).unwrap();
+    assert_eq!(update.live_convert_after_ms, Some(500));
+    assert_eq!(update.preedit.len(), 1);
+    assert_eq!(update.preedit[0].text, "きょうは");
 
     // The frontend timer fires: live conversion replaces the reading with a converted word.
     let live = client
@@ -170,7 +175,7 @@ fn real_conversion_live_converts_and_commits_over_the_socket() {
     assert!(live.handled);
     let converted: String = live.preedit.iter().map(|span| span.text.as_str()).collect();
     assert!(!converted.is_empty());
-    assert_ne!(converted, "きょう", "live conversion should change the text");
+    assert_ne!(converted, "きょうは", "live conversion should change the text");
     assert!(live.candidates.is_none());
 
     // Space enters segment conversion, Enter commits and learns.
