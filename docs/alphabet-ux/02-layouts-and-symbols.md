@@ -196,7 +196,8 @@ object KeyboardLayouts {
 - `ABC` キー: `FunctionKey(label = "ABC", action = KeyAction.ALPHABET_TOGGLE, widthWeight = 1.5f)`
 - `あa` キー: `FunctionKey(label = "あa", action = KeyAction.KANA_TOGGLE, widthWeight = 1.2f)`
 - `$` キーの長押し候補: `listOf("¥", "€", "£", "¢")`
-- `(` / `)` の長押し候補: `listOf("[", "{", "<")` / `listOf("]", "}", ">")`
+- `(` / `)` の長押し候補: `listOf("[", "{", "<", "「", "『", "【", "《", "〔")` / `listOf("]", "}", ">", "」", "』", "】", "》", "〕")`
+  （先頭は ASCII のまま。長押しだけで指を離したときの出力を変えないため）
 - `"` / `'` の長押し候補: `listOf("「", "」", "“", "”")` / `listOf("`", "‘", "’")`
 - `-` の長押し候補: `listOf("_", "~", "—")`
 - `⌫` は `supportsSwipeDelete = true`、`Space` は `supportsHorizontalSwipe = true`、`Enter` は `editorContext.enterAction` に連動。
@@ -206,12 +207,18 @@ object KeyboardLayouts {
 ```text
 1 段目:  ~   `   |   •   √   π   ÷   ×   §   Δ                  (各 1.0 = 10.0)
 2 段目:  £   ¢   €   ¥   ^   °   =   {   }   \                  (各 1.0 = 10.0)
-3 段目:  123(1.5)  %   ©   ®   ™   ✓   [   ]   ⌫(1.5)           (1.5 + 7.0 + 1.5 = 10.0)
+3 段目:  123(1.0)  %   ©   ®   ™   「」   ✓   [   ]   ⌫(1.0)      (各 1.0 = 10.0)
 4 段目:  あa(1.5) ABC(1.2) <(0.9) Space(4.0) >(0.9) Enter(1.5)  (計 10.0)
 ```
 
-- `123` キー: `FunctionKey(label = "123", action = KeyAction.SYMBOL_TOGGLE, widthWeight = 1.5f)`（記号 1 ページ目へ戻る）
+- `123` キー: `FunctionKey(label = "123", action = KeyAction.SYMBOL_TOGGLE, widthWeight = 1.0f)`（記号 1 ページ目へ戻る）
+- `「」` キー（3 段目）: `center = "「"`、長押し候補 `listOf("」", "『", "』", "【", "】", "〈", "〉")`。
+  日本語の括弧はこのキーと 1 ページ目の `(` / `)` の長押しで出す（#53）。記号ページは
+  `InputBehavior.QWERTY` でフリック方向を扱わないため、代替の括弧はフリックではなく
+  長押しポップアップに載せる（レンダラも方向のサブラベルを描かない）。
 - この 2 ページで印刷可能な ASCII 記号 32 種（`` ! " # $ % & ' ( ) * + , - . / : ; < = > ? @ [ \ ] ^ _ ` { | } ~ ``）をすべて網羅する。
+- 日本語の括弧は `「」『』【】〈〉《》〔〕` の 10 種をこの 2 ページで網羅する
+  （ASCII と違って全角括弧は `"` `'` の長押しにも一部がある）。
 
 ---
 

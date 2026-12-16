@@ -117,8 +117,14 @@ class AlphabetLayoutsTest {
 
         assertEquals(listOf("¥", "€", "£", "¢"), keyOf("$").longPressPopup)
         assertEquals(listOf("_", "~", "—"), keyOf("-").longPressPopup)
-        assertEquals(listOf("[", "{", "<"), keyOf("(").longPressPopup)
-        assertEquals(listOf("]", "}", ">"), keyOf(")").longPressPopup)
+        assertEquals(
+            listOf("[", "{", "<", "「", "『", "【", "《", "〔"),
+            keyOf("(").longPressPopup,
+        )
+        assertEquals(
+            listOf("]", "}", ">", "」", "』", "】", "》", "〕"),
+            keyOf(")").longPressPopup,
+        )
 
         // 2 段目の並び順と通常キーの出力は変えない
         assertEquals(
@@ -127,6 +133,36 @@ class AlphabetLayoutsTest {
         )
         page1.rows[1].keys.filterIsInstance<FlickKey>().forEach { key ->
             assertEquals(key.label, key.center)
+        }
+    }
+
+    @Test
+    fun `記号 2 ページ目の括弧キーはタップと長押しで日本語の括弧を出す`() {
+        val page2 = KeyboardLayouts.symbolPage2()
+        val key = page2.allKeys().filterIsInstance<FlickKey>().first { it.center == "「" }
+
+        assertEquals("「」", key.label)
+        // 記号ページ（QWERTY）はフリック方向を扱わないので、方向は持たせない。
+        assertEquals(null, key.up)
+        assertEquals(null, key.right)
+        assertEquals(null, key.left)
+        assertEquals(null, key.down)
+        assertEquals(listOf("」", "『", "』", "【", "】", "〈", "〉"), key.longPressPopup)
+    }
+
+    @Test
+    fun `記号 1 と 2 ページで日本語の括弧 10 種をすべて出せる`() {
+        val produced = mutableSetOf<String>()
+        for (layout in listOf(KeyboardLayouts.symbolPage1(), KeyboardLayouts.symbolPage2())) {
+            for (key in layout.allKeys().filterIsInstance<FlickKey>()) {
+                produced.add(key.center)
+                listOfNotNull(key.up, key.right, key.left, key.down).forEach { produced.add(it) }
+                produced.addAll(key.longPressPopup)
+            }
+        }
+
+        "「」『』【】〈〉《》〔〕".forEach { bracket ->
+            assertTrue("括弧 '$bracket' を入力できない", produced.contains(bracket.toString()))
         }
     }
 
