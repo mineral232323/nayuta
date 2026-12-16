@@ -21,7 +21,7 @@ pub use model::{
     UPDATE_GITHUB_BASE_ENV, WINDOWS_CHECKSUM_ASSET, WINDOWS_INSTALLER_ASSET, WINDOWS_ZIP_ASSET,
 };
 pub use parse::{
-    is_newer_version, normalize_version, parse_github_releases_json,
+    is_allowed_release_url, is_newer_version, normalize_version, parse_github_releases_json,
     parse_github_releases_json_for_install, parse_github_releases_list, parse_releases_atom_feed,
     parse_sha256_digest, parse_sha256sums, release_supports_install, select_apk_asset,
     verify_sha256_file,

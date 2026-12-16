@@ -22,10 +22,11 @@ use nayuta_decoder::bundle::Bundle;
 use nayuta_decoder::decoder::{DecodeOutput, DecoderParams, NayutaEngine as Stage1Engine};
 use nayuta_proto::{UserDictEntry, UserPos};
 
+use crate::asset_fd::{map_asset, EngineAssetFd, EngineAssetOverrides};
 use crate::assets::{find_bundle, resolve_assets_dir, resolve_data_dir, BUNDLE_NAMES};
 use crate::bert::{
-    BoundaryKatakanaModel, ChoiceLearner, RefinerPathRequest, SurfaceRefiner,
-    DEFAULT_INTRA_THREADS,
+    set_ort_dylib_path_override, BoundaryKatakanaModel, ChoiceLearner, RefinerPathRequest,
+    SurfaceRefiner, DEFAULT_INTRA_THREADS,
 };
 use crate::english::EnglishLexicon;
 use crate::english_words::EnglishWordList;
@@ -33,8 +34,7 @@ use crate::error::{EngineError, Result};
 use crate::lattice::{
     build_segment_candidates, evaluate_segment_ambiguity, fuse_path_score, hira2kata,
     AmbiguityMode, Arc, ArcCandidate, SegmentCandidateInput, CANDIDATES_FOR_READING,
-    CANDIDATES_PER_SPAN, CASCADE_MARGIN, MAX_CANDIDATES, MAX_PATHS, MAX_SUGGESTIONS,
-    PATH_COST_DIV,
+    CANDIDATES_PER_SPAN, CASCADE_MARGIN, MAX_CANDIDATES, MAX_PATHS, MAX_SUGGESTIONS, PATH_COST_DIV,
 };
 use crate::user_dict::UserDictionary;
 use crate::vocab::CharVocab;
@@ -139,6 +139,16 @@ pub struct EngineConfig {
     pub online_learning_enabled: Option<bool>,
     /// ONNX セッションあたりの intra-op スレッド数。
     pub intra_threads: Option<usize>,
+    /// APK 内アセットの差し替え（Android の `AssetManager.openFd()` / メモリ渡し）。
+    ///
+    /// `None` または全フィールド `None` なら、従来どおり `assets_dir` 配下の
+    /// ファイルを読む（Desktop はこのフィールドを設定しない）。
+    pub assets_override: Option<EngineAssetOverrides>,
+    /// ONNX Runtime の動的ライブラリの明示パス。
+    ///
+    /// Android は `nativeLibraryDir/libonnxruntime.so` を渡す。 プロセス内で最初の
+    /// 指定だけが有効（[`set_ort_dylib_path_override`] は `OnceLock`）。
+    pub ort_dylib_path: Option<PathBuf>,
 }
 
 impl EngineConfig {
@@ -248,13 +258,36 @@ impl fmt::Debug for NayutaEngine {
 impl NayutaEngine {
     /// `config` からエンジンを開く（アセット・データディレクトリ未指定なら自動探索）。
     pub fn open(config: EngineConfig) -> Result<Self> {
-        let assets_dir = resolve_assets_dir(config.assets_dir.as_deref())?;
+        let overrides = config.assets_override.clone().unwrap_or_default();
+        // ONNX Runtime の探索より先に明示パスを効かせる（`OnceLock` なので最初の 1 回だけ）。
+        if let Some(path) = config.ort_dylib_path.as_deref() {
+            if !set_ort_dylib_path_override(path) {
+                tracing::debug!(
+                    "ONNX Runtime path override ignored (already set): {}",
+                    path.display()
+                );
+            }
+        }
+
+        // APK のバンドルを fd で渡された場合、`assets_dir` には `dict/*.nv2b` が無い
+        // （APK の中にある）のでディレクトリの検証は行わない。
+        let assets_dir = match overrides.bundle_fd {
+            Some(_) => config.assets_dir.clone().unwrap_or_default(),
+            None => resolve_assets_dir(config.assets_dir.as_deref())?,
+        };
         let data_dir = resolve_data_dir(config.data_dir.as_deref());
 
-        let bundle_path = find_bundle(&assets_dir).ok_or_else(|| {
-            EngineError::AssetMissing(assets_dir.join("dict").join(BUNDLE_NAMES[0]))
-        })?;
-        let bundle = open_bundle(&bundle_path)?;
+        let bundle_path = match overrides.bundle_fd {
+            // 表示用のラベル。実体は fd の指す APK 内アセット。
+            Some(_) => assets_dir.join("dict").join(BUNDLE_NAMES[0]),
+            None => find_bundle(&assets_dir).ok_or_else(|| {
+                EngineError::AssetMissing(assets_dir.join("dict").join(BUNDLE_NAMES[0]))
+            })?,
+        };
+        let bundle = match overrides.bundle_fd {
+            Some(spec) => open_bundle_fd(spec, &bundle_path)?,
+            None => open_bundle(&bundle_path)?,
+        };
         let (stage1, decoder_params) =
             Stage1Engine::from_bundle_with_profile(&bundle).map_err(|e| {
                 EngineError::other(format!(
@@ -272,10 +305,17 @@ impl NayutaEngine {
             .max(1);
 
         let boundary = if env_flag("NAYUTA_BOUNDARY", true) {
-            match BoundaryKatakanaModel::from_file(
-                assets_dir.join("model/boundary_katakana.onnx"),
-                Some(intra_threads),
-            ) {
+            let loaded = match overrides.boundary_fd {
+                // APK 内アセットは `mmap` したスライスから直接セッションを作る。
+                Some(spec) => map_asset(spec).and_then(|mapped| {
+                    BoundaryKatakanaModel::from_bytes(&mapped, Some(intra_threads))
+                }),
+                None => BoundaryKatakanaModel::from_file(
+                    assets_dir.join("model/boundary_katakana.onnx"),
+                    Some(intra_threads),
+                ),
+            };
+            match loaded {
                 Ok(model) => model,
                 Err(e) => {
                     tracing::warn!("boundary katakana model disabled after load error: {e}");
@@ -291,12 +331,29 @@ impl NayutaEngine {
             .unwrap_or_else(|| env_flag("NAYUTA_SURFACE_REFINER", true));
         let refiner = if refiner_enabled {
             // 文字語彙（`vocab_type = "char"`）のモデルだけが `model/vocab.txt` を必要とする。
-            let char_vocab = CharVocab::open(assets_dir.join("model/vocab.txt")).ok();
-            match SurfaceRefiner::load(
-                assets_dir.join("model/surface_refiner.onnx"),
-                char_vocab,
-                Some(intra_threads),
-            ) {
+            let char_vocab = match overrides.char_vocab_bytes.as_deref() {
+                Some(bytes) => {
+                    CharVocab::from_bytes(bytes, assets_dir.join("model/vocab.txt")).ok()
+                }
+                None => CharVocab::open(assets_dir.join("model/vocab.txt")).ok(),
+            };
+            let loaded = match overrides.refiner_fd {
+                Some(spec) => map_asset(spec).and_then(|mapped| {
+                    SurfaceRefiner::from_bytes_with_unigram(
+                        &mapped,
+                        assets_dir.join("model/surface_refiner.onnx"),
+                        overrides.unigram_vocab_bytes.as_deref(),
+                        char_vocab,
+                        Some(intra_threads),
+                    )
+                }),
+                None => SurfaceRefiner::load(
+                    assets_dir.join("model/surface_refiner.onnx"),
+                    char_vocab,
+                    Some(intra_threads),
+                ),
+            };
+            match loaded {
                 Ok(refiner) => refiner,
                 Err(e) => {
                     tracing::warn!("surface refiner disabled after load error: {e}");
@@ -311,7 +368,13 @@ impl NayutaEngine {
             .english_enabled
             .unwrap_or_else(|| env_flag("NAYUTA_ENGLISH", true));
         let english = if english_enabled {
-            match EnglishLexicon::open(assets_dir.join("dict/english.tsv")) {
+            let loaded = match overrides.english_lexicon_bytes.as_deref() {
+                Some(bytes) => {
+                    EnglishLexicon::from_bytes(bytes, assets_dir.join("dict/english.tsv"))
+                }
+                None => EnglishLexicon::open(assets_dir.join("dict/english.tsv")),
+            };
+            match loaded {
                 Ok(lexicon) => {
                     tracing::info!("english lexicon loaded: {} entries", lexicon.len());
                     Some(lexicon)
@@ -775,7 +838,11 @@ impl NayutaEngine {
                     edge.surface.clone()
                 };
                 arcs.push(Arc::new(start, end, chosen.clone(), edge.word_cost));
-                candidates.push(self.refiner_span_candidates(&span, &chosen, refiner.max_candidates()));
+                candidates.push(self.refiner_span_candidates(
+                    &span,
+                    &chosen,
+                    refiner.max_candidates(),
+                ));
                 spans.push(span);
             }
             let request = RefinerPathRequest {
@@ -801,8 +868,7 @@ impl NayutaEngine {
             });
         }
 
-        let requests: Vec<RefinerPathRequest> =
-            aligned.iter().map(|a| a.request.clone()).collect();
+        let requests: Vec<RefinerPathRequest> = aligned.iter().map(|a| a.request.clone()).collect();
         let outputs = refiner.refine_batch(context, right_context, &requests)?;
         if outputs.len() != aligned.len() {
             return Err(EngineError::other(format!(
@@ -911,6 +977,21 @@ fn open_bundle(path: &Path) -> Result<Bundle> {
             Bundle::from_bytes(bytes).map_err(fail)
         }
     }
+}
+
+/// APK 内のバンドルを `(fd, offset, length)` から直接 `mmap` で開く。
+///
+/// `label` はログとエラーメッセージ用（`assets_dir/dict/nayuta_v2_p6.nv2b`）。
+/// 記述子の所有権は Kotlin 側に残るので、ここでは複製しない
+/// （`nayuta_decoder::bundle::Bundle` は `mmap` を所有するため、`close` 後も読める）。
+fn open_bundle_fd(spec: EngineAssetFd, label: &Path) -> Result<Bundle> {
+    Bundle::open_fd(spec.fd, spec.offset, spec.length).map_err(|e| {
+        EngineError::other(format!(
+            "failed to map {} from fd {}: {e}",
+            label.display(),
+            spec.fd
+        ))
+    })
 }
 
 /// `(reading, surface)` がシステム辞書・数詞・英単語として既知か。

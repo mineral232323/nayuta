@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
 
-use nayuta_engine::{Converter, EngineConfig, EngineError, NayutaEngine};
+use nayuta_engine::{Converter, EngineAssetOverrides, EngineConfig, EngineError, NayutaEngine};
 use nayuta_proto::{
     default_config_path, EngineStatus, InputMode, KeyEvent, NayutaConfig, Request, Response,
     SessionAction, SessionId, UiUpdate, UserDictEntry, UserPos, PROTOCOL_VERSION,
@@ -115,6 +115,8 @@ pub struct NayutaRuntime {
     assets: Option<PathBuf>,
     data: Option<PathBuf>,
     intra_threads: Option<usize>,
+    assets_override: Option<EngineAssetOverrides>,
+    ort_dylib_path: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for NayutaRuntime {
@@ -142,7 +144,33 @@ impl NayutaRuntime {
     /// 呼び出し側が読み込み・マージ済みの設定で初期化する（`config.toml` は読まない）。
     ///
     /// CLI フラグや環境変数の上書きを反映済みの設定を渡したいときに使う。
+    /// APK 内アセットを使う Android は
+    /// [`NayutaRuntime::new_with_engine_assets`] を使う。
     pub fn with_user_config(config: RuntimeConfig, user_config: NayutaConfig) -> Self {
+        NayutaRuntime::build(config, user_config, None, None)
+    }
+
+    /// Android JNI 用: APK 内アセットの差し替えと ONNX Runtime の明示パスを添えて初期化する。
+    ///
+    /// `RuntimeConfig` は Desktop（`nayuta-daemon`）が構造体リテラルで組み立てているため
+    /// フィールドを増やさず、Android 固有の 2 つはここで受け取る。
+    /// `config.toml` を読む点は [`NayutaRuntime::new`] と同じ。
+    pub fn new_with_engine_assets(
+        config: RuntimeConfig,
+        assets_override: Option<EngineAssetOverrides>,
+        ort_dylib_path: Option<PathBuf>,
+    ) -> Self {
+        let user_config = load_config_file(&config.resolved_config_path());
+        NayutaRuntime::build(config, user_config, assets_override, ort_dylib_path)
+    }
+
+    /// 共通の組み立て。
+    fn build(
+        config: RuntimeConfig,
+        user_config: NayutaConfig,
+        assets_override: Option<EngineAssetOverrides>,
+        ort_dylib_path: Option<PathBuf>,
+    ) -> Self {
         NayutaRuntime {
             engine: RwLock::new(None),
             status: AtomicU8::new(status_code(EngineStatus::Loading)),
@@ -154,6 +182,8 @@ impl NayutaRuntime {
             assets: config.assets,
             data: config.data,
             intra_threads: config.intra_threads,
+            assets_override,
+            ort_dylib_path,
         }
     }
 
@@ -193,6 +223,9 @@ impl NayutaRuntime {
             intra_threads: Some(self.intra_threads.unwrap_or(intra_threads)),
             // 学習器を開くかどうかはユーザー設定を見てから決める。
             online_learning_enabled: Some(cfg.online_learning),
+            // Android の APK 内アセット（`AssetManager.openFd()`）と ONNX Runtime の明示パス。
+            assets_override: self.assets_override.clone(),
+            ort_dylib_path: self.ort_dylib_path.clone(),
             ..EngineConfig::default()
         };
         match NayutaEngine::open(engine_config) {
@@ -368,7 +401,9 @@ impl NayutaRuntime {
             None => &NULL_CONVERTER,
         };
         let status = self.engine_status();
-        let mut session = session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut session = session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         Ok(f(&mut session, converter, status))
     }
 
@@ -669,9 +704,7 @@ impl NayutaRuntime {
                 reading,
                 surface,
                 pos,
-            } => {
-                done(self.user_dict_set_pos(reading, surface, *pos).map(|_| ()))
-            }
+            } => done(self.user_dict_set_pos(reading, surface, *pos).map(|_| ())),
             Request::UserDictRemove { reading, surface } => {
                 done(self.user_dict_remove(reading, surface).map(|_| ()))
             }
