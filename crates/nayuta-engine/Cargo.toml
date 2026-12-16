@@ -18,3 +18,8 @@ flate2.workspace = true
 indexmap.workspace = true
 dirs.workspace = true
 tempfile.workspace = true
+# APK 内アセットの直接 `mmap`（`asset_fd.rs`）。`libc` は `dup(2)` にだけ使う。
+memmap2.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

@@ -1,0 +1,23 @@
+[package]
+name = "nayuta-android-jni"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Android JNI bridge (libnayuta_android.so): APK asset mmap loading and the in-process Nayuta runtime API"
+
+[lib]
+name = "nayuta_android"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+nayuta-engine = { path = "../nayuta-engine" }
+nayuta-runtime = { path = "../nayuta-runtime" }
+nayuta-proto = { path = "../nayuta-proto" }
+nayuta-updater = { path = "../nayuta-updater" }
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+jni.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

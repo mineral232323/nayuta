@@ -615,7 +615,7 @@ impl SurfaceRefiner {
         let session = builder
             .commit_from_file(&model)
             .map_err(|e| ort_error("failed to open surface_refiner.onnx", e))?;
-        Self::assemble(session, model, unigram_path.as_ref(), char_vocab)
+        Self::assemble(session, model, unigram_path.as_ref(), None, char_vocab)
     }
 
     /// 生の ONNX バイト列から読み込む（Android の `mmap` スライス経路）。
@@ -628,6 +628,22 @@ impl SurfaceRefiner {
         char_vocab: Option<CharVocab>,
         intra_threads: Option<usize>,
     ) -> Result<Option<Self>> {
+        Self::from_bytes_with_unigram(bytes, model_path, None, char_vocab, intra_threads)
+    }
+
+    /// 生の ONNX バイト列 + メモリ上の `unigram_vocab.tsv` から読み込む。
+    ///
+    /// Android は `unigram_vocab.tsv` を `AssetManager.openFd()` で開けない（小さくても
+    /// 圧縮格納され得る）ため、`readBytes()` した中身を `unigram_bytes` で渡す。
+    /// `unigram_bytes` が `None` なら `model_path` と同じディレクトリの
+    /// `unigram_vocab.tsv` をファイルから読む（Desktop と同じ挙動）。
+    pub fn from_bytes_with_unigram(
+        bytes: &[u8],
+        model_path: impl AsRef<Path>,
+        unigram_bytes: Option<&[u8]>,
+        char_vocab: Option<CharVocab>,
+        intra_threads: Option<usize>,
+    ) -> Result<Option<Self>> {
         if bytes.is_empty() {
             return Ok(None);
         }
@@ -637,7 +653,7 @@ impl SurfaceRefiner {
         let session = builder
             .commit_from_memory(bytes)
             .map_err(|e| ort_error("failed to open surface_refiner.onnx from memory", e))?;
-        Self::assemble(session, model, &unigram_path, char_vocab)
+        Self::assemble(session, model, &unigram_path, unigram_bytes, char_vocab)
     }
 
     /// ONNX セッションのビルダ（スレッド数・最適化レベルは全読み込み経路で共通）。
@@ -658,10 +674,14 @@ impl SurfaceRefiner {
     }
 
     /// メタデータを読み、語彙と動作点を確定させて [`SurfaceRefiner`] を組み立てる。
+    ///
+    /// `unigram_bytes` が `Some` なら `unigram_vocab.tsv` をメモリから読む
+    /// （Android の `AssetManager` 経路）。`None` なら `unigram_path` をファイルから読む。
     fn assemble(
         session: Session,
         model: PathBuf,
         unigram_path: &Path,
+        unigram_bytes: Option<&[u8]>,
         char_vocab: Option<CharVocab>,
     ) -> Result<Option<Self>> {
         let (
@@ -747,10 +767,15 @@ impl SurfaceRefiner {
         };
 
         let vocab = if vocab_type == VOCAB_TYPE_SUBWORD {
-            if !unigram_path.exists() {
-                return Err(EngineError::AssetMissing(unigram_path.to_path_buf()));
-            }
-            let unigram = UnigramVocab::open(unigram_path)?;
+            let unigram = match unigram_bytes {
+                Some(bytes) => UnigramVocab::from_bytes(bytes, unigram_path.to_path_buf())?,
+                None => {
+                    if !unigram_path.exists() {
+                        return Err(EngineError::AssetMissing(unigram_path.to_path_buf()));
+                    }
+                    UnigramVocab::open(unigram_path)?
+                }
+            };
             RefinerVocab::Subword(unigram.with_special_tokens(
                 cls_id.unwrap_or(unigram.cls()),
                 sep_id.unwrap_or(unigram.sep()),

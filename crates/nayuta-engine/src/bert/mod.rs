@@ -4,7 +4,7 @@ mod boundary;
 mod learner;
 mod refiner;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 pub use boundary::{
@@ -93,13 +93,37 @@ fn existing_candidate(path: &std::path::Path) -> Option<PathBuf> {
     None
 }
 
+/// 明示指定された ONNX Runtime の動的ライブラリパス。
+///
+/// Android の `Application.onCreate()` が `nativeLibraryDir/libonnxruntime.so` を渡す。
+/// プロセスで最初の 1 回だけが採用される（[`set_ort_dylib_path_override`]）。
+static ORT_DYLIB_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
+
+/// ONNX Runtime の動的ライブラリ探索を明示パスで上書きする。
+///
+/// `ORT_DYLIB_PATH` より優先する。 `OnceLock` なので最初の呼び出しだけが通り、以降は
+/// 何もせず `false` を返す（2 回目以降の設定と、ライブラリの再ロードは行わない）。
+pub fn set_ort_dylib_path_override(path: impl AsRef<Path>) -> bool {
+    ORT_DYLIB_OVERRIDE.set(path.as_ref().to_path_buf()).is_ok()
+}
+
 /// Discovers the ONNX Runtime dynamic library.
 ///
-/// Order: `ORT_DYLIB_PATH` → platform package paths (Linux: `<prefix>/lib/nayuta/libonnxruntime.so`
+/// Order: [`set_ort_dylib_path_override`] (Android の `nativeLibraryDir/libonnxruntime.so`)
+/// → `ORT_DYLIB_PATH` → platform package paths (Linux: `<prefix>/lib/nayuta/libonnxruntime.so`
 /// for a prefix install, `/usr/lib/nayuta/libonnxruntime.so`,
 /// `/usr/lib/nayuta/libonnxruntime.so.1.31.1`) → executable directory → plain [`SYSTEM_DYLIB`]
 /// (resolved by the dynamic loader).
 pub fn onnx_runtime_library_path() -> Option<PathBuf> {
+    if let Some(explicit) = ORT_DYLIB_OVERRIDE.get() {
+        if explicit.is_file() {
+            return Some(explicit.clone());
+        }
+        tracing::warn!(
+            "ONNX Runtime override is not a readable file: {}",
+            explicit.display()
+        );
+    }
     if let Some(explicit) = std::env::var_os("ORT_DYLIB_PATH") {
         let path = PathBuf::from(explicit);
         if path.is_file() {

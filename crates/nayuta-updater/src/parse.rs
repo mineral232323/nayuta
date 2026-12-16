@@ -152,20 +152,48 @@ pub fn select_apk_asset(release: &ReleaseInfo) -> Option<&ReleaseAsset> {
 /// `https` のみを許し、ホストは `github.com` / `api.github.com` /
 /// `*.githubusercontent.com` に限定する。
 fn is_allowed_apk_url(url: &str) -> bool {
-    let Some((scheme, rest)) = url.split_once("://") else {
+    https_host(url).is_some_and(is_allowed_host)
+}
+
+/// アプリから開いてよいリリースページ / ダウンロード URL か。
+///
+/// Android の `UpdateNotifier` / `SettingsActivity` が通知や「Releases を開く」から
+/// ブラウザを起動する前に、必ずこの関数で検証する（`UpdateUrls.kt` 相当）。
+///
+/// * スキームは `https` のみ（`http` / `file` / `intent` は不可）
+/// * ホストは `github.com` / `api.github.com` / `*.githubusercontent.com`
+/// * `github.com` と `api.github.com` はパスもリリース関連（`/releases` か `/repos/`）に限る。
+///   成果物の実体を配る `*.githubusercontent.com` はパスに `/releases` を含まないため、
+///   ホストの許可だけで判定する（APK の自動選択と同じ基準）。
+pub fn is_allowed_release_url(url: &str) -> bool {
+    let Some(host) = https_host(url) else {
         return false;
     };
-    if !scheme.eq_ignore_ascii_case("https") {
+    if !is_allowed_host(host) {
         return false;
+    }
+    if host.to_ascii_lowercase().ends_with(".githubusercontent.com") {
+        return true;
+    }
+    let lower = url.to_ascii_lowercase();
+    lower.contains("/releases") || lower.contains("/repos/")
+}
+
+/// `https://` の URL からホスト部（ポート・認証情報を除く）を取り出す。
+fn https_host(url: &str) -> Option<&str> {
+    let (scheme, rest) = url.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("https") {
+        return None;
     }
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     // 認証情報（`user:pass@`）とポートはホスト判定に含めない。
     let host_port = authority.rsplit('@').next().unwrap_or_default();
-    let host = host_port
-        .split(':')
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
+    Some(host_port.split(':').next().unwrap_or_default())
+}
+
+/// リリース配布物を置いてよいホストか。
+fn is_allowed_host(host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
     host == "github.com" || host == "api.github.com" || host.ends_with(".githubusercontent.com")
 }
 
@@ -809,5 +837,55 @@ mod tests {
         for broken in ["", "abc", "1.2", "1.2.3.4", "v1.2.x", "-pre", "v-1.2.3"] {
             assert_eq!(normalize_version(broken), None, "{broken} は読めない");
         }
+    }
+
+    #[test]
+    fn release_urls_must_be_https_github_release_pages() {
+        // 通知からブラウザを開いてよい URL。
+        assert!(is_allowed_release_url(
+            "https://github.com/mineral232323/nayuta/releases/tag/v0.3.4"
+        ));
+        assert!(is_allowed_release_url(
+            "https://github.com/mineral232323/nayuta/releases/download/v0.3.4/nayuta-0.3.4-release.apk"
+        ));
+        assert!(is_allowed_release_url(
+            "https://api.github.com/repos/mineral232323/nayuta/releases/latest"
+        ));
+        assert!(is_allowed_release_url(
+            "https://objects.githubusercontent.com/github-production-release-asset/x.apk"
+        ));
+
+        // スキーム・ホスト・パスのいずれかが外れれば開かない。
+        for unsafe_url in [
+            "http://github.com/mineral232323/nayuta/releases/tag/v0.3.4",
+            "file:///data/local/tmp/nayuta.apk",
+            "intent://scan/#Intent;scheme=zxing;end",
+            "https://github.com.evil.example/nayuta/releases/tag/v0.3.4",
+            "https://evil.example.com/releases/tag/v0.3.4",
+            "https://github.com/mineral232323/nayuta",
+            "https://github.com/mineral232323/nayuta/raw/main/README.md",
+            "",
+            "github.com/nayuta/releases",
+        ] {
+            assert!(
+                !is_allowed_release_url(unsafe_url),
+                "{unsafe_url} は許可しない"
+            );
+        }
+    }
+
+    #[test]
+    fn release_url_host_matching_ignores_case_and_credentials() {
+        assert!(is_allowed_release_url(
+            "https://GitHub.com/owner/repo/releases/tag/v1.0.0"
+        ));
+        assert!(is_allowed_release_url(
+            "https://user:pass@github.com/owner/repo/releases/tag/v1.0.0"
+        ));
+        assert!(is_allowed_release_url(
+            "https://github.com:443/owner/repo/releases/tag/v1.0.0"
+        ));
+        assert_eq!(https_host("https://GitHub.com/a/b"), Some("GitHub.com"));
+        assert_eq!(https_host("http://github.com/a/b"), None);
     }
 }

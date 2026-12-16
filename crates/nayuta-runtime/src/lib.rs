@@ -4,7 +4,8 @@
 //! Android JNI（インプロセス、ソケット不使用）からも同じ API を使う。
 //!
 //! * エンジン [`NayutaEngine`](nayuta_engine::NayutaEngine) の非同期 / 同期ロードと
-//!   [`EngineStatus`](nayuta_proto::EngineStatus) の管理
+//!   [`EngineStatus`](nayuta_proto::EngineStatus) の管理。 APK 内アセットの直接 `mmap` と
+//!   ONNX Runtime の明示パスは [`NayutaRuntime::new_with_engine_assets`] で渡す（Android）。
 //! * セッション [`Session`](nayuta_session::Session) の生成・破棄と全
 //!   [`Request`](nayuta_proto::Request) のディスパッチ
 //! * `config.toml` の永続化と即時反映（ユーザー辞書・確定履歴学習・英単語ファイルを含む）

@@ -19,6 +19,7 @@
 
 #![deny(missing_debug_implementations)]
 
+mod asset_fd;
 mod assets;
 mod bert;
 mod engine;
@@ -31,13 +32,15 @@ mod unigram_vocab;
 mod user_dict;
 mod vocab;
 
+pub use asset_fd::{EngineAssetFd, EngineAssetOverrides};
 pub use assets::{
     find_bundle, resolve_assets_dir, resolve_data_dir, ASSETS_ENV, BUNDLE_NAMES, DATA_ENV,
 };
 pub use bert::{
     collate_refiner_batch, encode_chars, encode_refiner_input, encode_refiner_input_full,
-    encode_refiner_input_with_vocab, parse_vocab, BoundaryKatakanaModel, BoundaryPrediction,
-    ChoiceEntry, ChoiceLearner, ChoiceLearnerState, CollatedRefinerBatch, EncodedRefinerInput,
+    encode_refiner_input_with_vocab, onnx_runtime_library_path, parse_vocab,
+    set_ort_dylib_path_override, BoundaryKatakanaModel, BoundaryPrediction, ChoiceEntry,
+    ChoiceLearner, ChoiceLearnerState, CollatedRefinerBatch, EncodedRefinerInput,
     RefinerInputOptions, RefinerOutput, RefinerPathRequest, RefinerVocab, SurfaceRefiner,
     BONUS_MAX, BONUS_PER_CHOICE, BOUNDARY_ASSET, DEFAULT_INTRA_THREADS, DEFAULT_PAD_ID,
     DEFAULT_UNK_ID, MAX_ENTRIES, STATE_KIND, STATE_VERSION, VOCAB_TYPE_CHAR, VOCAB_TYPE_SUBWORD,
