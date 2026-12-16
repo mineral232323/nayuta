@@ -296,8 +296,10 @@ log "installing ONNX Runtime (libonnxruntime.so)"
 install_file "$BUNDLE/lib/nayuta/libonnxruntime.so" "$LIB_DIR/libonnxruntime.so" 0755
 
 log "installing dictionary and model assets"
-[ -f "$BUNDLE/share/nayuta/assets/dict/lexicon.ndict" ] ||
-  die "bundle is missing share/nayuta/assets/dict/lexicon.ndict"
+[ -f "$BUNDLE/share/nayuta/assets/dict/nayuta_v2_p6.nv2b" ] ||
+  die "bundle is missing share/nayuta/assets/dict/nayuta_v2_p6.nv2b"
+[ -f "$BUNDLE/share/nayuta/assets/model/boundary_katakana.onnx" ] ||
+  die "bundle is missing share/nayuta/assets/model/boundary_katakana.onnx"
 run mkdir -p "$DATA_DIR"
 # A development setup often leaves assets/ as a symlink into a source tree. Copying into it would
 # either fail cryptically or write into that tree, so replace the link instead of following it.
