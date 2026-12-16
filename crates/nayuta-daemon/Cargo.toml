@@ -14,15 +14,14 @@ name = "nayuta-daemon"
 path = "src/main.rs"
 
 [dependencies]
-nayuta-engine = { path = "../nayuta-engine" }
 nayuta-proto = { path = "../nayuta-proto" }
+nayuta-runtime = { path = "../nayuta-runtime" }
 nayuta-session = { path = "../nayuta-session" }
 interprocess.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 clap.workspace = true
-toml.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

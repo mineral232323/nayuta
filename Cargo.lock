@@ -711,12 +711,11 @@ dependencies = [
  "interprocess",
  "libc",
  "nayuta-client",
- "nayuta-engine",
  "nayuta-proto",
+ "nayuta-runtime",
  "nayuta-session",
  "tempfile",
  "thiserror",
- "toml 0.8.23",
  "tracing",
  "tracing-subscriber",
  "widestring",
@@ -767,6 +766,19 @@ dependencies = [
  "serde",
  "thiserror",
  "toml 0.8.23",
+]
+
+[[package]]
+name = "nayuta-runtime"
+version = "0.3.4"
+dependencies = [
+ "nayuta-engine",
+ "nayuta-proto",
+ "nayuta-session",
+ "tempfile",
+ "thiserror",
+ "toml 0.8.23",
+ "tracing",
 ]
 
 [[package]]

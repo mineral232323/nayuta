@@ -6,6 +6,7 @@ members = [
     "crates/nayuta-cli",
     "crates/nayuta-proto",
     "crates/nayuta-session",
+    "crates/nayuta-runtime",
     "crates/nayuta-daemon",
     "crates/nayuta-client",
     "crates/nayuta-client-ffi",
