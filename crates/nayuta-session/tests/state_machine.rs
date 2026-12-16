@@ -2021,6 +2021,22 @@ fn suggest_english_queries_converter_and_records_accepted_words_even_in_alphanum
     let candidates = update.candidates.expect("learned candidate");
     assert_eq!(candidates.items[0].surface, "helix");
     assert_eq!(session.state(), SessionState::Idle);
+
+    // 設定 `english_prediction = false` で予測も学習記録も止まる。
+    let cfg = nayuta_proto::NayutaConfig {
+        english_prediction: false,
+        ..Default::default()
+    };
+    session.apply_config(&cfg);
+    let update = send_action(
+        &mut session,
+        InputAction::SuggestEnglish {
+            prefix: "hel".to_string(),
+            limit: 5,
+        },
+        &converter,
+    );
+    assert!(update.candidates.is_none());
 }
 
 #[test]

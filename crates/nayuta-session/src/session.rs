@@ -169,6 +169,7 @@ pub struct Session {
     auto_user_dict: bool,
     ambiguous_focus: bool,
     live_ambiguous_candidates: bool,
+    english_prediction: bool,
     /// Whether the current `LatinComposing` session was entered automatically (from lowercase
     /// `AutoEnglishMode::Auto`) rather than explicitly via `Shift + letter`.
     auto_latin: bool,
@@ -197,6 +198,7 @@ impl fmt::Debug for Session {
             .field("right_context", &self.right_context)
             .field("ambiguous_focus", &self.ambiguous_focus)
             .field("live_ambiguous_candidates", &self.live_ambiguous_candidates)
+            .field("english_prediction", &self.english_prediction)
             .field("auto_latin", &self.auto_latin)
             .field("mode", &self.mode)
             .finish()
@@ -274,6 +276,7 @@ impl Session {
             right_context: String::new(),
             ambiguous_focus: true,
             live_ambiguous_candidates: false,
+            english_prediction: true,
             auto_latin: false,
             mode: InputMode::Hiragana,
         }
@@ -299,6 +302,7 @@ impl Session {
         self.auto_user_dict = config.auto_user_dict;
         self.ambiguous_focus = config.ambiguous_focus;
         self.live_ambiguous_candidates = config.live_ambiguous_candidates;
+        self.english_prediction = config.english_prediction;
     }
 
     /// Configured live-conversion delay in milliseconds.
@@ -556,10 +560,13 @@ impl Session {
                 self.action_backspace(surrounding_context, converter, engine_status)
             }
             InputAction::SuggestEnglish { prefix, limit } => {
+                if !self.english_prediction {
+                    return UiUpdate::passthrough();
+                }
                 suggest_english(prefix, *limit, converter)
             }
             InputAction::RecordAcceptedEnglish(word) => {
-                if !word.trim().is_empty() {
+                if self.english_prediction && !word.trim().is_empty() {
                     converter.record_accepted_english(word);
                 }
                 UiUpdate::passthrough()
