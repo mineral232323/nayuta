@@ -1,7 +1,6 @@
 package com.nayuta.ime.settings
 
 import com.nayuta.ime.update.ReleaseInfo
-import com.nayuta.ime.update.SemVer
 import com.nayuta.ime.update.UpdateManager
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -256,7 +255,8 @@ class SettingsNavigationTest {
     /** テスト用のリリース（v0.2.19）。 */
     private val release = ReleaseInfo(
         tagName = "v0.2.19",
-        version = SemVer(0, 2, 19),
+        available = true,
+        version = "0.2.19",
         name = "v0.2.19",
         notes = "- 設定画面を整理しました",
         htmlUrl = "https://github.com/mineral232323/Nayuta/releases/tag/v0.2.19",

@@ -1373,7 +1373,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
             }
         }
 
-        // 2) 薄い層のオンライン更新（設定で有効なときだけ LatticeConverter 側で反映）。
+        // 2) 確定履歴の学習（Rust の `ChoiceLearner`。設定で有効なときだけ反映される）。
         //    先行文節の確定表記を逐次コンテキストへ足しながら渡す。
         val engine = converter
         val executor = convertExecutor

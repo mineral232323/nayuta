@@ -1,17 +1,19 @@
 package com.nayuta.ime.converter
 
 import android.content.Context
-import com.nayuta.ime.converter.v2.V2HybridConverter
+import com.nayuta.ime.rust.NayutaRustBridge
 
 /**
  * 変換エンジンの生成点。**ここが差し替え点の唯一の場所**。
  *
- * 現在は v2 Stage 1（ネイティブ `libnayuta_decoder.so` + `nayuta_v2_p6.nv2b`）と
- * v1 Stage 2（`surface_refiner.onnx`）を組み合わせた [V2HybridConverter] を返す。
- * 実装を入れ替えるときは [create] の中の一行だけを変えればよい。
+ * `docs/rust-unification.md` Phase 3 で、変換の実体は
+ * `crates/nayuta-android-jni`（`libnayuta_android.so`）へ移った。Kotlin 側の
+ * 旧実装（`converter/v2` の Stage 1 ラッパ、`converter/bert` の ONNX 推論、
+ * `converter/dict` のラティス）はすべて削除済みで、[RustConverter] が
+ * JSON を [Segment] へ写すだけになる。
  *
- * [Context] を渡してあるのは、実装が assets から辞書・ONNX・ネイティブバンドルを
- * 読む必要があるため。
+ * [Context] を渡してあるのは、Rust のランタイムが APK 内アセット
+ * （`.nv2b` / `.onnx`）の fd を受け取る必要があるため。
  */
 object Converters {
 
@@ -26,10 +28,19 @@ object Converters {
 
     // ======================= 差し替え点 =======================
     private fun create(context: Context): Converter {
-        // v2: ネイティブ Stage 1（libnayuta_decoder.so + nayuta_v2_p6.nv2b）と
-        // v1 Stage 2（surface_refiner.onnx）を組み合わせたハイブリッド変換。
-        // .so やバンドルが無い端末では、この実装自身がかな入力へ安全に落ちる。
-        return V2HybridConverter(context)
+        // ネイティブが使えない端末・環境では、RustConverter 自身が
+        // 「候補なし（読みをそのまま確定）」へ安全に落ちる。
+        return RustConverter(context)
     }
     // ==========================================================
+
+    /** テスト用に生成し直す。 */
+    internal fun resetForTest() {
+        synchronized(this) {
+            instance = null
+        }
+    }
+
+    /** ネイティブが読み込めているか（診断・テスト用）。 */
+    fun isNativeAvailable(): Boolean = NayutaRustBridge.isNativeAvailable()
 }

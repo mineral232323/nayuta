@@ -22,15 +22,13 @@ class UpdateCheckJobService : JobService() {
             try {
                 NayutaSettings.init(applicationContext)
                 val versionName = currentVersionName()
-                val release = UpdateClient().fetchLatestRelease(versionName)
+                // 取得は Kotlin、判定は Rust（`nayuta-updater` の純粋コア）。
+                val release = UpdateClient().fetchLatestRelease(
+                    versionName,
+                    LocalApkDigest.of(applicationContext),
+                )
                 NayutaSettings.lastUpdateCheckMs = System.currentTimeMillis()
-                if (release != null &&
-                    UpdateDecision.isUpdateAvailable(
-                        versionName,
-                        LocalApkDigest.of(applicationContext),
-                        release,
-                    )
-                ) {
+                if (release != null && release.available) {
                     UpdateNotifier.notifyIfNeeded(applicationContext, release)
                 }
             } catch (e: Exception) {

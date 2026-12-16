@@ -5,10 +5,11 @@
 # AGP が自動で keep するので、ここには **JNI とリフレクションでしか触られない
 # ものだけ** を書く。
 
-# ONNX Runtime の Java バインディングは JNI 側からクラス名・メソッド名で引かれる。
-# 難読化するとセッション生成時に UnsatisfiedLinkError / ClassNotFoundException になる。
--keep class ai.onnxruntime.** { *; }
--dontwarn ai.onnxruntime.**
+# 変換・辞書・設定・更新判定の JNI 層（crates/nayuta-android-jni）。
+# ネイティブ側は `Java_com_nayuta_ime_rust_NayutaRustBridge_nativeXxx` という
+# シンボル名で関数を引くため、クラス名とメソッド名を変えてはいけない。
+# 難読化すると全 API が UnsatisfiedLinkError になる。
+-keep class com.nayuta.ime.rust.NayutaRustBridge { *; }
 
 # ネイティブメソッドはシグネチャが JNI と一致していないと解決できない。
 -keepclasseswithmembernames,includedescriptorclasses class * {

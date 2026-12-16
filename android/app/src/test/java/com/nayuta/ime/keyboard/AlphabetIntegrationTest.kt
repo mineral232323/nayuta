@@ -9,6 +9,9 @@ import android.view.View
 import com.nayuta.ime.NayutaSettings
 import com.nayuta.ime.converter.english.EnglishWordPredictor
 import com.nayuta.ime.debug.KeyboardDriver
+import com.nayuta.ime.rust.FakeRustBridge
+import com.nayuta.ime.rust.NayutaRustBridge
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -47,19 +50,27 @@ class AlphabetIntegrationTest {
     private lateinit var predictor: EnglishWordPredictor
     private lateinit var bridge: Bridge
 
+    /** 英語予測の辞書は Rust 側が持つので、テストではフェイクで固定する。 */
+    private lateinit var rustBridge: FakeRustBridge
+
     private val density: Float
         get() = view.resources.displayMetrics.density
 
     @Before
     fun setUp() {
         val context = RuntimeEnvironment.getApplication()
+        // 語彙は Rust（`nayuta-engine::english_words`）が持つ。ここでは
+        // ネイティブ無しでも決定的に動くようフェイクの辞書を与える。
+        rustBridge = FakeRustBridge().apply {
+            englishWords = listOf("hello", "help", "helm", "hero", "world", "word")
+        }
+        NayutaRustBridge.setBackendForTest(rustBridge)
+        NayutaSettings.resetForTest()
+        EnglishWordPredictor.resetForTest()
         NayutaSettings.init(context)
         NayutaSettings.vibrate = false
 
-        // 辞書はリソースを読まずに固定リストで与える（オフライン・決定的）
-        predictor = EnglishWordPredictor.fromLines(
-            listOf("hello", "help", "helm", "hero", "world", "word"),
-        )
+        predictor = EnglishWordPredictor.get(context)
         editor = FakeEditor()
         controller = AlphabetInputController(editor)
         controller.onStartInput(EditorContext(), KeyboardMode.ALPHABET, settings)
@@ -73,6 +84,13 @@ class AlphabetIntegrationTest {
             View.MeasureSpec.makeMeasureSpec(760, View.MeasureSpec.EXACTLY),
         )
         view.layout(0, 0, 1080, 760)
+    }
+
+    @After
+    fun tearDown() {
+        NayutaRustBridge.setBackendForTest(null)
+        NayutaSettings.resetForTest()
+        EnglishWordPredictor.resetForTest()
     }
 
     // ------------------------------------------------------------------

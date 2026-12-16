@@ -134,3 +134,52 @@ internal fun segmentIndexForSurfaceOffset(
     }
     return null
 }
+
+/**
+ * 単語モードに入ったときの最初の選択位置。
+ *
+ * ベータ OFF は従来どおり先頭（0）。ベータ ON は**最初の曖昧な語**へ飛び、
+ * 曖昧な語が 1 つも無ければ [scores] が最大の語（すべて `-Infinity` なら 0）に置く。
+ *
+ * 旧 `converter/dict/Lattice.kt` にあった関数を、変換エンジンを Rust へ移した
+ * あとも残る UI 側の状態遷移の一部としてここへ移した。
+ */
+internal fun initialSegmentIndex(
+    ambiguous: List<Boolean>,
+    scores: List<Float>,
+    betaEnabled: Boolean,
+): Int {
+    if (!betaEnabled || ambiguous.isEmpty()) return 0
+    val first = ambiguous.indexOfFirst { it }
+    if (first >= 0) return first
+    var best = 0
+    var bestScore = Float.NEGATIVE_INFINITY
+    for (i in scores.indices) {
+        if (i >= ambiguous.size) break
+        if (scores[i] > bestScore) {
+            bestScore = scores[i]
+            best = i
+        }
+    }
+    return best
+}
+
+/**
+ * 確定したときの次の選択位置。`null` は「もう後ろに曖昧な語が無い＝全文確定」。
+ *
+ * ベータ OFF は従来どおり 1 語ずつ後ろへ進む。ベータ ON は次の曖昧な語だけを巡回する
+ * （自信のある語は飛ばすので、確定キーだけで曖昧な語だけを直していける）。
+ */
+internal fun nextSegmentIndex(
+    current: Int,
+    ambiguous: List<Boolean>,
+    betaEnabled: Boolean,
+): Int? {
+    if (!betaEnabled) return if (current < ambiguous.size - 1) current + 1 else null
+    var i = current + 1
+    while (i < ambiguous.size) {
+        if (ambiguous[i]) return i
+        i++
+    }
+    return null
+}

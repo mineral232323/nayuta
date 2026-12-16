@@ -2,12 +2,24 @@ package com.nayuta.ime
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.nayuta.ime.rust.MiniJson
+import com.nayuta.ime.rust.NayutaRustBridge
+import java.util.concurrent.CopyOnWriteArrayList
 
 /**
- * アプリの設定。SharedPreferences に保存する。
+ * アプリの設定。
+ *
+ * 値の正（single source of truth）は Rust の `filesDir/config.toml` で、ここは
+ * `NayutaRustBridge`（`getConfigJson` / `setConfigJson`）への薄いファサードでしかない
+ * （`docs/rust-unification.md` §5.4）。読み書きのたびに JSON を往復させると
+ * キー入力のたびに呼ばれる読み取りが重くなるため、内容はメモリにキャッシュし、
+ * 書き込み時だけ Rust へ保存して返ってきた設定でキャッシュを置き換える。
  *
  * IME サービスと設定画面の両方から読むので、[init] を一度呼んでから使う。
  * 未初期化のときは既定値を返す（落ちない）。
+ *
+ * `KEY_*` は旧 `SharedPreferences` のキー名で、[register] の購読者へ「どの設定が
+ * 変わったか」を伝える識別子として残している（`NayutaImeService` の再描画判定）。
  */
 object NayutaSettings {
 
@@ -109,128 +121,262 @@ object NayutaSettings {
     /** フリック判定の移動距離閾値（dp）。感度が高いほど短い距離で反応する。 */
     internal val FLICK_THRESHOLD_DP = floatArrayOf(28f, 22f, 18f, 14f, 10f)
 
+    /** 旧 `SharedPreferences` の名前（移行元・購読者の受け取り口として残す）。 */
     private const val PREFS = "nayuta_settings"
 
-    @Volatile
-    private var prefs: SharedPreferences? = null
+    private val listeners =
+        CopyOnWriteArrayList<SharedPreferences.OnSharedPreferenceChangeListener>()
 
+    @Volatile
+    private var legacyPrefs: SharedPreferences? = null
+
+    /**
+     * `config.toml` のメモリキャッシュ。
+     *
+     * 入れ子（`[android]` テーブル）は `MutableMap` で持つ。
+     */
+    @Volatile
+    private var values: Map<String, Any?> = emptyMap()
+
+    /** 設定の読み書きを始められる状態か（Rust のランタイムができているか）。 */
+    val isReady: Boolean
+        get() = NayutaRustBridge.handle() != NayutaRustBridge.INVALID_HANDLE
+
+    /**
+     * 初期化する。1 回だけ効く（2 回目以降は何もしない）。
+     *
+     * Rust のランタイム作成（＝旧 `SharedPreferences` の自動マイグレーション）も
+     * ここで走る。重い処理はランタイム側がバックグラウンドで進める。
+     */
     fun init(context: Context) {
-        if (prefs != null) return
-        prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        // ランタイムが破棄された（テストの後始末など）ときは作り直す。
+        if (legacyPrefs != null && isReady) return
+        synchronized(this) {
+            if (legacyPrefs != null && isReady) return
+            val app = context.applicationContext
+            legacyPrefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            val handle = NayutaRustBridge.initialize(app)
+            values = reload(handle)
+        }
     }
 
-    private fun p(): SharedPreferences? = prefs
+    /**
+     * テスト用に状態を捨てる（次の [init] で読み直す）。
+     *
+     * ランタイムも破棄するので、[isReady] は false に戻る
+     * （＝未初期化の振る舞いも検証できる）。
+     */
+    fun resetForTest() {
+        synchronized(this) {
+            listeners.clear()
+            legacyPrefs = null
+            values = emptyMap()
+        }
+        NayutaRustBridge.shutdown()
+    }
 
     fun register(context: Context, listener: SharedPreferences.OnSharedPreferenceChangeListener) {
         init(context)
-        prefs?.registerOnSharedPreferenceChangeListener(listener)
+        if (!listeners.contains(listener)) listeners.add(listener)
     }
 
     fun unregister(listener: SharedPreferences.OnSharedPreferenceChangeListener) {
-        prefs?.unregisterOnSharedPreferenceChangeListener(listener)
+        listeners.remove(listener)
+    }
+
+    // ---- 内部 ----
+
+    private fun reload(handle: Long): Map<String, Any?> =
+        if (handle == NayutaRustBridge.INVALID_HANDLE) {
+            emptyMap()
+        } else {
+            MiniJson.parseObject(NayutaRustBridge.backend().getConfigJson(handle))
+        }
+
+    /** `[android]` テーブル。 */
+    @Suppress("UNCHECKED_CAST")
+    private fun android(): Map<String, Any?> =
+        (values["android"] as? Map<String, Any?>) ?: emptyMap()
+
+    private fun bool(key: String, fallback: Boolean): Boolean =
+        MiniJson.bool(values[key]) ?: fallback
+
+    private fun int(key: String, fallback: Int): Int =
+        MiniJson.int(values[key]) ?: fallback
+
+    private fun androidBool(key: String, fallback: Boolean): Boolean =
+        MiniJson.bool(android()[key]) ?: fallback
+
+    private fun androidInt(key: String, fallback: Int): Int =
+        MiniJson.int(android()[key]) ?: fallback
+
+    private fun androidString(key: String): String? = MiniJson.string(android()[key])
+
+    /**
+     * 設定を 1 つ書き換えて保存する。
+     *
+     * 未初期化（テスト・起動直後）なら何もしない。保存後の設定でキャッシュを
+     * 置き換え、[listeners] へ変わったキーを知らせる。
+     */
+    private fun update(legacyKey: String, block: (MutableMap<String, Any?>) -> Unit) {
+        val handle = NayutaRustBridge.handle()
+        if (handle == NayutaRustBridge.INVALID_HANDLE) return
+        val updated = deepCopy(values)
+        block(updated)
+        val saved = NayutaRustBridge.backend().setConfigJson(handle, MiniJson.write(updated))
+        values = MiniJson.parseObject(saved)
+        notifyListeners(legacyKey)
+    }
+
+    /** トップレベルのキーを書く。 */
+    private fun MutableMap<String, Any?>.setTop(key: String, value: Any?) {
+        this[key] = value
+    }
+
+    /** `[android]` テーブルのキーを書く。 */
+    @Suppress("UNCHECKED_CAST")
+    private fun MutableMap<String, Any?>.setAndroid(key: String, value: Any?) {
+        val table = (this["android"] as? MutableMap<String, Any?>)
+            ?: LinkedHashMap<String, Any?>().also { this["android"] = it }
+        table[key] = value
+    }
+
+    private fun deepCopy(source: Map<String, Any?>): MutableMap<String, Any?> {
+        val out = LinkedHashMap<String, Any?>(source.size)
+        for ((key, value) in source) {
+            out[key] = if (value is Map<*, *>) {
+                @Suppress("UNCHECKED_CAST")
+                deepCopy(value as Map<String, Any?>)
+            } else {
+                value
+            }
+        }
+        return out
+    }
+
+    private fun notifyListeners(key: String) {
+        val prefs = legacyPrefs ?: return
+        for (listener in listeners) {
+            try {
+                listener.onSharedPreferenceChanged(prefs, key)
+            } catch (e: Exception) {
+                // 購読側の失敗で設定の保存を巻き戻さない。
+                android.util.Log.w("NayutaSettings", "設定変更の通知に失敗: ${e.message}")
+            }
+        }
     }
 
     // ---- 読み書き ----
 
     /** 0 のときはライブ変換オフ。 */
     var liveDelayMs: Int
-        get() = p()?.getInt(KEY_LIVE_DELAY, DEFAULT_LIVE_DELAY) ?: DEFAULT_LIVE_DELAY
-        set(value) = p()?.edit()?.putInt(KEY_LIVE_DELAY, value)?.apply() ?: Unit
+        get() = if (bool("live_conversion", true)) int("live_conversion_ms", DEFAULT_LIVE_DELAY) else 0
+        set(value) = update(KEY_LIVE_DELAY) { config ->
+            if (value > 0) {
+                config.setTop("live_conversion", true)
+                config.setTop("live_conversion_ms", value)
+            } else {
+                config.setTop("live_conversion", false)
+            }
+        }
 
     /** カタカナ外来語を英単語にするか。 */
     var englishEnabled: Boolean
-        get() = p()?.getBoolean(KEY_ENGLISH, DEFAULT_ENGLISH) ?: DEFAULT_ENGLISH
-        set(value) = p()?.edit()?.putBoolean(KEY_ENGLISH, value)?.apply() ?: Unit
+        get() = bool("english_conversion", DEFAULT_ENGLISH)
+        set(value) = update(KEY_ENGLISH) { it.setTop("english_conversion", value) }
 
     /** 接戦時に 2 段目の表記文 AI リランカーを動かすか。 */
     var surfaceRerankEnabled: Boolean
-        get() = p()?.getBoolean(KEY_SURFACE_RERANK, DEFAULT_SURFACE_RERANK) ?: DEFAULT_SURFACE_RERANK
-        set(value) = p()?.edit()?.putBoolean(KEY_SURFACE_RERANK, value)?.apply() ?: Unit
+        get() = bool("surface_refiner", DEFAULT_SURFACE_RERANK)
+        set(value) = update(KEY_SURFACE_RERANK) { it.setTop("surface_refiner", value) }
 
     /**
      * 単語モードで変換時に曖昧な語へ自動でフォーカスを合わせる設定。
      * 既定はオン。キー名は後方互換のため維持する。
      */
     var ambiguousFocusBetaEnabled: Boolean
-        get() = p()?.getBoolean(KEY_AMBIGUOUS_FOCUS_BETA, DEFAULT_AMBIGUOUS_FOCUS_BETA)
-            ?: DEFAULT_AMBIGUOUS_FOCUS_BETA
-        set(value) = p()?.edit()?.putBoolean(KEY_AMBIGUOUS_FOCUS_BETA, value)?.apply() ?: Unit
+        get() = bool("ambiguous_focus", DEFAULT_AMBIGUOUS_FOCUS_BETA)
+        set(value) = update(KEY_AMBIGUOUS_FOCUS_BETA) { it.setTop("ambiguous_focus", value) }
 
     /**
-     * 確定結果からのオンライン線形重み学習を有効にするか（既定はオフ）。
+     * 確定結果からの学習（`choice_learner.json`）を有効にするか（既定はオフ）。
      * 旧バージョンで精度歪みの原因になりやすかったため明示オンにする。
      */
     var onlineLearningEnabled: Boolean
-        get() = p()?.getBoolean(KEY_ONLINE_LEARNING, DEFAULT_ONLINE_LEARNING)
-            ?: DEFAULT_ONLINE_LEARNING
-        set(value) = p()?.edit()?.putBoolean(KEY_ONLINE_LEARNING, value)?.apply() ?: Unit
+        get() = bool("online_learning", DEFAULT_ONLINE_LEARNING)
+        set(value) = update(KEY_ONLINE_LEARNING) { it.setTop("online_learning", value) }
 
     /** キーの高さの段階（0=小 / 1=中 / 2=大）。 */
     var keyHeightIndex: Int
-        get() = (p()?.getInt(KEY_KEY_HEIGHT, DEFAULT_KEY_HEIGHT) ?: DEFAULT_KEY_HEIGHT)
+        get() = keyHeightIndexOf(androidString("key_height"))
             .coerceIn(0, KEY_HEIGHT_DP.size - 1)
-        set(value) = p()?.edit()?.putInt(KEY_KEY_HEIGHT, value.coerceIn(0, KEY_HEIGHT_DP.size - 1))
-            ?.apply() ?: Unit
+        set(value) = update(KEY_KEY_HEIGHT) { config ->
+            val index = value.coerceIn(0, KEY_HEIGHT_DP.size - 1)
+            config.setAndroid("key_height", keyHeightNameOf(index))
+        }
 
     /** 1 行ぶんのキーの高さ（dp）。 */
     val rowUnitDp: Float get() = KEY_HEIGHT_DP[keyHeightIndex]
 
     var vibrate: Boolean
-        get() = p()?.getBoolean(KEY_VIBRATE, DEFAULT_VIBRATE) ?: DEFAULT_VIBRATE
-        set(value) = p()?.edit()?.putBoolean(KEY_VIBRATE, value)?.apply() ?: Unit
+        get() = androidBool("vibrate", DEFAULT_VIBRATE)
+        set(value) = update(KEY_VIBRATE) { it.setAndroid("vibrate", value) }
 
     /** 英字キーボードの上に数字行（1234567890）を出すか。 */
     var numberRowEnabled: Boolean
-        get() = p()?.getBoolean(KEY_NUMBER_ROW, DEFAULT_NUMBER_ROW) ?: DEFAULT_NUMBER_ROW
-        set(value) = p()?.edit()?.putBoolean(KEY_NUMBER_ROW, value)?.apply() ?: Unit
+        get() = androidBool("number_row", DEFAULT_NUMBER_ROW)
+        set(value) = update(KEY_NUMBER_ROW) { it.setAndroid("number_row", value) }
 
     /** フリックのヒント表示: 0=標準 / 1=小さめ / 2=非表示。 */
     var flickHintMode: Int
-        get() = (p()?.getInt(KEY_FLICK_HINT, DEFAULT_FLICK_HINT) ?: DEFAULT_FLICK_HINT)
-            .coerceIn(0, 2)
-        set(value) = p()?.edit()?.putInt(KEY_FLICK_HINT, value.coerceIn(0, 2))?.apply() ?: Unit
+        get() = flickHintIndexOf(androidString("flick_hint")).coerceIn(0, 2)
+        set(value) = update(KEY_FLICK_HINT) { config ->
+            config.setAndroid("flick_hint", flickHintNameOf(value.coerceIn(0, 2)))
+        }
 
     /** フリック感度（0=とても低い / 1=低い / 2=標準 / 3=高い / 4=とても高い）。 */
     var flickSensitivityIndex: Int
-        get() = (p()?.getInt(KEY_FLICK_SENSITIVITY, DEFAULT_FLICK_SENSITIVITY)
-            ?: DEFAULT_FLICK_SENSITIVITY)
+        get() = androidInt("flick_sensitivity", DEFAULT_FLICK_SENSITIVITY)
             .coerceIn(0, FLICK_THRESHOLD_DP.size - 1)
-        set(value) = p()?.edit()
-            ?.putInt(KEY_FLICK_SENSITIVITY, value.coerceIn(0, FLICK_THRESHOLD_DP.size - 1))
-            ?.apply() ?: Unit
+        set(value) = update(KEY_FLICK_SENSITIVITY) { config ->
+            config.setAndroid(
+                "flick_sensitivity",
+                value.coerceIn(0, FLICK_THRESHOLD_DP.size - 1),
+            )
+        }
 
     /** フリック判定の移動距離閾値（dp）。 */
     val flickThresholdDp: Float get() = FLICK_THRESHOLD_DP[flickSensitivityIndex]
 
     /** アップデートを定期確認して通知するか（通信はアップデート確認だけ）。 */
     var autoUpdateCheckEnabled: Boolean
-        get() = p()?.getBoolean(KEY_AUTO_UPDATE_CHECK, DEFAULT_AUTO_UPDATE_CHECK)
-            ?: DEFAULT_AUTO_UPDATE_CHECK
-        set(value) = p()?.edit()?.putBoolean(KEY_AUTO_UPDATE_CHECK, value)?.apply() ?: Unit
+        get() = bool("auto_update_check", DEFAULT_AUTO_UPDATE_CHECK)
+        set(value) = update(KEY_AUTO_UPDATE_CHECK) { it.setTop("auto_update_check", value) }
 
     /**
      * 初回起動チュートリアルを完了（またはスキップ）したか。
      * false のまま SettingsActivity を開くと、チュートリアルへ転送される。
      */
     var onboardingCompleted: Boolean
-        get() = p()?.getBoolean(KEY_ONBOARDING_COMPLETED, DEFAULT_ONBOARDING_COMPLETED)
-            ?: DEFAULT_ONBOARDING_COMPLETED
-        set(value) = p()?.edit()?.putBoolean(KEY_ONBOARDING_COMPLETED, value)?.apply() ?: Unit
+        get() = androidBool("onboarding_completed", DEFAULT_ONBOARDING_COMPLETED)
+        set(value) = update(KEY_ONBOARDING_COMPLETED) { it.setAndroid("onboarding_completed", value) }
 
-    /** 最後に通知した GitHub タグ（同じタグの重複通知を抑止する）。 */
+    /** 最後に通知したリリースの識別子（`tag@sha256`）。同じ通知の重複を抑止する。 */
     var lastNotifiedTag: String
-        get() = p()?.getString(KEY_LAST_NOTIFIED_TAG, "") ?: ""
-        set(value) = p()?.edit()?.putString(KEY_LAST_NOTIFIED_TAG, value)?.apply() ?: Unit
+        get() = androidString("last_notified_tag").orEmpty()
+        set(value) = update(KEY_LAST_NOTIFIED_TAG) { it.setAndroid("last_notified_tag", value) }
 
     /** 最後にアップデート確認へ成功した時刻（epoch ms）。6 時間クールダウンに使う。 */
     var lastUpdateCheckMs: Long
-        get() = p()?.getLong(KEY_LAST_UPDATE_CHECK_MS, 0L) ?: 0L
-        set(value) = p()?.edit()?.putLong(KEY_LAST_UPDATE_CHECK_MS, value)?.apply() ?: Unit
+        get() = MiniJson.long(android()["last_update_check_ms"]) ?: 0L
+        set(value) = update(KEY_LAST_UPDATE_CHECK_MS) { it.setAndroid("last_update_check_ms", value) }
 
     /** 0=システム / 1=ライト / 2=ダーク。 */
     var themeMode: Int
-        get() = p()?.getInt(KEY_THEME, DEFAULT_THEME) ?: DEFAULT_THEME
-        set(value) = p()?.edit()?.putInt(KEY_THEME, value)?.apply() ?: Unit
+        get() = themeIndexOf(MiniJson.string(values["theme"])).coerceIn(0, 2)
+        set(value) = update(KEY_THEME) { config ->
+            config.setTop("theme", themeNameOf(value.coerceIn(0, 2)))
+        }
 
     // ---- ユーザー辞書 ----
 
@@ -239,9 +385,8 @@ object NayutaSettings {
      * オフにすると登録は手動（インポート）だけになる。
      */
     var userDictAutoLearnEnabled: Boolean
-        get() = p()?.getBoolean(KEY_USER_DICT_AUTO_LEARN, DEFAULT_USER_DICT_AUTO_LEARN)
-            ?: DEFAULT_USER_DICT_AUTO_LEARN
-        set(value) = p()?.edit()?.putBoolean(KEY_USER_DICT_AUTO_LEARN, value)?.apply() ?: Unit
+        get() = bool("auto_user_dict", DEFAULT_USER_DICT_AUTO_LEARN)
+        set(value) = update(KEY_USER_DICT_AUTO_LEARN) { it.setTop("auto_user_dict", value) }
 
     /**
      * ユーザー辞書の語を変換・候補の先頭に固定するか。
@@ -250,59 +395,107 @@ object NayutaSettings {
      * 人名・地名は読みから推測できないため、オフでも候補の先頭に残す。
      */
     var userDictPreferTopEnabled: Boolean
-        get() = p()?.getBoolean(KEY_USER_DICT_PREFER_TOP, DEFAULT_USER_DICT_PREFER_TOP)
-            ?: DEFAULT_USER_DICT_PREFER_TOP
-        set(value) = p()?.edit()?.putBoolean(KEY_USER_DICT_PREFER_TOP, value)?.apply() ?: Unit
+        get() = bool("user_dict_prefer_top", DEFAULT_USER_DICT_PREFER_TOP)
+        set(value) = update(KEY_USER_DICT_PREFER_TOP) { it.setTop("user_dict_prefer_top", value) }
 
     // ---- 英字（アルファベット）入力 UX ----
 
     /** 文頭・ピリオド後の自動大文字化を行うか。 */
     var autoCapitalizeEnabled: Boolean
-        get() = p()?.getBoolean(KEY_AUTO_CAPITALIZE, DEFAULT_AUTO_CAPITALIZE)
-            ?: DEFAULT_AUTO_CAPITALIZE
-        set(value) = p()?.edit()?.putBoolean(KEY_AUTO_CAPITALIZE, value)?.apply() ?: Unit
+        get() = androidBool("auto_capitalize", DEFAULT_AUTO_CAPITALIZE)
+        set(value) = update(KEY_AUTO_CAPITALIZE) { it.setAndroid("auto_capitalize", value) }
 
     /** スペース 2 回押しで「. 」を入力するか。 */
     var doubleSpacePeriodEnabled: Boolean
-        get() = p()?.getBoolean(KEY_DOUBLE_SPACE_PERIOD, DEFAULT_DOUBLE_SPACE_PERIOD)
-            ?: DEFAULT_DOUBLE_SPACE_PERIOD
-        set(value) = p()?.edit()?.putBoolean(KEY_DOUBLE_SPACE_PERIOD, value)?.apply() ?: Unit
+        get() = androidBool("double_space_period", DEFAULT_DOUBLE_SPACE_PERIOD)
+        set(value) = update(KEY_DOUBLE_SPACE_PERIOD) { it.setAndroid("double_space_period", value) }
 
     /** スペースバーの左右スワイプでカーソル移動するか。 */
     var spaceSwipeCursorEnabled: Boolean
-        get() = p()?.getBoolean(KEY_SPACE_SWIPE_CURSOR, DEFAULT_SPACE_SWIPE_CURSOR)
-            ?: DEFAULT_SPACE_SWIPE_CURSOR
-        set(value) = p()?.edit()?.putBoolean(KEY_SPACE_SWIPE_CURSOR, value)?.apply() ?: Unit
+        get() = androidBool("space_swipe_cursor", DEFAULT_SPACE_SWIPE_CURSOR)
+        set(value) = update(KEY_SPACE_SWIPE_CURSOR) { it.setAndroid("space_swipe_cursor", value) }
 
     /** ⌫ キーの左スワイプで単語削除するか。 */
     var deleteSwipeWordEnabled: Boolean
-        get() = p()?.getBoolean(KEY_DELETE_SWIPE_WORD, DEFAULT_DELETE_SWIPE_WORD)
-            ?: DEFAULT_DELETE_SWIPE_WORD
-        set(value) = p()?.edit()?.putBoolean(KEY_DELETE_SWIPE_WORD, value)?.apply() ?: Unit
+        get() = androidBool("delete_swipe_word", DEFAULT_DELETE_SWIPE_WORD)
+        set(value) = update(KEY_DELETE_SWIPE_WORD) { it.setAndroid("delete_swipe_word", value) }
 
     /** 英字モードで英単語の予測・簡易スペル補完を行うか。 */
     var englishPredictionEnabled: Boolean
-        get() = p()?.getBoolean(KEY_ENGLISH_PREDICTION, DEFAULT_ENGLISH_PREDICTION)
-            ?: DEFAULT_ENGLISH_PREDICTION
-        set(value) = p()?.edit()?.putBoolean(KEY_ENGLISH_PREDICTION, value)?.apply() ?: Unit
+        get() = bool("english_prediction", DEFAULT_ENGLISH_PREDICTION)
+        set(value) = update(KEY_ENGLISH_PREDICTION) { it.setTop("english_prediction", value) }
 
     /** 英字モードで上部クイック記号バーを表示するか。 */
     var alphabetToolbarEnabled: Boolean
-        get() = p()?.getBoolean(KEY_ALPHABET_TOOLBAR, DEFAULT_ALPHABET_TOOLBAR)
-            ?: DEFAULT_ALPHABET_TOOLBAR
-        set(value) = p()?.edit()?.putBoolean(KEY_ALPHABET_TOOLBAR, value)?.apply() ?: Unit
+        get() = androidBool("alphabet_toolbar", DEFAULT_ALPHABET_TOOLBAR)
+        set(value) = update(KEY_ALPHABET_TOOLBAR) { it.setAndroid("alphabet_toolbar", value) }
 
     /** 入力欄の種類（パスワード / URL / メール / 数値）に応じて自動でモードを切り替えるか。 */
     var autoSwitchInputTypeEnabled: Boolean
-        get() = p()?.getBoolean(KEY_AUTO_SWITCH_INPUT_TYPE, DEFAULT_AUTO_SWITCH_INPUT_TYPE)
-            ?: DEFAULT_AUTO_SWITCH_INPUT_TYPE
-        set(value) = p()?.edit()?.putBoolean(KEY_AUTO_SWITCH_INPUT_TYPE, value)?.apply() ?: Unit
+        get() = androidBool("auto_switch_input_type", DEFAULT_AUTO_SWITCH_INPUT_TYPE)
+        set(value) = update(KEY_AUTO_SWITCH_INPUT_TYPE) {
+            it.setAndroid("auto_switch_input_type", value)
+        }
 
     /** 英字キーボードの配列（0=QWERTY / 1=12 キーフリック英字 / 2=Dvorak）。 */
     var alphabetLayoutMode: Int
-        get() = (p()?.getInt(KEY_ALPHABET_LAYOUT, DEFAULT_ALPHABET_LAYOUT)
-            ?: DEFAULT_ALPHABET_LAYOUT).coerceIn(0, ALPHABET_LAYOUT_MAX)
-        set(value) = p()?.edit()
-            ?.putInt(KEY_ALPHABET_LAYOUT, value.coerceIn(0, ALPHABET_LAYOUT_MAX))
-            ?.apply() ?: Unit
+        get() = alphabetLayoutIndexOf(androidString("alphabet_layout"))
+            .coerceIn(0, ALPHABET_LAYOUT_MAX)
+        set(value) = update(KEY_ALPHABET_LAYOUT) { config ->
+            config.setAndroid("alphabet_layout", alphabetLayoutNameOf(value.coerceIn(0, ALPHABET_LAYOUT_MAX)))
+        }
+
+    // ---- 列挙値の相互変換（Rust は文字列で保存する） ----
+
+    /** `small` / `medium` / `large` → 0..2。 */
+    private fun keyHeightIndexOf(name: String?): Int = when (name) {
+        "small" -> 0
+        "medium" -> 1
+        else -> DEFAULT_KEY_HEIGHT
+    }
+
+    private fun keyHeightNameOf(index: Int): String = when (index) {
+        0 -> "small"
+        1 -> "medium"
+        else -> "large"
+    }
+
+    /** `system` / `light` / `dark` → 0..2。 */
+    private fun themeIndexOf(name: String?): Int = when (name) {
+        "light" -> 1
+        "dark" -> 2
+        else -> DEFAULT_THEME
+    }
+
+    private fun themeNameOf(index: Int): String = when (index) {
+        1 -> "light"
+        2 -> "dark"
+        else -> "system"
+    }
+
+    /** `normal` / `small` / `hidden` → 0..2。 */
+    private fun flickHintIndexOf(name: String?): Int = when (name) {
+        "normal" -> 0
+        "small" -> 1
+        else -> DEFAULT_FLICK_HINT
+    }
+
+    private fun flickHintNameOf(index: Int): String = when (index) {
+        0 -> "normal"
+        1 -> "small"
+        else -> "hidden"
+    }
+
+    /** `qwerty` / `dvorak` / `twelve_key` → 0..2（保存値の並びは [ALPHABET_LAYOUT_*]）。 */
+    private fun alphabetLayoutIndexOf(name: String?): Int = when (name) {
+        "twelve_key" -> ALPHABET_LAYOUT_TWELVE_KEY
+        "dvorak" -> ALPHABET_LAYOUT_DVORAK
+        else -> DEFAULT_ALPHABET_LAYOUT
+    }
+
+    private fun alphabetLayoutNameOf(mode: Int): String = when (mode) {
+        ALPHABET_LAYOUT_TWELVE_KEY -> "twelve_key"
+        ALPHABET_LAYOUT_DVORAK -> "dvorak"
+        else -> "qwerty"
+    }
 }

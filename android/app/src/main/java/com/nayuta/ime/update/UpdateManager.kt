@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import com.nayuta.ime.NayutaSettings
+import com.nayuta.ime.rust.NayutaRustBridge
 import java.util.concurrent.CopyOnWriteArrayList
 
 /**
@@ -25,8 +26,6 @@ object UpdateManager {
         data class Error(val message: String, val release: ReleaseInfo? = null) : UpdateState()
     }
 
-    /** 画面を開き直すたびに通信しないための最短間隔（6 時間）。 */
-    private const val CHECK_COOLDOWN_MS = 6L * 60 * 60 * 1000
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val listeners = CopyOnWriteArrayList<(UpdateState) -> Unit>()
@@ -53,12 +52,17 @@ object UpdateManager {
      * 最新リリースを確認する。
      *
      * @param force false なら前回成功から 6 時間以内はスキップする
+     *   （クールダウン判定は Rust の `shouldCheckUpdates` と同じ規則）
      */
     fun checkNow(context: Context, force: Boolean = true) {
         val appContext = context.applicationContext
         NayutaSettings.init(appContext)
         val now = System.currentTimeMillis()
-        if (!force && now - NayutaSettings.lastUpdateCheckMs < CHECK_COOLDOWN_MS) return
+        if (!force &&
+            !NayutaRustBridge.backend().shouldCheckUpdates(NayutaSettings.lastUpdateCheckMs, now)
+        ) {
+            return
+        }
 
         synchronized(this) {
             if (checking) return
@@ -69,12 +73,13 @@ object UpdateManager {
         Thread({
             try {
                 val versionName = currentVersionName(appContext)
-                val release = UpdateClient().fetchLatestRelease(versionName)
+                // 新旧判定と再ビルド検知は Rust（`nayuta-updater`）が行う。
+                val release = UpdateClient().fetchLatestRelease(
+                    versionName,
+                    LocalApkDigest.of(appContext),
+                )
                 NayutaSettings.lastUpdateCheckMs = System.currentTimeMillis()
-                val apkDigest = LocalApkDigest.of(appContext)
-                if (release == null ||
-                    !UpdateDecision.isUpdateAvailable(versionName, apkDigest, release)
-                ) {
+                if (release == null || !release.available) {
                     publish(UpdateState.UpToDate(versionName))
                 } else {
                     publish(UpdateState.Available(release))

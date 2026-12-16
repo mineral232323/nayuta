@@ -22,8 +22,9 @@
 #   - rustup target add aarch64-linux-android（--x86_64 なら x86_64-linux-android）
 #   - NDK（build.sh / setup_sdk.sh が .android-sdk に入れる）
 #
-# `docs/rust-unification.md` §6.2 の `build-decoder.sh` 後継。
-# v2 Stage 1 デコーダ単体（libnayuta_decoder.so）は scripts/android/build-decoder.sh。
+# `docs/rust-unification.md` §6.2 の `build-decoder.sh` 後継。v2 Stage 1 デコーダは
+# この .so に静的リンク済みなので、`scripts/android/build-decoder.sh` は
+# このスクリプトを呼ぶだけの互換ラッパになっている。
 # ---------------------------------------------------------------------------
 set -euo pipefail
 

@@ -25,15 +25,15 @@ import com.nayuta.ime.converter.dict.UserDictEntry
 import com.nayuta.ime.converter.dict.UserDictionary
 import com.nayuta.ime.onboarding.OnboardingActivity
 import com.nayuta.ime.onboarding.OnboardingLogic
+import com.nayuta.ime.rust.NayutaRustBridge
 import com.nayuta.ime.settings.SettingsNavigation
 import com.nayuta.ime.settings.SettingsScreen
 import com.nayuta.ime.settings.SettingsUiFactory
 import com.nayuta.ime.update.ReleaseInfo
-import com.nayuta.ime.update.UpdateDecision
+import com.nayuta.ime.update.UpdateClient
 import com.nayuta.ime.update.UpdateManager
 import com.nayuta.ime.update.UpdateNotifier
 import com.nayuta.ime.update.UpdateScheduler
-import com.nayuta.ime.update.UpdateUrls
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -91,22 +91,16 @@ class SettingsActivity : AppCompatActivity() {
             }
         }
 
-    /** 端末内学習データ（重み w）をユーザー指定の場所へ JSON で書き出す。 */
+    /** 端末内学習データ（確定履歴）をユーザー指定の場所へ JSON で書き出す。 */
     private val exportLearnerLauncher =
         registerForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
             if (uri == null) return@registerForActivityResult
-            val l = com.nayuta.ime.converter.bert.OnlineLearner.get(applicationContext, HIDDEN)
-            val sb = StringBuilder(l.w.size * 10 + 128)
-            sb.append("{\"type\":\"nayuta-online-learner\",\"version\":1")
-                .append(",\"hidden\":").append(l.hidden)
-                .append(",\"updateCount\":").append(l.updateCount)
-                .append(",\"w\":[")
-            for (i in l.w.indices) {
-                if (i > 0) sb.append(',')
-                sb.append(l.w[i])
+            val json = NayutaRustBridge.backend().exportLearningJson(NayutaRustBridge.handle())
+            if (json.isBlank()) {
+                toast("学習データを書き出せませんでした（エンジンが起動していません）")
+                return@registerForActivityResult
             }
-            sb.append("]}")
-            writeText(uri, sb.toString(), "学習データをエクスポートしました（更新 ${l.updateCount} 回）")
+            writeText(uri, json, "学習データをエクスポートしました（更新 ${learnerUpdates()} 回）")
         }
 
     /** ユーザー辞書をユーザー指定の場所へ TSV（reading\tsurface）で書き出す。 */
@@ -124,11 +118,12 @@ class SettingsActivity : AppCompatActivity() {
         registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
             if (uri == null) return@registerForActivityResult
             val text = readText(uri) ?: return@registerForActivityResult
-            val l = com.nayuta.ime.converter.bert.OnlineLearner.get(applicationContext, HIDDEN)
-            if (l.importJson(text)) {
-                toast("学習データをインポートしました（更新 ${l.updateCount} 回）")
+            val imported = NayutaRustBridge.backend()
+                .importLearningJson(NayutaRustBridge.handle(), text)
+            if (imported > 0L) {
+                toast("学習データをインポートしました（更新 $imported 回）")
             } else {
-                toast("学習データの読み込みに失敗しました（JSON 形式・hidden 次元を確認してください）")
+                toast("学習データの読み込みに失敗しました（JSON 形式を確認してください）")
             }
             refreshOnline()
         }
@@ -440,7 +435,7 @@ class SettingsActivity : AppCompatActivity() {
 
     /** 端末内学習の更新回数（読めなければ 0）。 */
     private fun learnerUpdates(): Int = try {
-        com.nayuta.ime.converter.bert.OnlineLearner.get(applicationContext, HIDDEN).updateCount
+        NayutaRustBridge.status().onlineUpdates.toInt()
     } catch (e: Exception) {
         0
     }
@@ -786,7 +781,7 @@ class SettingsActivity : AppCompatActivity() {
             .setTitle("学習した重みをリセット")
             .setMessage("端末内で学習した重みを初期状態に戻します。この操作は取り消せません。")
             .setPositiveButton("リセット") { _, _ ->
-                com.nayuta.ime.converter.bert.OnlineLearner.get(applicationContext, HIDDEN).reset()
+                NayutaRustBridge.backend().resetLearning(NayutaRustBridge.handle())
                 refreshOnline()
                 toast("学習した重みをリセットしました")
             }
@@ -863,8 +858,8 @@ class SettingsActivity : AppCompatActivity() {
     private fun openReleasePage() {
         val url = releaseOf(UpdateManager.state())
             ?.htmlUrl
-            ?.takeIf { UpdateUrls.isAllowedReleasePageUrl(it) }
-            ?: UpdateUrls.RELEASES_PAGE_URL
+            ?.takeIf { NayutaRustBridge.backend().isAllowedReleaseUrl(it) }
+            ?: UpdateClient.RELEASES_PAGE_URL
         startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
     }
 
@@ -937,13 +932,10 @@ class SettingsActivity : AppCompatActivity() {
         UpdateManager.checkNow(applicationContext, force = true)
     }
 
-    /** 学習ステータス（学習回数と重みの大きさ）を表示中の画面に反映する。 */
+    /** 学習ステータス（確定回数）を表示中の画面に反映する。 */
     private fun refreshOnline() {
         val view = onlineStatus ?: return
-        val l = com.nayuta.ime.converter.bert.OnlineLearner.get(applicationContext, HIDDEN)
-        var norm = 0.0
-        for (v in l.w) norm += v.toDouble() * v
-        view.text = "学習回数: ${l.updateCount} 回 / 重みの大きさ: %.3f".format(Math.sqrt(norm))
+        view.text = "学習回数: ${learnerUpdates()} 回"
     }
 
     /** ユーザー辞書の登録数を表示中の画面に反映する。 */
@@ -1019,11 +1011,7 @@ class SettingsActivity : AppCompatActivity() {
                 // バージョン番号が同じで APK だけ差し替わった再ビルドは、そう書く
                 // （「新バージョン 0.2.18」だと今の版と同じに見えて混乱する）。
                 text.append(
-                    if (UpdateDecision.isSameVersionRebuild(
-                            versionName(),
-                            state.release,
-                        )
-                    ) {
+                    if (state.release.isSameVersionRebuild) {
                         "\n同じバージョン（${state.release.tagName}）の新しいビルドがあります"
                     } else {
                         "\n新バージョン ${state.release.tagName} があります"
@@ -1084,9 +1072,6 @@ class SettingsActivity : AppCompatActivity() {
     }
 
     private companion object {
-        /** 端末内学習の重みの次元（既存実装と同じ固定値）。 */
-        const val HIDDEN = 384
-
         /** テーマ属性が欠けている場合の下限色（不可視にならないようにする）。 */
         const val DEFAULT_ON_SURFACE = 0xFF1B1C1E.toInt()
         const val DEFAULT_PRIMARY_CONTAINER = 0xFFD3E3FD.toInt()

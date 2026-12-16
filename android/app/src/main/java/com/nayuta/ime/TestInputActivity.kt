@@ -13,9 +13,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import com.nayuta.ime.converter.Converters
-import com.nayuta.ime.converter.bert.BertScorer
-import com.nayuta.ime.converter.dict.BigramLM
-import com.nayuta.ime.converter.dict.Dictionary
+import com.nayuta.ime.rust.NayutaRustBridge
 
 /**
  * キーボードの動作確認用の入力画面。
@@ -134,26 +132,18 @@ class TestInputActivity : AppCompatActivity() {
                     )
                 }
                 log("start")
-                // v1 Stage 1 のアセット（lexicon.ndict / bigram.bin / scorer.onnx）は
-                // v2 バンドル（dict/nayuta_v2_p6.nv2b）へ置き換えた。無い端末では
-                // その段だけ飛ばしてメモリ計測を続ける。
+                // 変換エンジンは Rust（libnayuta_android.so）に集約した。旧 v1 の
+                // lexicon.ndict / bigram.bin / scorer.onnx は無いので、状態だけを出す。
                 try {
-                    val d = Dictionary.get(appContext)
-                    log("dict", "readings=${d.readingCount} entries=${d.entryTotal}")
+                    Converters.get(appContext)
+                    val status = NayutaRustBridge.status()
+                    log(
+                        "engine",
+                        "status=${status.engineStatus} loaded=${status.engineLoaded} " +
+                            "refiner=${status.hasRefiner} dict=${status.userDictEntries}",
+                    )
                 } catch (e: Throwable) {
-                    Log.d("NayutaMem", "dict skipped: ${e.message}")
-                }
-                try {
-                    val b = BigramLM.getOrNull(appContext)
-                    log("bigram", "words=${b?.words} pairs=${b?.pairs}")
-                } catch (e: Throwable) {
-                    Log.d("NayutaMem", "bigram skipped: ${e.message}")
-                }
-                try {
-                    val scorer = BertScorer(appContext)
-                    log("bert", "hidden=${scorer.hidden}")
-                } catch (e: Throwable) {
-                    Log.d("NayutaMem", "bert skipped: ${e.message}")
+                    Log.d("NayutaMem", "engine skipped: ${e.message}")
                 }
                 log("done")
             }.start()

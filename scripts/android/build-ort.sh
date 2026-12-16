@@ -14,8 +14,13 @@
 # ONNX Runtime のソースは .cache/ort/onnxruntime に clone する（初回のみ）。
 #
 # 生成物は `android/app/src/main/jniLibs/arm64-v8a/libonnxruntime.so` で、
-# `libnayuta_decoder.so` と同じく追跡対象（ビルド済み .so をコミットする方針）。
-# AAR 側の .so は scripts/android/prepare_ort_aar.sh が取り除く。
+# `libnayuta_android.so` と同じく追跡対象（ビルド済み .so をコミットする方針）。
+#
+# Phase 3 以降、ONNX Runtime は Java 版 AAR ではなく Rust の `ort` クレートが
+# `ort::init_from(<nativeLibraryDir>/libonnxruntime.so)` で直接ロードする。
+# Java の JNI ラッパ（`libonnxruntime4j_jni.so`）を同梱しないため、その
+# 未定義シンボルを埋めるための `--use_nnapi` も付けない
+# （docs/rust-unification.md §5.1 / §6.2）。
 # ---------------------------------------------------------------------------
 set -euo pipefail
 
@@ -62,8 +67,7 @@ fi
 OP_CONFIG="$CACHE_DIR/ops-$ORT_VERSION.config"
 "$PY" "$ORT_SRC/tools/python/create_reduced_build_config.py" -f ONNX "$MODEL_DIR" "$OP_CONFIG"
 
-# `--use_nnapi` は AAR の `libonnxruntime4j_jni.so` が
-# `OrtSessionOptionsAppendExecutionProvider_Nnapi` を未定義参照しているため必須。
+# Java ラッパを含めないので NNAPI 実行プロバイダは要らない（最小ビルドのまま）。
 rm -rf "$BUILD_DIR"
 cd "$ORT_SRC"
 "$PY" tools/ci_build/build.py \
@@ -75,7 +79,6 @@ cd "$ORT_SRC"
     --minimal_build extended \
     --include_ops_by_config "$OP_CONFIG" \
     --disable_contrib_ops --disable_ml_ops \
-    --use_nnapi \
     --skip_tests --build_shared_lib \
     --parallel "$(nproc)" \
     --update --build
