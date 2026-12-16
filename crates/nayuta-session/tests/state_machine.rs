@@ -2040,6 +2040,22 @@ fn suggest_english_queries_converter_and_records_accepted_words_even_in_alphanum
 }
 
 #[test]
+fn apply_small_action_shrinks_kana_directly() {
+    let converter = MockConverter::default();
+    let mut session = session();
+    send_action(
+        &mut session,
+        InputAction::InsertKana("つ".to_string()),
+        &converter,
+    );
+    let update = send_action(&mut session, InputAction::ApplySmall, &converter);
+    assert_eq!(update.preedit[0].text, "っ");
+    // すでに小書きなら変化しない。
+    let update = send_action(&mut session, InputAction::ApplySmall, &converter);
+    assert_eq!(update.preedit[0].text, "っ");
+}
+
+#[test]
 fn key_actions_delegate_to_the_key_handlers_with_both_contexts() {
     let converter = MockConverter::default();
     let mut session = session();

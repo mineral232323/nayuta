@@ -308,6 +308,66 @@ pub fn session_count(handle: u64) -> usize {
         .unwrap_or(0)
 }
 
+/// セッション内部状態のデバッグスナップショット JSON（Android `DebugApi` 用）。
+///
+/// 未知ハンドル・未知セッション時は `{"state":"Idle","reading":""}` の安全側 JSON を返す。
+pub fn session_snapshot_json(handle: u64, session: u64) -> String {
+    let Some(snapshot) = runtime(handle).and_then(|rt| rt.session_snapshot(session)) else {
+        return json!({
+            "state": "Idle",
+            "reading": "",
+            "cursor": 0,
+            "mode": "Hiragana",
+            "live_preview": serde_json::Value::Null,
+            "segment_bounds": [],
+            "segment_surfaces": [],
+            "segment_candidates": [],
+            "segment_selected": [],
+            "segment_touched": [],
+            "segment_ambiguous": [],
+            "segment_ambiguity_scores": [],
+            "focused_segment": 0,
+            "ambiguous_focus": true,
+        })
+        .to_string();
+    };
+    json!({
+        "state": snapshot.state,
+        "reading": snapshot.reading,
+        "cursor": snapshot.cursor,
+        "mode": snapshot.mode,
+        "live_preview": snapshot.live_preview,
+        "segment_bounds": snapshot.segment_bounds,
+        "segment_surfaces": snapshot.segment_surfaces,
+        "segment_candidates": snapshot.segment_candidates,
+        "segment_selected": snapshot.segment_selected,
+        "segment_touched": snapshot.segment_touched,
+        "segment_ambiguous": snapshot.segment_ambiguous,
+        "segment_ambiguity_scores": snapshot.segment_ambiguity_scores,
+        "focused_segment": snapshot.focused_segment,
+        "ambiguous_focus": snapshot.ambiguous_focus,
+    })
+    .to_string()
+}
+
+/// かな 1 文字を `kind`（`"cycle"` / `"small"` / `"dakuten"` / `"handakuten"`）で変換する。
+///
+/// `Idle` 中に確定済みテキストの直前 1 文字を置き換える用途。変化しなければ空文字列を返す。
+pub fn transform_kana_char(text: &str, kind: &str) -> String {
+    let mut chars = text.chars();
+    let (Some(ch), None) = (chars.next(), chars.next()) else {
+        return String::new();
+    };
+    let next = match kind {
+        "cycle" => nayuta_session::cycle_kana_mark(ch),
+        "small" => nayuta_session::apply_small(ch),
+        "dakuten" => nayuta_session::apply_dakuten(ch),
+        "handakuten" => nayuta_session::apply_handakuten(ch),
+        _ => None,
+    };
+    next.map(|c| c.to_string()).unwrap_or_default()
+}
+
 /// `InputAction` JSON をセッションへ流し、`UiUpdate` JSON を返す。
 pub fn process_action_json(
     handle: u64,
@@ -870,5 +930,31 @@ pub fn set_english_words(handle: u64, content: &str) -> bool {
         assert_eq!(parse_user_pos("人名"), Some(UserPos::Person));
         assert_eq!(parse_user_pos(""), Some(UserPos::Noun));
         assert_eq!(parse_user_pos("unknown"), None);
+    }
+
+    #[test]
+    fn session_snapshot_and_kana_char_transform_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let handle = create_runtime(CreateRuntimeParams {
+            data_dir: Some(dir.path().to_path_buf()),
+            config_path: Some(dir.path().join("config.toml")),
+            ..CreateRuntimeParams::default()
+        });
+        let session = create_session(handle);
+        assert_ne!(session, INVALID_HANDLE);
+        process_action_json(handle, session, r#"{"InsertKana":"つ"}"#, None, None);
+        let snap: serde_json::Value =
+            serde_json::from_str(&session_snapshot_json(handle, session)).unwrap();
+        assert_eq!(snap["state"], "Composing");
+        assert_eq!(snap["reading"], "つ");
+        assert_eq!(snap["cursor"], 1);
+        assert!(destroy_runtime(handle));
+
+        assert_eq!(transform_kana_char("つ", "cycle"), "っ");
+        assert_eq!(transform_kana_char("っ", "cycle"), "づ");
+        assert_eq!(transform_kana_char("つ", "small"), "っ");
+        assert_eq!(transform_kana_char("か", "dakuten"), "が");
+        assert_eq!(transform_kana_char("は", "handakuten"), "ぱ");
+        assert_eq!(transform_kana_char("ん", "small"), "");
     }
 }

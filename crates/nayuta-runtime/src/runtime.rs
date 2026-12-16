@@ -15,7 +15,7 @@ use nayuta_proto::{
     default_config_path, EngineStatus, InputMode, KeyEvent, NayutaConfig, Request, Response,
     SessionAction, SessionId, UiUpdate, UserDictEntry, UserPos, PROTOCOL_VERSION,
 };
-use nayuta_session::{NullConverter, Session};
+use nayuta_session::{NullConverter, Session, SessionState};
 
 use crate::config_store::{load_config_file, save_config_file};
 
@@ -67,6 +67,40 @@ pub enum RuntimeError {
     UserDictEntryMissing { reading: String, surface: String },
 }
 
+/// デバッグブリッジ・状態診断用のセッション内部スナップショット。
+///
+/// Android `DebugApi` が `Session` 内部の読み・文節・ライブ変換状態を観測するために使う。
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionDebugSnapshot {
+    /// セッション状態名（`Idle` / `Composing` / `LatinComposing` / `LiveConverted` / `SegmentConverting`）。
+    pub state: &'static str,
+    /// 未確定の読み（ひらがな）。
+    pub reading: String,
+    /// 未確定読み内のカーソル位置（文字単位）。
+    pub cursor: usize,
+    /// 現在の入力モード。
+    pub mode: InputMode,
+    /// ライブ変換済み文字列（`LiveConverted` / `SegmentConverting` 中の結合表記）。
+    pub live_preview: Option<String>,
+    /// 文節一覧の区間読み開始・終了文字インデックス（`[start0, end0, start1, end1, ...]` 相当ではなく各文節）。
+    pub segment_bounds: Vec<(usize, usize)>,
+    /// 各文節の確定表記。
+    pub segment_surfaces: Vec<String>,
+    /// 各文節の候補リスト。
+    pub segment_candidates: Vec<Vec<String>>,
+    /// 各文節の選択中候補インデックス。
+    pub segment_selected: Vec<usize>,
+    /// 各文節の手動編集フラグ。
+    pub segment_touched: Vec<bool>,
+    /// 各文節の曖昧フラグ。
+    pub segment_ambiguous: Vec<bool>,
+    /// 各文節の曖昧さスコア。
+    pub segment_ambiguity_scores: Vec<f32>,
+    /// 注目中の文節インデックス。
+    pub focused_segment: usize,
+    /// ライブ曖昧フォーカス beta が有効か。
+    pub ambiguous_focus: bool,
+}
 /// [`NayutaRuntime::status`] が返すエンジン稼働状況。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RuntimeStatus {
@@ -80,6 +114,16 @@ pub struct RuntimeStatus {
     pub online_updates: u64,
     /// ユーザー辞書の登録語数。
     pub user_dict_entries: usize,
+}
+
+fn session_state_name(state: SessionState) -> &'static str {
+    match state {
+        SessionState::Idle => "Idle",
+        SessionState::Composing => "Composing",
+        SessionState::LatinComposing => "LatinComposing",
+        SessionState::LiveConverted => "LiveConverted",
+        SessionState::SegmentConverting => "SegmentConverting",
+    }
 }
 
 fn status_code(status: EngineStatus) -> u8 {
@@ -494,6 +538,47 @@ impl NayutaRuntime {
     ) -> Result<UiUpdate, RuntimeError> {
         self.with_session(session_id, |session, _converter, _status| {
             session.set_input_mode(mode)
+        })
+    }
+
+    /// セッション内部のデバッグスナップショットを返す（未知の ID は `None`）。
+    pub fn session_snapshot(&self, session_id: SessionId) -> Option<SessionDebugSnapshot> {
+        let session = self.session(session_id)?;
+        let session = session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = session.state();
+        let segments = session.segments();
+        let segment_selected = session.selected_indices().to_vec();
+        let segment_surfaces: Vec<String> = segments
+            .iter()
+            .enumerate()
+            .map(|(i, s)| s.surface(session.selected_candidate(i)).to_string())
+            .collect();
+        let live_preview = if matches!(
+            state,
+            SessionState::LiveConverted | SessionState::SegmentConverting
+        ) && !segment_surfaces.is_empty()
+        {
+            Some(segment_surfaces.concat())
+        } else {
+            None
+        };
+        Some(SessionDebugSnapshot {
+            state: session_state_name(state),
+            reading: session.reading().to_string(),
+            cursor: session.composing_cursor(),
+            mode: session.input_mode(),
+            live_preview,
+            segment_bounds: segments.iter().map(|s| (s.start, s.end)).collect(),
+            segment_surfaces,
+            segment_candidates: segments.iter().map(|s| s.candidates.clone()).collect(),
+            segment_selected,
+            segment_touched: session.touched_flags().to_vec(),
+            segment_ambiguous: segments.iter().map(|s| s.ambiguous).collect(),
+            segment_ambiguity_scores: segments.iter().map(|s| s.ambiguity_score).collect(),
+            focused_segment: session.focused_segment(),
+            ambiguous_focus: session.ambiguous_focus(),
         })
     }
 

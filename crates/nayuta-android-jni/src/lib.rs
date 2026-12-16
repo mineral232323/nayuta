@@ -71,6 +71,8 @@
 //! nativeEvaluateReleaseUpdateJson(releasesJson, currentVersion, currentApkSha256?, includePrereleases): String
 //! nativeShouldCheckUpdates(lastCheckedMs: Long, nowMs: Long): Boolean
 //! nativeIsAllowedReleaseUrl(url): Boolean
+//! nativeSessionSnapshotJson(handle: Long, sessionId: Long): String
+//! nativeTransformKanaChar(ch: String, kind: String): String
 //! ```
 //!
 //! 失敗しても例外は投げない。`*Json` は常に「壊れていない JSON」を返し、
@@ -88,12 +90,12 @@ pub use bridge::{
     destroy_runtime, destroy_session, error_ui_json, export_learning_json, focus_out_json,
     get_config_json, get_english_words, import_learning_json, learn, process_action_json,
     record_accepted_english, reset_learning, reset_session_json, runtime_count, segments_json,
-    session_count, set_config_json, set_english_words, set_input_mode_json, settings_catalog_json,
-    should_auto_learn_user_word, status_json, suggest_english_json, to_json,
-    trigger_live_convert_json, unavailable_ui_json, user_dict_add, user_dict_clear,
-    user_dict_export_tsv, user_dict_import_tsv, user_dict_list_json, user_dict_remove,
-    user_dict_set_pos, Bridge, CreateRuntimeParams, EMPTY_ARRAY_JSON, FALLBACK_STATUS_JSON,
-    INVALID_HANDLE,
+    session_count, session_snapshot_json, set_config_json, set_english_words,
+    set_input_mode_json, settings_catalog_json, should_auto_learn_user_word, status_json,
+    suggest_english_json, to_json, transform_kana_char, trigger_live_convert_json,
+    unavailable_ui_json, user_dict_add, user_dict_clear, user_dict_export_tsv,
+    user_dict_import_tsv, user_dict_list_json, user_dict_remove, user_dict_set_pos, Bridge,
+    CreateRuntimeParams, EMPTY_ARRAY_JSON, FALLBACK_STATUS_JSON, INVALID_HANDLE,
 };
 pub use release::{evaluate_release_update_json, is_allowed_release_url, should_check_updates};
 

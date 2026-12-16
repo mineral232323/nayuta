@@ -113,7 +113,7 @@ pub struct Segment {
 
 impl Segment {
     /// Surface at `selected`, falling back to the first candidate.
-    fn surface(&self, selected: usize) -> &str {
+    pub fn surface(&self, selected: usize) -> &str {
         self.candidates
             .get(selected)
             .or_else(|| self.candidates.first())
@@ -400,6 +400,16 @@ impl Session {
         self.selected.get(segment).copied().unwrap_or(0)
     }
 
+    /// 各文節の選択候補インデックス列。
+    pub fn selected_indices(&self) -> &[usize] {
+        &self.selected
+    }
+
+    /// 各文節を手動操作したかのフラグ列。
+    pub fn touched_flags(&self) -> &[bool] {
+        &self.touched
+    }
+
     // ---------------------------------------------------------------- keys
 
     /// Handles one key press.
@@ -536,7 +546,8 @@ impl Session {
             InputAction::InsertKana(text) => {
                 self.action_insert_kana(text, surrounding_context, converter)
             }
-            InputAction::CycleKanaMark => self.action_cycle_kana_mark(),
+            InputAction::CycleKanaMark => self.action_transform_kana_mark(kana::cycle_kana_mark),
+            InputAction::ApplySmall => self.action_transform_kana_mark(kana::apply_small),
             InputAction::MoveComposingCursor(delta) => self.action_move_composing_cursor(*delta),
             InputAction::SelectSegmentAtSurfaceOffset {
                 offset,
@@ -624,34 +635,30 @@ impl Session {
         update
     }
 
-    /// 「゛゜小」キー: カーソル直前の 1 文字を [`kana::cycle_kana_mark`] で巡回変換する。
+    /// カーソル直前の 1 文字を `map`（[`kana::cycle_kana_mark`] や [`kana::apply_small`]）で変換する。
     ///
     /// 文節変換 / ライブ変換の最中は、読みを保ったまま `Composing` へ戻してから変換する
     /// （確定済みテキストの書き換えは `deleteSurroundingText` を伴うため、セッションが
     /// 未確定のまま扱える範囲に留める）。
-    fn action_cycle_kana_mark(&mut self) -> UiUpdate {
+    fn action_transform_kana_mark(&mut self, map: fn(char) -> Option<char>) -> UiUpdate {
         match self.state {
             SessionState::Idle | SessionState::LatinComposing => UiUpdate::passthrough(),
             SessionState::LiveConverted | SessionState::SegmentConverting => {
                 self.return_to_composing();
-                self.cycle_previous_char()
+                self.transform_previous_char(map)
             }
             SessionState::Composing => {
                 self.absorb_pending_romaji();
-                self.cycle_previous_char()
+                self.transform_previous_char(map)
             }
         }
     }
 
-    /// カーソル直前の 1 文字を巡回変換する（変化しなければ何もしない）。
-    fn cycle_previous_char(&mut self) -> UiUpdate {
+    /// カーソル直前の 1 文字を `map` で置換する（変化しなければ何もしない）。
+    fn transform_previous_char(&mut self, map: fn(char) -> Option<char>) -> UiUpdate {
         if self.cursor > 0 {
             let index = self.cursor - 1;
-            let next = self
-                .reading
-                .chars()
-                .nth(index)
-                .and_then(kana::cycle_kana_mark);
+            let next = self.reading.chars().nth(index).and_then(map);
             if let Some(next) = next {
                 self.replace_char_at(index, next);
                 // 文字種が変わると生ローマ字は現在の読みを説明しない。

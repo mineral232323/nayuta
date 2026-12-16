@@ -693,3 +693,35 @@ pub extern "system" fn Java_com_nayuta_ime_rust_NayutaRustBridge_nativeIsAllowed
         release::is_allowed_release_url(&url)
     }))
 }
+
+/// `nativeSessionSnapshotJson`。
+#[no_mangle]
+pub extern "system" fn Java_com_nayuta_ime_rust_NayutaRustBridge_nativeSessionSnapshotJson<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    session_id: jlong,
+) -> jstring {
+    let text = guard("{\"state\":\"Idle\",\"reading\":\"\"}".to_string(), || {
+        bridge::session_snapshot_json(handle as u64, session_id as u64)
+    });
+    new_string(&mut env, &text)
+}
+
+/// `nativeTransformKanaChar`。
+#[no_mangle]
+pub extern "system" fn Java_com_nayuta_ime_rust_NayutaRustBridge_nativeTransformKanaChar<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    ch: JString<'local>,
+    kind: JString<'local>,
+) -> jstring {
+    let text = guard(String::new(), || {
+        let ch = string(&mut env, &ch);
+        let kind = string(&mut env, &kind);
+        bridge::transform_kana_char(&ch, &kind)
+    });
+    new_string(&mut env, &text)
+}

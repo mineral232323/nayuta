@@ -12,6 +12,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 nayuta-engine = { path = "../nayuta-engine" }
 nayuta-runtime = { path = "../nayuta-runtime" }
+nayuta-session = { path = "../nayuta-session" }
 nayuta-proto = { path = "../nayuta-proto" }
 nayuta-updater = { path = "../nayuta-updater" }
 serde.workspace = true

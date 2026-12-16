@@ -744,6 +744,7 @@ dependencies = [
  "nayuta-engine",
  "nayuta-proto",
  "nayuta-runtime",
+ "nayuta-session",
  "nayuta-updater",
  "serde",
  "serde_json",

@@ -19,4 +19,6 @@ pub mod config_store;
 mod runtime;
 
 pub use config_store::{load_config_file, save_config_file};
-pub use runtime::{NayutaRuntime, RuntimeConfig, RuntimeError, RuntimeStatus};
+pub use runtime::{
+    NayutaRuntime, RuntimeConfig, RuntimeError, RuntimeStatus, SessionDebugSnapshot,
+};
