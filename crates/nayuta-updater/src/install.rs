@@ -770,31 +770,37 @@ mod tests {
                     name: "nayuta-linux-x64.tar.gz".to_string(),
                     download_url: "https://example.com/tar".to_string(),
                     size: 1,
+                    digest: None,
                 },
                 ReleaseAsset {
                     name: "nayuta_0.1.7-pre_amd64.deb".to_string(),
                     download_url: "https://example.com/deb".to_string(),
                     size: 2,
+                    digest: None,
                 },
                 ReleaseAsset {
                     name: "SHA256SUMS-linux.txt".to_string(),
                     download_url: "https://example.com/sums-linux".to_string(),
                     size: 3,
+                    digest: None,
                 },
                 ReleaseAsset {
                     name: "NayutaSetup-x64.exe".to_string(),
                     download_url: "https://example.com/exe".to_string(),
                     size: 4,
+                    digest: None,
                 },
                 ReleaseAsset {
                     name: "nayuta-windows-x64.zip".to_string(),
                     download_url: "https://example.com/zip".to_string(),
                     size: 5,
+                    digest: None,
                 },
                 ReleaseAsset {
                     name: "SHA256SUMS-windows.txt".to_string(),
                     download_url: "https://example.com/sums-win".to_string(),
                     size: 6,
+                    digest: None,
                 },
             ],
         };

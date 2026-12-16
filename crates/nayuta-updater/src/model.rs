@@ -88,6 +88,12 @@ pub struct ReleaseAsset {
     pub name: String,
     pub download_url: String,
     pub size: u64,
+    /// アセットの SHA-256（小文字 16 進。GitHub の `digest` から `sha256:` を落としたもの）。
+    ///
+    /// `digest` フィールドを持たない古いリリースや `sha512:` などの未対応アルゴリズム、
+    /// 長さ違いの値は `None`。その場合は中身を比較できないので、バージョン番号だけで判定する。
+    #[serde(default)]
+    pub digest: Option<String>,
 }
 
 /// Metadata for one GitHub release.
