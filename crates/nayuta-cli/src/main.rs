@@ -7,7 +7,7 @@ use std::time::Instant;
 use clap::{Parser, Subcommand};
 use nayuta_client::{ClientConfig, NayutaClient};
 use nayuta_engine::{open_engine, Converter, NayutaEngine, Segment};
-use nayuta_proto::{default_config_path, AutoEnglishConfig, EngineStatus, Response};
+use nayuta_proto::{default_config_path, AutoEnglishConfig, EngineStatus, Response, UserPos};
 use nayuta_updater::{apply_update, check_for_updates, UpdaterConfig};
 use serde::{Deserialize, Serialize};
 
@@ -40,7 +40,7 @@ enum Command {
         /// Assets directory (`dict/`, `model/`).
         #[arg(long)]
         assets: Option<PathBuf>,
-        /// Data directory (`user_dict.tsv`, `online_learner.json`).
+        /// Data directory (`user_dict.tsv`, `choice_learner.json`).
         #[arg(long)]
         data: Option<PathBuf>,
         /// Emit JSON instead of human-readable text.
@@ -111,7 +111,7 @@ enum Command {
         #[arg(long)]
         socket: Option<PathBuf>,
     },
-    /// Export or import online-learning weights (`online_learner.json`).
+    /// Export or import online-learning weights (`choice_learner.json`).
     Learning {
         #[command(subcommand)]
         action: LearningAction,
@@ -151,7 +151,7 @@ enum Command {
     },
 }
 
-#[derive(Debug, Subcommand)]
+#[derive(Debug, PartialEq, Subcommand)]
 enum UserDictAction {
     /// Add (or move to the front) a user dictionary entry.
     Add {
@@ -159,6 +159,10 @@ enum UserDictAction {
         reading: String,
         /// Surface to convert it to.
         surface: String,
+        // `--pos` 省略時は既存互換の `UserDictAdd` を送り、品詞は既定の名詞になる。
+        /// Part of speech (`noun` / `proper` / `person` / `place` / `other`).
+        #[arg(long, value_name = "POS")]
+        pos: Option<String>,
     },
     /// Remove a user dictionary entry.
     Remove {
@@ -167,8 +171,21 @@ enum UserDictAction {
         /// Surface to remove.
         surface: String,
     },
+    /// Change the part of speech of an existing entry.
+    SetPos {
+        /// Hiragana reading.
+        reading: String,
+        /// Surface of the registered entry.
+        surface: String,
+        /// Part of speech (`noun` / `proper` / `person` / `place` / `other`).
+        pos: String,
+    },
     /// List every user dictionary entry.
-    List,
+    List {
+        /// Show the part of speech as a third column.
+        #[arg(long)]
+        pos: bool,
+    },
     /// Export the user dictionary as TSV (`reading\tsurface`).
     Export {
         /// Write to a file instead of stdout.
@@ -186,13 +203,13 @@ enum UserDictAction {
 
 #[derive(Debug, Subcommand)]
 enum LearningAction {
-    /// Export `online_learner.json`.
+    /// Export `choice_learner.json`.
     Export {
         /// Write to a file instead of stdout.
         #[arg(long)]
         output: Option<PathBuf>,
     },
-    /// Import `online_learner.json` from a file.
+    /// Import `choice_learner.json` from a file.
     Import {
         /// Path to the JSON file.
         file: PathBuf,
@@ -568,16 +585,27 @@ fn cmd_daemon_status(socket: Option<PathBuf>, json: bool) -> Result<(), String> 
 fn cmd_user_dict(action: UserDictAction, socket: Option<PathBuf>) -> Result<(), String> {
     let mut client = daemon_client(socket)?;
     match action {
-        UserDictAction::Add { reading, surface } => {
-            match client
+        UserDictAction::Add {
+            reading,
+            surface,
+            pos,
+        } => match pos {
+            Some(raw) => {
+                let pos = parse_user_pos(&raw)?;
+                client
+                    .user_dict_add_with_pos(&reading, &surface, pos)
+                    .map_err(|e| e.to_string())?;
+                println!("added\t{reading}\t{surface}\t{}", pos.id());
+            }
+            None => match client
                 .user_dict_add(&reading, &surface)
                 .map_err(|e| e.to_string())?
             {
                 Response::Ok => println!("added\t{reading}\t{surface}"),
                 Response::Error { message } => return Err(message),
                 other => return Err(format!("unexpected response: {other:?}")),
-            }
-        }
+            },
+        },
         UserDictAction::Remove { reading, surface } => {
             match client
                 .user_dict_remove(&reading, &surface)
@@ -588,9 +616,29 @@ fn cmd_user_dict(action: UserDictAction, socket: Option<PathBuf>) -> Result<(), 
                 other => return Err(format!("unexpected response: {other:?}")),
             }
         }
-        UserDictAction::List => {
-            for (reading, surface) in client.user_dict_list().map_err(|e| e.to_string())? {
-                println!("{reading}\t{surface}");
+        UserDictAction::SetPos {
+            reading,
+            surface,
+            pos,
+        } => {
+            let pos = parse_user_pos(&pos)?;
+            client
+                .user_dict_set_pos(&reading, &surface, pos)
+                .map_err(|e| e.to_string())?;
+            println!("set-pos\t{reading}\t{surface}\t{}", pos.id());
+        }
+        UserDictAction::List { pos } => {
+            if pos {
+                for entry in client
+                    .user_dict_list_with_pos()
+                    .map_err(|e| e.to_string())?
+                {
+                    println!("{}\t{}\t{}", entry.reading, entry.surface, entry.pos.id());
+                }
+            } else {
+                for (reading, surface) in client.user_dict_list().map_err(|e| e.to_string())? {
+                    println!("{reading}\t{surface}");
+                }
             }
         }
         UserDictAction::Export { output } => {
@@ -626,6 +674,23 @@ fn parse_bool(raw: &str) -> Result<bool, String> {
         "false" | "0" | "off" | "no" => Ok(false),
         _ => Err(format!("invalid boolean `{raw}` (expected true|false)")),
     }
+}
+
+/// `--pos` / `set-pos` が受け付ける品詞名の一覧（エラーメッセージ用）。
+const USER_POS_VALUES: &str = "noun|proper|person|place|other";
+
+/// 品詞名を [`UserPos`] へ変換する。
+///
+/// 正規 ID（`noun` / `proper` / `person` / `place` / `other`）を主とし、
+/// [`UserPos::from_id`] が受け付ける別名（`proper_noun` / `name` / `location` …）と
+/// 日本語ラベル（`固有名詞` など）も通す。空文字は誤指定として弾く。
+fn parse_user_pos(raw: &str) -> Result<UserPos, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("missing pos (expected {USER_POS_VALUES})"));
+    }
+    UserPos::from_id(trimmed)
+        .ok_or_else(|| format!("invalid pos `{raw}` (expected {USER_POS_VALUES})"))
 }
 
 fn cmd_config(action: ConfigAction, socket: Option<PathBuf>) -> Result<(), String> {
@@ -852,5 +917,103 @@ fn main() {
     if let Err(message) = result {
         eprintln!("error: {message}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `user-dict` サブコマンドの引数だけを解析する。
+    fn parse_user_dict(args: &[&str]) -> Result<UserDictAction, clap::Error> {
+        let mut argv = vec!["nayuta-cli", "user-dict"];
+        argv.extend_from_slice(args);
+        Cli::try_parse_from(argv).map(|cli| match cli.command {
+            Command::UserDict { action, .. } => action,
+            other => panic!("unexpected command: {other:?}"),
+        })
+    }
+
+    #[test]
+    fn parse_user_pos_accepts_the_canonical_ids() {
+        assert_eq!(parse_user_pos("noun"), Ok(UserPos::Noun));
+        assert_eq!(parse_user_pos("proper"), Ok(UserPos::ProperNoun));
+        assert_eq!(parse_user_pos("person"), Ok(UserPos::Person));
+        assert_eq!(parse_user_pos("place"), Ok(UserPos::Place));
+        assert_eq!(parse_user_pos("other"), Ok(UserPos::Other));
+    }
+
+    #[test]
+    fn parse_user_pos_accepts_aliases_and_labels() {
+        // UserPos::from_id の別名と日本語ラベルもそのまま通す。
+        assert_eq!(parse_user_pos(" PROPER_NOUN "), Ok(UserPos::ProperNoun));
+        assert_eq!(parse_user_pos("name"), Ok(UserPos::Person));
+        assert_eq!(parse_user_pos("location"), Ok(UserPos::Place));
+        assert_eq!(parse_user_pos("固有名詞"), Ok(UserPos::ProperNoun));
+        assert_eq!(parse_user_pos("地名"), Ok(UserPos::Place));
+    }
+
+    #[test]
+    fn parse_user_pos_rejects_unknown_and_empty_values() {
+        // 空文字は UserPos::from_id では名詞になるが、明示指定としては誤り。
+        assert!(parse_user_pos("").is_err());
+        let error = parse_user_pos("形容詞").unwrap_err();
+        assert!(error.contains("形容詞"), "{error}");
+        assert!(error.contains("noun|proper|person|place|other"), "{error}");
+    }
+
+    #[test]
+    fn add_without_pos_keeps_the_two_argument_form() {
+        assert_eq!(
+            parse_user_dict(&["add", "とうきょう", "東京"]).ok(),
+            Some(UserDictAction::Add {
+                reading: "とうきょう".to_string(),
+                surface: "東京".to_string(),
+                pos: None,
+            })
+        );
+    }
+
+    #[test]
+    fn add_with_pos_parses_the_optional_flag() {
+        assert_eq!(
+            parse_user_dict(&["add", "とうきょう", "東京", "--pos", "place"]).ok(),
+            Some(UserDictAction::Add {
+                reading: "とうきょう".to_string(),
+                surface: "東京".to_string(),
+                pos: Some("place".to_string()),
+            })
+        );
+    }
+
+    #[test]
+    fn add_rejects_a_pos_flag_without_a_value() {
+        assert!(parse_user_dict(&["add", "とうきょう", "東京", "--pos"]).is_err());
+    }
+
+    #[test]
+    fn set_pos_takes_the_pos_as_a_positional() {
+        assert_eq!(
+            parse_user_dict(&["set-pos", "ぱいそん", "Python", "proper"]).ok(),
+            Some(UserDictAction::SetPos {
+                reading: "ぱいそん".to_string(),
+                surface: "Python".to_string(),
+                pos: "proper".to_string(),
+            })
+        );
+        // 3 つ目の位置引数は必須。
+        assert!(parse_user_dict(&["set-pos", "ぱいそん", "Python"]).is_err());
+    }
+
+    #[test]
+    fn list_defaults_to_two_columns_and_opt_in_to_pos() {
+        assert_eq!(
+            parse_user_dict(&["list"]).ok(),
+            Some(UserDictAction::List { pos: false })
+        );
+        assert_eq!(
+            parse_user_dict(&["list", "--pos"]).ok(),
+            Some(UserDictAction::List { pos: true })
+        );
     }
 }
