@@ -13,6 +13,8 @@ mecab-ipadic-NEologd の新語・固有名詞、Wikipedia 記事タイトル）�
   (a) corpus   : `--corpus-lexicon` の観測 (読み, 表記, 頻度)。
                  コスト = -log(頻度 / 総トークン数)。**観測済みは全件残す**
                  （上限にどうしても収まらないときだけ頻度の低い順に落とす）。
+                 ただし SudachiDict のルビ付き見出し語（`司空（しくう）`）が
+                 トークン経由で混ざるので、読み込み時に落とす（#54）。
   (b) variant  : 表記はコーパス観測済みで、その読みだけ未観測のもの（SudachiDict /
                  NEologd / タイトル由来）。コスト = -log(表記の総頻度/総トークン数)
                  + variant-penalty（v2 の式）。表記の頻度という裏付けがあるので、
@@ -95,7 +97,12 @@ from dataclasses import dataclass
 from typing import Dict, Iterator, List, Optional, Sequence, Tuple
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from train.clean_lexicon import EVIDENCE_COST_C, detect_noise, is_ascii_acronym  # noqa: E402
+from train.clean_lexicon import (  # noqa: E402
+    EVIDENCE_COST_C,
+    detect_noise,
+    is_ascii_acronym,
+    is_gloss_surface,
+)
 from train.conv import kata2hira  # noqa: E402
 
 # ------------------------------------------------------------------ 文字クラス
@@ -213,9 +220,17 @@ class Entry:
 def load_corpus(
     path: str, min_freq: int
 ) -> Tuple[Dict[Tuple[str, str], int], int, Counter]:
-    """(a) コーパス観測分。(読み, 表記) -> 頻度 と 総トークン数 と 表記別頻度。"""
+    """(a) コーパス観測分。(読み, 表記) -> 頻度 と 総トークン数 と 表記別頻度。
+
+    コーパスのトークンは SudachiDict の見出し語をそのまま写すため、`司空（しくう）`
+    `都（バーンズ）` のように**ルビ付きの見出し語**が混ざる。Sudachi / NEologd /
+    title 由来の表記は [surface_ok] を通しているが、コーパス観測分だけは無検査で
+    採用していた（#54）。`clean_lexicon` と同じ判定（[is_gloss_surface]）で落とす。
+    `(株)` `（株）` のような 1 文字マーカーは正当な表記なので残す。
+    """
     counts: Dict[Tuple[str, str], int] = {}
     surf_total: Counter = Counter()
+    n_gloss = 0
     with open(path, encoding="utf-8") as f:
         for line in f:
             parts = line.rstrip("\n").split("\t")
@@ -224,8 +239,13 @@ def load_corpus(
             rd, surf, c = parts[0], parts[1], int(parts[2])
             if c < min_freq:
                 continue
+            if is_gloss_surface(surf):
+                n_gloss += 1
+                continue
             counts[(rd, surf)] = counts.get((rd, surf), 0) + c
             surf_total[surf] += c
+    if n_gloss:
+        print(f"[info] corpus: 括弧付きの注釈表記 {n_gloss:,} 行を除外", flush=True)
     total = sum(counts.values()) or 1
     return counts, total, surf_total
 

@@ -26,6 +26,7 @@ from collections import Counter, defaultdict
 from typing import Dict, List, Tuple
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from train.clean_lexicon import is_gloss_surface  # noqa: E402
 from train.conv import is_japanese_char, kata2hira  # noqa: E402
 
 SKIP_POS = ("記号", "空白", "補助記号")
@@ -52,6 +53,9 @@ def main() -> None:
     with open(args.corpus_lexicon, encoding="utf-8") as f:
         for line in f:
             rd, surf, c = line.rstrip("\n").split("\t")
+            # コーパスのトークン由来のルビ付き見出し語（司空（しくう））は落とす（#54）。
+            if is_gloss_surface(surf):
+                continue
             corpus[rd][surf] += int(c)
     total = sum(c for cnt in corpus.values() for c in cnt.values()) or 1
     surf_total: Counter = Counter()

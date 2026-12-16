@@ -172,5 +172,56 @@ class TokenizeNumeralsTest(unittest.TestCase):
         self.assertIn("月", surfs)
 
 
+class CorpusLexiconGlossTest(unittest.TestCase):
+    """コーパス辞書からルビ付き見出し語を落とす（#54）。"""
+
+    def _write(self, rows: list) -> str:
+        import tempfile
+
+        fh = tempfile.NamedTemporaryFile(
+            "w", suffix=".tsv", delete=False, encoding="utf-8"
+        )
+        with fh:
+            for rd, surf, c in rows:
+                fh.write(f"{rd}\t{surf}\t{c}\n")
+        self.addCleanup(os.unlink, fh.name)
+        return fh.name
+
+    def test_drops_ruby_surfaces(self) -> None:
+        from train.build_lex_v3 import load_corpus
+
+        path = self._write([
+            ("しくう", "司空", 8),
+            ("しくう", "司空（しくう）", 8),
+            ("と", "都（バーンズ）", 2),
+            ("じょうず", "上手（うわて）", 3),
+        ])
+        counts, total, surf_total = load_corpus(path, min_freq=1)
+
+        self.assertEqual({("しくう", "司空")}, set(counts))
+        self.assertEqual(8, total)
+        self.assertNotIn("司空（しくう）", surf_total)
+        self.assertNotIn("都（バーンズ）", surf_total)
+
+    def test_keeps_legal_marker_and_kana(self) -> None:
+        from train.build_lex_v3 import load_corpus
+
+        path = self._write([
+            ("かぶしきがいしゃ", "（株）", 5),
+            ("て", "て", 100),
+        ])
+        counts, _total, _surf_total = load_corpus(path, min_freq=1)
+
+        self.assertEqual({("かぶしきがいしゃ", "（株）"), ("て", "て")}, set(counts))
+
+    def test_min_freq_still_applies(self) -> None:
+        from train.build_lex_v3 import load_corpus
+
+        path = self._write([("しくう", "司空", 1), ("しくう", "司空（しくう）", 5)])
+        counts, _total, _surf_total = load_corpus(path, min_freq=2)
+
+        self.assertEqual(set(), set(counts))
+
+
 if __name__ == "__main__":
     unittest.main()
