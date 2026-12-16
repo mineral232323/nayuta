@@ -138,7 +138,8 @@ bin/ibus-engine-nayuta       IBus エンジン
 bin/nayuta-settings          設定アプリ (Tauri)
 lib/nayuta/libonnxruntime.so ONNX Runtime 1.31.1
 lib/fcitx5/nayuta.so         fcitx5 アドオン
-share/nayuta/assets/         辞書 (dict/) とモデル (model/)
+share/nayuta/assets/dict/     nayuta_v2_p6.nv2b（Stage 1 辞書バンドル）と english.tsv
+share/nayuta/assets/model/    boundary_katakana.onnx / surface_refiner.onnx / unigram_vocab.tsv
 share/fcitx5/addon/nayuta.conf
 share/fcitx5/inputmethod/nayuta.conf
 share/ibus/component/nayuta.xml
@@ -154,10 +155,14 @@ share/applications/nayuta-settings.desktop
 
 | パス | 内容 |
 | --- | --- |
-| `~/.local/share/nayuta/` | ユーザー辞書 (`user_dict.tsv`)、オンライン学習 (`online_learner.json`) |
+| `~/.local/share/nayuta/` | ユーザー辞書 (`user_dict.tsv`、3 列目に品詞を任意で持つ)、確定履歴 (`choice_learner.json`)、ユーザー英単語 (`en_words.txt`) |
 | `~/.config/nayuta/config.toml` | 設定ファイル |
 | `$XDG_RUNTIME_DIR/nayuta/daemon.sock` | デーモンの UNIX ソケット |
 | `~/.config/autostart/nayuta-daemon.desktop` | ログイン時のデーモン自動起動（`--system` は `/etc/xdg/autostart/`） |
+
+`choice_learner.json` は v2 の確定履歴学習（`ChoiceLearner`）の保存先で、旧 v1 の `online_learner.json`
+（`scorer.onnx` の特徴ベクトルに依存）とは形式が異なります。旧ファイルが残っていても読み込まず、
+空の状態から学習し直します（旧ファイルは削除して構いません）。
 
 ## トラブルシューティング
 
@@ -167,7 +172,7 @@ share/applications/nayuta-settings.desktop
 `install.sh` はこれらを検出して警告を出します。
 
 **変換が遅い / 最初の入力で数秒待たされる**
-辞書の mmap とモデルのロードには数秒かかります。デーモンはログイン時の autostart で起動し、
+辞書バンドル (`.nv2b`) の mmap とモデルのロードには数秒かかります。デーモンはログイン時の autostart で起動し、
 ロードはソケットを開いた後にバックグラウンドで進むため、通常は最初の入力までに完了します。
 autostart を無効にしている場合や、再起動直後にすぐ入力した場合は、ロード完了まで待つことがあります。
 `nayuta-cli daemon-status` で `engine` の状態を確認できます。
@@ -179,8 +184,13 @@ fcitx5 から起動する経路は `$NAYUTA_DAEMON_BIN` → 実行ファイル�
 `/usr/local/bin` / `/usr/bin` → `PATH` の順で探します。
 
 **`scorer: false` と表示される**
-ONNX Runtime が見つかっていません。`nayuta-cli daemon-status` で確認し、`lib/nayuta/libonnxruntime.so`
-が存在するか、`NAYUTA_ASSETS_DIR` が辞書を指しているかを確認してください。
+`nayuta-cli daemon-status` の `scorer:` は「境界カタカナモデル (`model/boundary_katakana.onnx`) か
+2 段目 Refiner (`model/surface_refiner.onnx`) のどちらかが載っているか」を表します（`refiner:` は後者のみ）。
+`false` のときは Stage 1 単体で動作しており、精度は落ちますが入力は継続できます。ONNX Runtime が
+見つかっていない可能性があるので、`lib/nayuta/libonnxruntime.so` の存在と `NAYUTA_ASSETS_DIR` の
+向き先（`dict/nayuta_v2_p6.nv2b` と `model/` があるか）を確認してください。旧 v1 の
+`dict/lexicon.ndict` / `dict/bigram.bin` / `model/scorer.onnx` は v2 では使いません
+（`python3 scripts/desktop/fetch_assets.py` が取得時に削除します）。
 
 **fcitx5 のバージョンが古い**
 `fcitx5 --version` が 5.1 未満だとアドオンをロードできません（`.deb` なら `apt` が弾きます）。

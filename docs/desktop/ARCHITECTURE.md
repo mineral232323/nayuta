@@ -2,7 +2,7 @@
 
 ## 1. Goals & Platform Priority
 
-Android IME **Nayuta**（本リポジトリの `android/`、v0.2.23 時点の実装）の変換エンジン（`.ndict` mmap 辞書 + Bigram 誘導ビーム + 1段目文字レベル BERT + 2段目表記 Refiner BERT + オンライン学習）をデスクトップ向けマルチプラットフォーム IME として移植する。
+Android IME **Nayuta** と Desktop IME が共有する **v2 Hybrid 変換エンジン**（`crates/nayuta-engine` + `crates/nayuta-decoder`）を、デスクトップ向けマルチプラットフォーム IME として動かす。パイプラインは Stage 1 の Mozc 系ラティスデコーダ（`dict/nayuta_v2_p6.nv2b`）、境界・カタカナ予測（`model/boundary_katakana.onnx`）、Stage 2 表記 Refiner の Phase C 経路比較（`model/surface_refiner.onnx`）で構成する。旧 v1（`.ndict` + `bigram.bin` + `scorer.onnx`）は廃止済みで、本リポジトリには残っていない。設計の全体像は [docs/rust-unification.md](../rust-unification.md)（Issue #56）を参照。
 
 ### 優先順位
 1. **Linux (`fcitx5`, `ibus`)** — 最優先・本命ターゲット
@@ -22,18 +22,18 @@ Android IME **Nayuta**（本リポジトリの `android/`、v0.2.23 時点の実
 │ frontends/ibus   (Rust)   │────────────────▶│  nayuta-client   │◀─────────────────────────▶│     nayuta-daemon      │
 └───────────────────────────┘                 │ (+ client-ffi)   │   u32 LE len + postcard   │  ├─ nayuta-session     │
                                               └──────────────────┘                           │  └─ nayuta-engine      │
-┌───────────────────────────┐   C ABI             ▲                                          │      ├─ lexicon.ndict  │
-│ frontends/windows (C++)   │─────────────────────┤                                          │      ├─ bigram.bin     │
-│ frontends/macos   (Swift) │─────────────────────┘                                          │      ├─ english.tsv    │
-└───────────────────────────┘                                                                │      ├─ scorer.onnx    │
-                                                                                             │      ├─ refiner.onnx?  │
+┌───────────────────────────┐   C ABI             ▲                                          │      ├─ nayuta_decoder │
+│ frontends/windows (C++)   │─────────────────────┤                                          │      ├─ boundary.onnx  │
+│ frontends/macos   (Swift) │─────────────────────┘                                          │      ├─ refiner.onnx?  │
+└───────────────────────────┘                                                                │      ├─ english.tsv    │
                                                                                              │      ├─ user_dict.tsv  │
-                                                                                             │      └─ online.json    │
+                                                                                             │      ├─ choice_learner │
+                                                                                             │      └─ en_words.txt   │
                                                                                              └────────────────────────┘
 ```
 
 ### なぜこの構成なのか
-1. **メモリ・プロセス分離**: 50万語 `.ndict` (23MB) + `bigram.bin` (23MB) + ONNX モデル (`scorer.onnx` 14MB + 任意 `surface_refiner.onnx`) をマシン全体で 1 プロセス (`nayuta-daemon`) に集約する。
+1. **メモリ・プロセス分離**: `.nv2b` バンドル（Mozc 115.5 万エントリ、`mmap` で共有）と ONNX モデル（`boundary_katakana.onnx` + 任意の `surface_refiner.onnx`）をマシン全体で 1 プロセス (`nayuta-daemon`) に集約する。
    - Windows TSF では全アプリに DLL がロードされるため、インプロセス実装はメモリ爆発と AppContainer サンドボックスによる学習データ書込不可を引き起こす。
    - fcitx5 でもアドオン内で推論クラッシュが起きると入力環境全体が落ちるのを防げる。
 2. **Dumb Frontend 原則**: ローマ字変換・文節分割/伸縮・ライブ変換状態・曖昧語ジャンプ（`p_err`）はすべて `nayuta-session`（デーモン側）に集約する。フロントエンドは「OS キー → 論理キー送信」「`UiUpdate` 描画」のみを行う。
@@ -56,8 +56,9 @@ nayuta/
 ├── Cargo.toml                  # Rust workspace root (pinned dependency versions)
 ├── android/                    # Android IME 本体 (Kotlin / Gradle)。移植元の参照実装
 ├── crates/
-│   ├── nayuta-engine/          # 純粋変換エンジン（辞書, bigram, lattice, ONNX, オンライン学習）
-│   ├── nayuta-proto/           # OS非依存キー型・IPC Request/Response 型定義・モード切替キーマップ (`keymap`)・除外アプリ規則 (`exclusion`)
+│   ├── nayuta-engine/          # v2 Hybrid 変換エンジン（候補組み立て・Refiner 経路融合・品詞付きユーザー辞書・確定履歴学習・英単語予測）
+│   ├── nayuta-decoder/         # Stage 1 デコーダ（`.nv2b` mmap・Mozc 系ラティス + ビーム探索・Int8 SIMD・意味左文脈・連接）
+│   ├── nayuta-proto/           # OS非依存キー型・論理入力アクション・IPC Request/Response 型定義・設定スキーマ (`config`)・設定カタログ (`catalog`)・モード切替キーマップ (`keymap`)・除外アプリ規則 (`exclusion`)
 │   ├── nayuta-session/         # ローマ字→かな変換・文節状態機械・ライブ変換状態
 │   ├── nayuta-daemon/          # 常駐サーバーバイナリ（UDS / Named Pipe）
 │   ├── nayuta-client/          # IPC クライアント（接続・自動起動・再接続）
@@ -69,21 +70,23 @@ nayuta/
 │   ├── ibus/                   # Pure Rust (zbus D-Bus IBus Engine コンポーネント)
 │   └── windows/                # [Beta] 純 Rust の TSF COM DLL + Win32 候補UI（installer/ に Inno Setup）
 ├── apps/
-│   └── nayuta-settings/        # Tauri v2 設定アプリ（workspace から exclude。--manifest-path 指定でビルド）
+│   └── nayuta-settings/        # Tauri v2 設定アプリ（`SettingsCatalog` を描画。workspace から exclude。--manifest-path 指定でビルド）
 ├── packaging/
 │   └── linux/                  # build-bundle.sh / build-deb.sh / install.sh / uninstall.sh
 ├── scripts/
 │   ├── android/                # Android のビルド・アセット取得
+│   ├── assets/                 # slim_nv2b.py / pack_nv2b_v2.py / slim_refiner.py（取得後の軽量化）
 │   └── desktop/
-│       ├── fetch_assets.py     # 辞書・モデルを assets/ に取得（sha256 固定値は Android と共通）
+│       ├── fetch_assets.py     # v2 Hybrid の辞書・モデルを assets/ へ取得（sha256 固定値は Android と共通）
 │       └── setup_assets.sh     # fetch_assets.py の bash ラッパー
 ├── train/                      # 辞書構築・モデル学習・評価 (Python)
 ├── tests/                      # UI 自動テスト・Python 単体テスト
 └── docs/
+    ├── rust-unification.md     # 全プラットフォーム Rust 統合の設計書（Issue #56。本ドキュメント群の上位仕様）
     └── desktop/                # 本ドキュメント群
         ├── ARCHITECTURE.md     # 本ドキュメント
-        ├── ENGINE_SPEC.md      # Nayuta v0.2.23 変換コア移植仕様（100% パリティ基準）
-        ├── PROTOCOL.md         # IPC プロトコル・セッション状態機械・C ABI 仕様
+        ├── ENGINE_SPEC.md      # v2 Hybrid 変換エンジン仕様
+        ├── PROTOCOL.md         # IPC プロトコル（v4）・セッション状態機械・C ABI 仕様
         ├── INSTALL_LINUX.md
         └── HANDOFF_WINDOWS.md
 ```
@@ -96,39 +99,57 @@ macOS (`frontends/macos`) は Beta / 低優先度で、まだ実装を置いて�
 ## 4. Runtime Paths & Environment Variables
 
 ### アセット探索順 (`nayuta-engine`)
-必要なファイル:
-- 必須: `dict/lexicon.ndict`, `model/vocab.txt`
-- 推奨（無くてもフォールバック動作）: `dict/bigram.bin`, `dict/english.tsv`, `model/scorer.onnx`, `model/surface_refiner.onnx`（`vocab_type="subword"` 時は `model/unigram_vocab.tsv` と組）
+必要なファイル（v2 Hybrid が読むのはこの 5 本だけ。`docs/rust-unification.md` §6.1）:
+
+| パス | 必須 | 内容 |
+|---|---|---|
+| `dict/nayuta_v2_p6.nv2b` | **必須** | Stage 1 バンドル（Mozc 115.5 万エントリ + 疎連鎖 + 意味テーブル + 同音 residual）。旧名 `dict/nayuta.nv2b` も受理（`BUNDLE_NAMES`） |
+| `model/boundary_katakana.onnx` | 任意 | 文字境界 / カタカナ予測 |
+| `model/surface_refiner.onnx` | 任意 | Stage 2 表記 Refiner（Phase C 経路比較） |
+| `model/unigram_vocab.tsv` | 任意 | Refiner の subword 語彙（`vocab_type = "subword"` のとき ONNX と組で使う） |
+| `dict/english.tsv` | 任意 | カタカナ読み → 英単語表記（`.tsv.gz` も可） |
+
+探索の可否は **`.nv2b` バンドルの有無だけ**で判定する。旧 v1 の `dict/lexicon.ndict` / `dict/bigram.bin` / `model/scorer.onnx` / `model/vocab.txt` を置いても v2 としては認識せず、`fetch_assets.py` は取得せずに残っていれば削除する（`LEGACY_ASSETS`）。
 
 探索優先順:
-1. CLI 引数 / 設定で明示指定されたディレクトリ
+1. CLI 引数 / 設定で明示指定されたディレクトリ（`.nv2b` が無ければ `EngineError::AssetsDirMissing`）
 2. 環境変数 `NAYUTA_ASSETS_DIR`
 3. 実行ファイルと同階層の `assets/` または `../share/nayuta/assets/`
-4. ユーザーデータディレクトリ:
+4. カレントディレクトリの `assets/`、`android/app/src/main/assets`（`../` / `../../` も）
+5. `CARGO_MANIFEST_DIR` 基準の `../../assets` / `../../android/app/src/main/assets`
+6. ユーザーデータディレクトリ:
    - Linux: `$XDG_DATA_HOME/nayuta/assets`（既定 `~/.local/share/nayuta/assets`）
-   - Windows: `%LOCALAPPDATA%\nayuta\assets`
+   - Windows: `%APPDATA%\nayuta\assets`
    - macOS: `~/Library/Application Support/nayuta/assets`
-5. システムディレクトリ (Linux): `/usr/share/nayuta/assets`
+7. システムディレクトリ (Linux): `/usr/share/nayuta/assets`
+
+4・5 があるため、`cargo test` / `cargo run` をリポジトリルートで叩くと `./assets`（リポジトリ直下のシンボリックリンク）がそのまま使われる。
 
 ### ONNX Runtime 動的ライブラリ探索 (`ort` `load-dynamic` + `api-31`)
 `ort` クレートは `default-features = false, features = ["std", "load-dynamic", "api-31"]` を使用する。
-探索順:
-1. 環境変数 `ORT_DYLIB_PATH`
-2. Linux 既定候補: `/usr/lib/nayuta/libonnxruntime.so`, `/usr/lib/nayuta/libonnxruntime.so.1.31.1`, 実行ファイル同階層の `libonnxruntime.so`, システム標準 `libonnxruntime.so`
-3. Windows 既定候補: 実行ファイル同階層の `onnxruntime.dll`
-4. macOS 既定候補: 実行ファイル同階層の `libonnxruntime.dylib`
+探索順（`nayuta_engine::bert::onnx_runtime_library_path`）:
+1. 環境変数 `ORT_DYLIB_PATH`（ファイルが存在するときのみ採用）
+2. Linux の配布レイアウト: 実行ファイルの 1 つ上がプレフィックスのとき `<prefix>/lib/nayuta/libonnxruntime.so` / `libonnxruntime.so.1.31.1`、続いて `/usr/lib/nayuta/libonnxruntime.so` / `libonnxruntime.so.1.31.1`
+3. 実行ファイル同階層の `libonnxruntime.so`（Windows は `onnxruntime.dll`、macOS は `libonnxruntime.dylib`）
+4. 動的ローダに任せる（`libonnxruntime.so` / `onnxruntime.dll` / `libonnxruntime.dylib`）
 
-ONNX Runtime が見つからない・ロード失敗した場合はクラッシュせず、**辞書 + Bigram のみモード**へ安全にフォールバックし、`EngineStatus::Degraded`（またはログ出力）として動作を継続する。
+ONNX Runtime が見つからない・ロード失敗した場合はクラッシュせず、**Stage 1 単体モード**へ安全にフォールバックし、`EngineStatus::Degraded` として動作を継続する（境界モデル・Refiner は `None` になる）。
 
-### ユーザーデータ保存先（ユーザー辞書・オンライン学習）
+### ユーザーデータ保存先（ユーザー辞書・確定履歴・英単語リスト）
 - Linux: `$XDG_DATA_HOME/nayuta/`（既定 `~/.local/share/nayuta/`）
-  - `user_dict.tsv`
-  - `online_learner.json`（Android 版 [OnlineLearner.kt](../../android/app/src/main/java/com/nayuta/ime/converter/bert/OnlineLearner.kt) のエクスポート JSON 互換）
+  - `user_dict.tsv` — `読み\t表記[\t品詞ID]`。3 列目は `UserPos`（`proper` / `person` / `place` / `noun` / `other`）で、既定の `noun` は省略するため既存の 2 列 TSV と前方・後方互換（`crates/nayuta-engine/src/user_dict.rs`）
+  - `choice_learner.json` — 確定履歴学習 `ChoiceLearner` の保存形式（`type = "nayuta-choice-learner"`、`version = 1`、`updateCount`、`entries[]` に `previous` / `reading` / `chosen` / `count` / `updatedAt`）。上限 `MAX_ENTRIES = 4096`（LRU）。旧 v1 の `online_learner.json`（`nayuta-online-learner`、`scorer.onnx` の `phi` 依存）は取り込まず、互換性が無い旨をログに残して空の状態から始める
+  - `en_words.txt` — ユーザー追加の英単語（1 行 1 語）。設定 GUI の複数行テキストから書き換える
+  - `user_dict.tsv.flags` — `prune_once` の実行済みフラグ（旧版が自動登録した同音異義語の 1 回限りの掃除）
+- Windows: `%APPDATA%\nayuta\`、macOS: `~/Library/Application Support/nayuta/`（いずれも `dirs::data_dir()` 基準）
 - 環境変数オーバーライド:
   - `NAYUTA_DATA_DIR`: データディレクトリ全体を上書き
-  - `NAYUTA_ONLINE_LEARNING=0|off|false`: オンライン学習を無効化
-  - `NAYUTA_LIVE_CONVERSION_MS=<u32>`: ライブ変換の待ち時間（既定 `500`、0 で無効）
-  - `NAYUTA_SURFACE_REFINER=0|off|false`: 2段目 Refiner を無効化
+  - `NAYUTA_LIVE_CONVERSION_MS=<u32>`: セッション既定のライブ変換待ち時間（既定 `500`、`0` で無効）
+  - `NAYUTA_ONLINE_LEARNING=0|off|false`: 確定履歴学習を無効化（既定は無効。`1` などで有効化）
+  - `NAYUTA_SURFACE_REFINER=0|off|false`: 2 段目 Refiner を無効化
+  - `NAYUTA_BOUNDARY=0|off|false`: 境界・カタカナモデルを無効化
+  - `NAYUTA_ENGLISH=0|off|false`: `dict/english.tsv` の候補を無効化
+  - `NAYUTA_INTRA_THREADS=<usize>`: ONNX セッションあたりの intra-op スレッド数（既定 `2`）
 
 ### IPC エンドポイント
 - Linux: `$XDG_RUNTIME_DIR/nayuta/daemon.sock`（`XDG_RUNTIME_DIR` 未設定時は `/tmp/nayuta-<uid>/daemon.sock`、ディレクトリ権限 `0700`）
@@ -142,8 +163,8 @@ ONNX Runtime が見つからない・ロード失敗した場合はクラッシ�
 
 | Phase | 対象 | 完了条件（受け入れ基準） |
 |---|---|---|
-| **Phase 1** | `nayuta-engine`, `nayuta-cli` | 単体テスト全 PASS。`android/` と共通の実アセット（`python3 scripts/desktop/fetch_assets.py`）で変換・`segments`・`candidates_for`・`learn` が動作。p50 レイテンシ計測と Nayuta 基準ケースとのパリティ確認。 |
-| **Phase 2** | `nayuta-proto`, `nayuta-session`, `nayuta-daemon`, `nayuta-client`, `nayuta-client-ffi` | ローマ字・文節操作・ライブ変換・曖昧語ジャンプの単体テスト PASS。デーモン起動→クライアント往復→自動再接続の結合テスト PASS。`cbindgen` C ヘッダ生成と C テストリンク PASS。 |
+| **Phase 1** | `nayuta-decoder`, `nayuta-engine`, `nayuta-cli` | 単体テスト全 PASS。`android/` と共通の実アセット（`python3 scripts/desktop/fetch_assets.py`）で Stage 1 デコード・境界予測・`segments`・`candidates_for`・`learn` が動作。p50 レイテンシ計測と Nayuta 基準ケースとのパリティ確認。 |
+| **Phase 2** | `nayuta-proto`, `nayuta-session`, `nayuta-daemon`, `nayuta-client`, `nayuta-client-ffi` | ローマ字・文節操作・論理入力アクション・ライブ変換・曖昧語ジャンプの単体テスト PASS。デーモン起動→クライアント往復→自動再接続の結合テスト PASS。`cbindgen` C ヘッダ生成と C テストリンク PASS。 |
 | **Phase 3** | `frontends/fcitx5`, `frontends/ibus` | `fcitx5` アドオン CMake ビルド成功＆ヘッドレス fcitx5 E2E テスト PASS。`ibus` Pure Rust (`zbus`) バイナリのビルド＆ユニット/モック D-Bus テスト PASS。 |
 | **Phase 4** | `frontends/windows` (Beta) | TSF COM DLL + Named Pipe (AppContainer ACL) + 最小 Win32 候補ウィンドウのクロス確認/ビルド整備。 |
 | **Phase 5** | `frontends/macos` (Beta) | Swift IMKit パッケージ + `nayuta-client-ffi` 接続（実機入手後に検証）。 |
