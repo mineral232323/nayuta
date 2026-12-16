@@ -168,7 +168,7 @@ mod android {
 
     use crate::bundle::Bundle;
     use crate::decoder::{DecodeOutput, DecoderParams, LeftContextInput, NayutaEngine};
-    use crate::ffi::{cdparams_from_profile, PROFILE_COUNT};
+    use crate::ffi::{cdparams_from_profile, profile_from_bundle, PROFILE_COUNT};
 
     use super::{pack_candidates, pack_nbest};
 
@@ -368,22 +368,10 @@ mod android {
         Some(&mut *(handle as *mut Handle))
     }
 
-    fn load_profile(bundle: &Bundle) -> Vec<f64> {
-        match bundle.raw_section("decode_profile") {
-            Ok(bytes) if bytes.len() % 8 == 0 => bytes
-                .chunks_exact(8)
-                .map(|chunk| {
-                    f64::from_le_bytes(chunk.try_into().expect("8 byte chunk"))
-                })
-                .collect(),
-            _ => Vec::new(),
-        }
-    }
-
     fn wrap(bundle: Bundle) -> JLong {
         match NayutaEngine::from_bundle(&bundle) {
             Ok(engine) => {
-                let profile = load_profile(&bundle);
+                let profile = profile_from_bundle(&bundle);
                 let handle = Box::new(Handle {
                     engine: Box::new(engine),
                     profile,
@@ -543,6 +531,7 @@ mod tests {
                     word_cost: 2500,
                     sem_id: 0,
                     unknown: false,
+                    surface: "税金".to_string(),
                 },
                 DecodedEdgeInfo {
                     start: 3,
@@ -553,6 +542,7 @@ mod tests {
                     word_cost: -50,
                     sem_id: -1,
                     unknown: false,
+                    surface: "を".to_string(),
                 },
             ],
             total_score: -1234.5,

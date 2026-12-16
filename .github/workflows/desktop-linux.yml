@@ -59,10 +59,11 @@ jobs:
             .
             apps/nayuta-settings
 
-      - name: Test core crates, the IBus engine and the fcitx5 FFI crate
+      - name: Test core crates, the v2 decoder, the IBus engine and the fcitx5 FFI crate
         run: >
           cargo test
           --package nayuta-engine
+          --package nayuta_decoder
           --package nayuta-proto
           --package nayuta-session
           --package nayuta-daemon
@@ -83,10 +84,17 @@ jobs:
           set -euo pipefail
           # 辞書・モデルは Android と共通の取得元・sha256 固定値を持つ fetch_assets.py で揃える。
           # CI のクリーンチェックアウトには android/app/src/main/assets が無いため、
-          # --no-local-android でベースリリース APK から english.tsv / vocab.txt を抜き出す。
+          # --no-local-android でベースリリース APK から english.tsv を抜き出す。
           python3 scripts/desktop/fetch_assets.py --no-local-android
-          [ -f assets/dict/lexicon.ndict ] || { echo "assets/dict/lexicon.ndict is missing" >&2; exit 1; }
-          [ -f assets/model/scorer.onnx ] || { echo "assets/model/scorer.onnx is missing" >&2; exit 1; }
+          # v2 Hybrid の必須アセット: 辞書バンドル（Stage 1）とカタカナ境界モデル
+          [ -f assets/dict/nayuta_v2_p6.nv2b ] ||
+            { echo "assets/dict/nayuta_v2_p6.nv2b is missing" >&2; exit 1; }
+          [ -f assets/model/boundary_katakana.onnx ] ||
+            { echo "assets/model/boundary_katakana.onnx is missing" >&2; exit 1; }
+          # 任意アセット（無くても変換は動く。--skip-refiner 相当の構成も許す）
+          for optional in model/surface_refiner.onnx model/unigram_vocab.tsv dict/english.tsv; do
+            [ -f "assets/$optional" ] || echo "warning: assets/$optional is missing (optional)" >&2
+          done
           du -sh assets/dict assets/model
 
       - name: Fetch libonnxruntime.so (linux-x64)
@@ -134,7 +142,7 @@ jobs:
           done
           [ -S "$socket" ] || { echo "the daemon did not bind $socket" >&2; cat "$work/daemon.log"; exit 1; }
 
-          # The engine loads the dictionary and the scorer asynchronously after binding the socket.
+          # The engine loads the v2 bundle and the ONNX models asynchronously after binding the socket.
           ready=0
           for _ in $(seq 1 600); do
             NAYUTA_SOCKET_PATH="$socket" "$prefix/bin/nayuta-cli" daemon-status >"$work/status.txt" 2>&1 || true
@@ -146,10 +154,10 @@ jobs:
           done
           cat "$work/status.txt"
           [ "$ready" -eq 1 ] || { echo "the engine never became ready" >&2; cat "$work/daemon.log"; exit 1; }
-          grep -qE '^scorer: +true' "$work/status.txt" ||
-            { echo "the scorer did not load (onnxruntime?)" >&2; cat "$work/daemon.log"; exit 1; }
-          grep -q 'ONNX Runtime loaded from ' "$work/daemon.log" ||
-            { echo "onnxruntime was not loaded" >&2; cat "$work/daemon.log"; exit 1; }
+          # v2 Hybrid は .nv2b（Stage 1 辞書）と boundary_katakana.onnx を読んで ready になる。
+          # 旧 v1 の scorer.onnx は同梱しないので `scorer:` 行では判定しない。
+          test -f "$prefix/share/nayuta/assets/dict/nayuta_v2_p6.nv2b"
+          test -f "$prefix/share/nayuta/assets/model/boundary_katakana.onnx"
 
           # The CLI takes kana; romaji is converted by the frontends (see the e2e harness).
           "$prefix/bin/nayuta-cli" convert --text きょう | tee "$work/convert.txt"
@@ -175,7 +183,7 @@ jobs:
           test -x "$prefix/bin/nayuta-daemon"
           test -f "$prefix/lib/fcitx5/nayuta.so"
           test -f "$prefix/lib/nayuta/libonnxruntime.so"
-          test -f "$prefix/share/nayuta/assets/dict/lexicon.ndict"
+          test -f "$prefix/share/nayuta/assets/dict/nayuta_v2_p6.nv2b"
           test -f "$prefix/share/nayuta/install-manifest.txt"
 
           # A custom prefix records an absolute addon path so fcitx5 finds the module.
@@ -212,7 +220,8 @@ jobs:
             ./usr/bin/nayuta-daemon \
             ./usr/lib/x86_64-linux-gnu/fcitx5/nayuta.so \
             ./usr/lib/nayuta/libonnxruntime.so \
-            ./usr/share/nayuta/assets/dict/lexicon.ndict \
+            ./usr/share/nayuta/assets/dict/nayuta_v2_p6.nv2b \
+            ./usr/share/nayuta/assets/model/boundary_katakana.onnx \
             ./usr/share/fcitx5/addon/nayuta.conf \
             ./usr/share/ibus/component/nayuta.xml; do
             grep -q " $path\$" /tmp/contents.txt || { echo "the .deb lacks $path" >&2; exit 1; }
@@ -221,7 +230,8 @@ jobs:
           # Install it for real: this is what users do.
           sudo apt-get install -y "./$deb"
           test -f /usr/lib/x86_64-linux-gnu/fcitx5/nayuta.so
-          test -f /usr/share/nayuta/assets/dict/lexicon.ndict
+          test -f /usr/share/nayuta/assets/dict/nayuta_v2_p6.nv2b
+          test -f /usr/share/nayuta/assets/model/boundary_katakana.onnx
           grep -qx "Library=nayuta" /usr/share/fcitx5/addon/nayuta.conf
           dpkg --verify nayuta || true
 
@@ -300,7 +310,8 @@ jobs:
             nayuta-linux-x64/uninstall.sh \
             nayuta-linux-x64/bin/nayuta-daemon \
             nayuta-linux-x64/lib/fcitx5/nayuta.so \
-            nayuta-linux-x64/share/nayuta/assets/dict/lexicon.ndict; do
+            nayuta-linux-x64/share/nayuta/assets/dict/nayuta_v2_p6.nv2b \
+            nayuta-linux-x64/share/nayuta/assets/model/boundary_katakana.onnx; do
             grep -qx "$path" "$RUNNER_TEMP/tarball.txt" || { echo "the tarball lacks $path" >&2; exit 1; }
           done
           (cd dist && sha256sum nayuta-linux-x64.tar.gz nayuta_*_amd64.deb > SHA256SUMS-linux.txt)

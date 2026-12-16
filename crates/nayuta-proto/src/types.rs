@@ -136,8 +136,213 @@ impl InputMode {
     }
 }
 
+/// ユーザー辞書登録語の品詞。
+///
+/// Android `UserPos.kt` の仕様を Rust 側へ昇格させ、`user_dict.tsv` の 3 列目
+/// （`読み\t表記\t品詞ID`）として全プラットフォームで共有する。既定の [`UserPos::Noun`] は
+/// 3 列目を省略するため、既存の 2 列 TSV と 100% 互換。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UserPos {
+    /// 固有名詞（製品名・サービス名など）。
+    ProperNoun,
+    /// 人名。
+    Person,
+    /// 地名。
+    Place,
+    /// 名詞（既定）。
+    #[default]
+    Noun,
+    /// その他。
+    Other,
+}
+
+impl UserPos {
+    /// TSV / JSON に書く正規 ID。
+    pub const fn id(self) -> &'static str {
+        match self {
+            UserPos::ProperNoun => "proper",
+            UserPos::Person => "person",
+            UserPos::Place => "place",
+            UserPos::Noun => "noun",
+            UserPos::Other => "other",
+        }
+    }
+
+    /// 設定画面・候補バッジに出す日本語ラベル。
+    pub const fn label(self) -> &'static str {
+        match self {
+            UserPos::ProperNoun => "固有名詞",
+            UserPos::Person => "人名",
+            UserPos::Place => "地名",
+            UserPos::Noun => "名詞",
+            UserPos::Other => "その他",
+        }
+    }
+
+    /// 読みから推測できない固有名詞系の品詞か。
+    ///
+    /// [`crate::config::NayutaConfig::user_dict_prefer_top`] が `false` のとき、`true` を返す
+    /// 品詞だけが最優先（コスト 0）に固定され、名詞・その他は文脈ランキングへ合流する。
+    pub const fn is_proper(self) -> bool {
+        matches!(self, UserPos::ProperNoun | UserPos::Person | UserPos::Place)
+    }
+
+    /// 候補の並び順（`ProperNoun=0 < Person=1 < Place=2 < Noun=3 < Other=4`）。
+    pub const fn priority(self) -> u8 {
+        match self {
+            UserPos::ProperNoun => 0,
+            UserPos::Person => 1,
+            UserPos::Place => 2,
+            UserPos::Noun => 3,
+            UserPos::Other => 4,
+        }
+    }
+
+    /// 正規 ID、日本語ラベル（`"固有名詞"` など）から解析する。
+    ///
+    /// 旧 TSV の 3 列目には空文字が入りうるので、空文字は [`UserPos::Noun`] として扱う。
+    pub fn from_id(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "" => Some(UserPos::Noun),
+            other => {
+                let lower = other.to_ascii_lowercase();
+                match lower.as_str() {
+                    "proper" | "proper_noun" | "propernoun" => Some(UserPos::ProperNoun),
+                    "person" | "name" => Some(UserPos::Person),
+                    "place" | "location" => Some(UserPos::Place),
+                    "noun" | "common" => Some(UserPos::Noun),
+                    "other" => Some(UserPos::Other),
+                    _ => match other {
+                        "固有名詞" => Some(UserPos::ProperNoun),
+                        "人名" => Some(UserPos::Person),
+                        "地名" => Some(UserPos::Place),
+                        "名詞" => Some(UserPos::Noun),
+                        "その他" => Some(UserPos::Other),
+                        _ => None,
+                    },
+                }
+            }
+        }
+    }
+}
+
+/// 品詞付きのユーザー辞書エントリ。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserDictEntry {
+    /// 読み（ひらがな）。
+    pub reading: String,
+    /// 表記（確定させる語）。
+    pub surface: String,
+    /// 品詞。
+    pub pos: UserPos,
+}
+
+impl UserDictEntry {
+    /// 既定の品詞（[`UserPos::Noun`]）で作る。
+    pub fn new(reading: impl Into<String>, surface: impl Into<String>) -> Self {
+        UserDictEntry {
+            reading: reading.into(),
+            surface: surface.into(),
+            pos: UserPos::default(),
+        }
+    }
+
+    /// 品詞を指定して作る。
+    pub fn with_pos(
+        reading: impl Into<String>,
+        surface: impl Into<String>,
+        pos: UserPos,
+    ) -> Self {
+        UserDictEntry {
+            reading: reading.into(),
+            surface: surface.into(),
+            pos,
+        }
+    }
+}
+
+/// 論理入力アクション。
+///
+/// Desktop の物理キーボードと Android のソフトキーボード（フリックかな / QWERTY）を同じ
+/// [`SessionAction`] で流すための語彙。既存の [`Request::ProcessKey`] は
+/// `InputAction::Key(KeyEvent)` の糖衣として残す。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InputAction {
+    /// 物理キー押下（Desktop、および Android にハードウェアキーボードを繋いだとき）。
+    Key(KeyEvent),
+    /// ソフトキーボードからのかな直接挿入（ローマ字テーブルを通さず reading のカーソル位置へ）。
+    InsertKana(String),
+    /// 「゛゜小」キーによるカーソル直前文字の循環変換（か→が→か、つ→っ→づ→つ、は→ば→ぱ→は など）。
+    CycleKanaMark,
+    /// 未確定読み内のカーソル移動（文字単位、負=左 / 正=右）。
+    MoveComposingCursor(i32),
+    /// エディタ上の未確定テキストのタップ位置（char オフセット）から対象文節を選ぶ。
+    SelectSegmentAtSurfaceOffset {
+        /// 未確定テキストの先頭からの文字オフセット。
+        offset: usize,
+        /// 文節末尾に接するタップを末尾側の文節に寄せるか。
+        include_trailing_end: bool,
+    },
+    /// 変換開始 / 次候補（Android「変換」キー、Desktop の Space 相当）。
+    Convert,
+    /// 注目文節の区切り伸縮（`-1` で 1 文字縮め、`+1` で 1 文字伸ばして再変換）。
+    ResizeSegment(i32),
+    /// 注目文節の移動（`-1` で前、`+1` で次）。
+    FocusSegment(i32),
+    /// 候補インデックス指定の選択（タップ / クリック）。
+    SelectCandidate(usize),
+    /// 現在の未確定文字列を確定する。
+    Commit,
+    /// 1 文字削除（未確定中は読み / 文節解除、Idle 時は `handled=false` でエディタへ委譲）。
+    Backspace,
+    /// 英字直接入力中の予測候補クエリ（パスワード欄ではフロント側が呼ばない）。
+    SuggestEnglish {
+        /// 入力済みの接頭辞（大小文字はそのまま渡す）。
+        prefix: String,
+        /// 返す候補の最大件数。
+        limit: usize,
+    },
+    /// 英単語予測候補の採用を記録する（セッション内ブースト）。
+    RecordAcceptedEnglish(String),
+}
+
+/// セッションへ流す 1 つの論理アクションと、その時点の周辺テキスト。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionAction {
+    /// 対象セッション。
+    pub session_id: SessionId,
+    /// 実行するアクション。
+    pub action: InputAction,
+    /// カーソル前の確定済みテキスト（フロントが ~64 文字へ切り詰めてよい）。
+    #[serde(default)]
+    pub surrounding_context: Option<String>,
+    /// カーソル後の確定済みテキスト（~32 文字）。安全な入力欄では `None`。
+    #[serde(default)]
+    pub surrounding_context_after: Option<String>,
+}
+
+impl SessionAction {
+    /// 周辺テキスト無しでアクションを包む。
+    pub fn new(session_id: SessionId, action: InputAction) -> Self {
+        SessionAction {
+            session_id,
+            action,
+            surrounding_context: None,
+            surrounding_context_after: None,
+        }
+    }
+
+    /// カーソル前後の周辺テキストを付ける。
+    pub fn with_context(mut self, before: Option<String>, after: Option<String>) -> Self {
+        self.surrounding_context = before;
+        self.surrounding_context_after = after;
+        self
+    }
+}
+
 /// Requests sent by a frontend.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Request {
     Hello {
         protocol_version: u32,
@@ -214,6 +419,18 @@ pub enum Request {
     EnglishWordsSet {
         content: String,
     },
+    /// 品詞付きでユーザー辞書へ登録する（既存 2 列 TSV の 3 列目に落ちる）。
+    UserDictAddWithPos {
+        reading: String,
+        surface: String,
+        pos: UserPos,
+    },
+    /// 品詞付きでユーザー辞書の全エントリを取得する。
+    UserDictListWithPos,
+    /// 論理入力アクションを流す（Android ソフトキーボード・物理キー共通）。
+    ///
+    /// 既存の [`Request::ProcessKey`] は `InputAction::Key` の糖衣として残る。
+    SessionAction(SessionAction),
 }
 
 /// Engine readiness, reported in every [`Response::Hello`].
@@ -382,7 +599,7 @@ impl UiUpdate {
 }
 
 /// Replies to [`Request`]; exactly one per request.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Response {
     Hello {
         protocol_version: u32,
@@ -411,4 +628,132 @@ pub enum Response {
     },
     Config(NayutaConfig),
     EnglishWords(String),
+    /// 品詞付きユーザー辞書の全エントリ（[`Request::UserDictListWithPos`] への応答）。
+    UserDictEntriesWithPos(Vec<UserDictEntry>),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// postcard で往復させ、壊れていないことを確かめる。
+    fn postcard_round_trip<T>(value: T)
+    where
+        T: Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
+    {
+        let bytes = postcard::to_allocvec(&value).expect("encode");
+        let decoded: T = postcard::from_bytes(&bytes).expect("decode");
+        assert_eq!(decoded, value);
+    }
+
+    #[test]
+    fn user_pos_ids_and_labels_round_trip() {
+        let all = [
+            (UserPos::ProperNoun, "proper", "固有名詞"),
+            (UserPos::Person, "person", "人名"),
+            (UserPos::Place, "place", "地名"),
+            (UserPos::Noun, "noun", "名詞"),
+            (UserPos::Other, "other", "その他"),
+        ];
+        for (pos, id, label) in all {
+            assert_eq!(pos.id(), id);
+            assert_eq!(pos.label(), label);
+            assert_eq!(UserPos::from_id(id), Some(pos));
+            assert_eq!(UserPos::from_id(label), Some(pos));
+        }
+        // 既定の名詞は 3 列目を省略するので、空文字は Noun として読む。
+        assert_eq!(UserPos::from_id(""), Some(UserPos::Noun));
+        assert_eq!(UserPos::from_id("  "), Some(UserPos::Noun));
+        assert_eq!(UserPos::from_id("動詞"), None);
+        assert_eq!(UserPos::default(), UserPos::Noun);
+    }
+
+    #[test]
+    fn proper_pos_are_the_ones_pinned_to_the_top() {
+        assert!(UserPos::ProperNoun.is_proper());
+        assert!(UserPos::Person.is_proper());
+        assert!(UserPos::Place.is_proper());
+        assert!(!UserPos::Noun.is_proper());
+        assert!(!UserPos::Other.is_proper());
+    }
+
+    #[test]
+    fn user_pos_priority_is_ordered() {
+        let order = [
+            UserPos::ProperNoun,
+            UserPos::Person,
+            UserPos::Place,
+            UserPos::Noun,
+            UserPos::Other,
+        ];
+        for (index, pos) in order.iter().enumerate() {
+            assert_eq!(usize::from(pos.priority()), index);
+        }
+    }
+
+    #[test]
+    fn user_dict_entry_serializes_with_its_pos() {
+        postcard_round_trip(UserDictEntry::new("なゆた", "Nayuta"));
+        assert_eq!(UserDictEntry::new("なゆた", "Nayuta").pos, UserPos::Noun);
+        let entry = UserDictEntry::with_pos("なゆた", "Nayuta", UserPos::ProperNoun);
+        postcard_round_trip(entry);
+    }
+
+    #[test]
+    fn every_input_action_survives_the_wire() {
+        let actions = vec![
+            InputAction::Key(KeyEvent::ch('a')),
+            InputAction::Key(KeyEvent::plain(KeyCode::Left)),
+            InputAction::InsertKana("か".to_string()),
+            InputAction::CycleKanaMark,
+            InputAction::MoveComposingCursor(-2),
+            InputAction::SelectSegmentAtSurfaceOffset {
+                offset: 3,
+                include_trailing_end: true,
+            },
+            InputAction::Convert,
+            InputAction::ResizeSegment(-1),
+            InputAction::FocusSegment(1),
+            InputAction::SelectCandidate(4),
+            InputAction::Commit,
+            InputAction::Backspace,
+            InputAction::SuggestEnglish {
+                prefix: "hel".to_string(),
+                limit: 8,
+            },
+            InputAction::RecordAcceptedEnglish("hello".to_string()),
+        ];
+        assert_eq!(actions.len(), 14);
+        // 設計書 §5.3 の 13 バリアント + `Key` の別表現 1 つ。
+        for action in actions {
+            postcard_round_trip(action);
+        }
+    }
+
+    #[test]
+    fn session_action_carries_the_surrounding_context() {
+        let action = SessionAction::new(7, InputAction::Convert)
+            .with_context(Some("きょうは".to_string()), Some("です".to_string()));
+        assert_eq!(action.session_id, 7);
+        assert_eq!(action.surrounding_context.as_deref(), Some("きょうは"));
+        postcard_round_trip(Request::SessionAction(action));
+
+        let bare = SessionAction::new(1, InputAction::Commit);
+        assert!(bare.surrounding_context.is_none());
+        assert!(bare.surrounding_context_after.is_none());
+    }
+
+    #[test]
+    fn user_dict_requests_and_responses_round_trip() {
+        postcard_round_trip(Request::UserDictAddWithPos {
+            reading: "なゆた".to_string(),
+            surface: "Nayuta".to_string(),
+            pos: UserPos::ProperNoun,
+        });
+        postcard_round_trip(Request::UserDictListWithPos);
+        postcard_round_trip(Response::UserDictEntriesWithPos(vec![
+            UserDictEntry::with_pos("なゆた", "Nayuta", UserPos::ProperNoun),
+            UserDictEntry::new("とうきょう", "東京"),
+        ]));
+    }
 }
