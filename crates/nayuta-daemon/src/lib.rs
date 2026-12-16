@@ -560,6 +560,14 @@ impl Shared {
                     ),
                 }
             }
+            // `nayuta-proto` が先行して定義した要求（品詞付きユーザー辞書・論理入力アクション）は、
+            // 対応するエンジン側の実装が入るまで未対応として返す。網羅 match を保つための受け皿。
+            _ => (
+                Response::Error {
+                    message: "unsupported request in this daemon build".to_string(),
+                },
+                false,
+            ),
         }
     }
 }
