@@ -35,13 +35,18 @@ pub const DEFAULT_INTRA_THREADS: usize = 2;
 /// * Linux: `libonnxruntime.so`
 /// * Windows: `onnxruntime.dll`
 /// * macOS: `libonnxruntime.dylib`
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub const SYSTEM_DYLIB: &str = "libonnxruntime.so";
 #[cfg(target_os = "windows")]
 pub const SYSTEM_DYLIB: &str = "onnxruntime.dll";
 #[cfg(target_os = "macos")]
 pub const SYSTEM_DYLIB: &str = "libonnxruntime.dylib";
-#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "windows",
+    target_os = "macos"
+)))]
 pub const SYSTEM_DYLIB: &str = "onnxruntime";
 
 /// Absolute candidate locations searched before the executable directory.
