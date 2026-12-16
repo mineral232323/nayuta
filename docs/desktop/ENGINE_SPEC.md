@@ -267,7 +267,7 @@ score = -w_cost * base_cost
 - 保存先: `<data_dir>/user_dict.tsv`。形式は `読み\t表記[\t品詞ID]`（改行区切り、原子的に temp file + rename で保存）。
 - 品詞は `nayuta_proto::UserPos`（`proper` / `person` / `place` / `noun` / `other`）。既定の `noun` は 3 列目を省略するため、既存の 2 列 TSV と **100% 互換**。読み込み時は `UserPos::from_id` が空文字を `noun` として扱う。
 - 新規追加は先頭へ挿入。既存の `(reading, surface)` は品詞だけ更新し、順序は変えない。`promote()` は順序だけ先頭へ移す。
-- **`user_dict_prefer_top`**（エンジン既定 `true`。`set_user_dict_prefer_top` で切り替える。`NayutaEngine::open` は常に `true` で始まり、デーモンは現時点でこの設定を渡していない）: `true` なら全登録語を `user_leading` として最優先。`false` なら `UserPos::is_proper()`（固有名詞・人名・地名）だけを `user_leading` にし、`noun` / `other` は `user_contextual` として候補列の後ろ（文脈ランキング側）へ回す。
+- **`user_dict_prefer_top`**（エンジン既定 `true`。`set_user_dict_prefer_top` で切り替える。`nayuta-runtime` がロード時と `SetConfig` 時に反映する）: `true` なら全登録語を `user_leading` として最優先。`false` なら `UserPos::is_proper()`（固有名詞・人名・地名）だけを `user_leading` にし、`noun` / `other` は `user_contextual` として候補列の後ろ（文脈ランキング側）へ回す。
 - 自動登録（`auto_user_dict`）は `should_auto_learn_user_word` が真のときだけ。`is_known_system_word` が真になる語（システム辞書に存在 / 複合数詞として解釈できる / `english.tsv` の表記と一致 / 表記 == 読み）は登録しない（同音異義語の固定化防止）。
 - `prune_once("pruned_auto_homophones_v1", pred)`: 旧版が自動登録したシステム辞書内の一般語を 1 回だけ掃除する。実行済みフラグは `user_dict.tsv.flags` に残し、ユーザーが後から登録し直した語は消さない。
 

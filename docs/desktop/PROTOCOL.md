@@ -33,7 +33,7 @@ v4 への引き上げは commit `40420af`（`feat(proto): PROTOCOL_VERSION を 4
 
 `postcard` は列挙子を**宣言順の添字**で符号化するため、`Request` / `Response` / `InputAction` のバリアント順序は wire 形式の一部である。並べ替えは破壊的変更として扱うこと。
 
-> **実装状況（v4 の追加分）**: `nayuta-proto` に型と `postcard` 往復テストが入っている段階で、`nayuta-daemon` のハンドラは品詞付き辞書要求と `SessionAction` をまだ受けておらず、`unsupported request in this daemon build` を `Response::Error` で返す。`ProcessKey` 系と既存の `UserDict*` / `Learning*` は従来どおり動作する。
+> **実装状況（v4）**: `nayuta-runtime` / `nayuta-daemon`・`nayuta-client`・`nayuta-cli` で品詞付き辞書要求（`UserDictAddWithPos` / `UserDictListWithPos` / `UserDictSetPos`）と `SessionAction` を含め全 `Request` バリアントが実装済みである。
 
 ---
 
@@ -468,7 +468,7 @@ last_update_check_ms = 0        # 最後の更新確認時刻（Unix ミリ秒�
 
 `config.toml` の既定パスは `~/.config/nayuta/config.toml`（`XDG_CONFIG_HOME` 尊重）。`NAYUTA_CONFIG_PATH` で上書きできる。
 
-デーモンが起動時・`SetConfig` 時にエンジンへ反映するのは `english_conversion`（`set_english_enabled`）、`surface_refiner`（`set_surface_refiner_enabled`）、`online_learning`（`set_online_learning_enabled`）の 3 つ。`user_dict_prefer_top` はエンジン側に `set_user_dict_prefer_top` があるが、**現時点のデーモンは配線していない**（エンジン既定の `true` で動作する）。
+`nayuta-runtime`（およびそれを使う `nayuta-daemon`）が起動時・`SetConfig` 時にエンジンへ反映するのは `english_conversion`（`set_english_enabled`）、`surface_refiner`（`set_surface_refiner_enabled`）、`online_learning`（`set_online_learning_enabled`）、`user_dict_prefer_top`（`set_user_dict_prefer_top`）の 4 つ。
 
 #### `keymap`: モード切替キー
 
