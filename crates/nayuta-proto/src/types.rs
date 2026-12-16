@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::NayutaConfig;
 
 /// Version of the wire protocol. Sent in [`Request::Hello`].
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// Largest accepted `postcard` payload, in bytes. Larger frames are rejected and the connection
 /// dropped.
@@ -431,6 +431,12 @@ pub enum Request {
     ///
     /// 既存の [`Request::ProcessKey`] は `InputAction::Key` の糖衣として残る。
     SessionAction(SessionAction),
+    /// 登録済みユーザー辞書エントリの品詞を更新する。
+    UserDictSetPos {
+        reading: String,
+        surface: String,
+        pos: UserPos,
+    },
 }
 
 /// Engine readiness, reported in every [`Response::Hello`].
@@ -751,6 +757,11 @@ mod tests {
             pos: UserPos::ProperNoun,
         });
         postcard_round_trip(Request::UserDictListWithPos);
+        postcard_round_trip(Request::UserDictSetPos {
+            reading: "なゆた".to_string(),
+            surface: "Nayuta".to_string(),
+            pos: UserPos::Place,
+        });
         postcard_round_trip(Response::UserDictEntriesWithPos(vec![
             UserDictEntry::with_pos("なゆた", "Nayuta", UserPos::ProperNoun),
             UserDictEntry::new("とうきょう", "東京"),
