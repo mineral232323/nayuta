@@ -8,15 +8,21 @@ import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.ViewGroup
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.appcompat.widget.AppCompatEditText
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.card.MaterialCardView
+import com.google.android.material.chip.Chip
+import com.google.android.material.chip.ChipGroup
 import com.google.android.material.color.MaterialColors
 import com.google.android.material.divider.MaterialDivider
 import com.google.android.material.materialswitch.MaterialSwitch
+import com.google.android.material.slider.Slider
 import com.google.android.material.textfield.MaterialAutoCompleteTextView
 import com.google.android.material.textfield.TextInputLayout
+import com.nayuta.ime.rust.NayutaRustBridge
 
 /**
  * 設定画面で使う Material 3 の共通部品。
@@ -24,6 +30,10 @@ import com.google.android.material.textfield.TextInputLayout
  * [com.nayuta.ime.SettingsActivity] の画面ごとの組み立てコードを短く保つために、
  * 「見出し・カード・行・コントロール」だけをここへ集める。色は必ず
  * [MaterialColors] 経由でテーマから引く（ライト / ダーク両対応、ハードコード禁止）。
+ *
+ * タイトル・説明・選択肢のラベルは Rust の設定カタログ
+ * （[NayutaRustBridge.CatalogItem]）から受け取り、日本語文言を Kotlin 側へ
+ * 二重管理しない（`docs/rust-unification.md` §5.4）。
  */
 class SettingsUiFactory(private val context: Context) {
 
@@ -145,6 +155,27 @@ class SettingsUiFactory(private val context: Context) {
         setPadding(0, dp(10), 0, dp(10))
     }
 
+    /** 項目の説明文（タイトルの下・コントロールの上）。 */
+    fun description(text: String): TextView = TextView(context).apply {
+        this.text = text
+        setTextAppearance(STYLE_BODY_SMALL)
+        setTextColor(
+            MaterialColors.getColor(context, ATTR_COLOR_ON_SURFACE_VARIANT, FALLBACK_ON_SURFACE_VARIANT),
+        )
+        setPadding(0, 0, 0, dp(6))
+    }
+
+    /** 中身を縦に並べるだけの入れ物（動的に書き換える一覧などに使う）。 */
+    fun column(): LinearLayout = LinearLayout(context).apply {
+        orientation = LinearLayout.VERTICAL
+    }
+
+    /** 横に並べる行（削除ボタン付きの一覧など）。 */
+    fun row(): LinearLayout = LinearLayout(context).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+    }
+
     /** 行の区切り線。 */
     fun divider(): MaterialDivider = MaterialDivider(context).apply {
         setDividerColor(
@@ -164,10 +195,12 @@ class SettingsUiFactory(private val context: Context) {
         title: String,
         items: List<String>,
         selected: Int,
+        detail: String? = null,
         onChange: (Int) -> Unit,
     ): LinearLayout = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
         addView(label(title))
+        if (!detail.isNullOrEmpty()) addView(description(detail))
 
         val field = MaterialAutoCompleteTextView(context).apply {
             inputType = InputType.TYPE_NULL
@@ -220,6 +253,224 @@ class SettingsUiFactory(private val context: Context) {
                 },
             )
         }
+
+    // ------------------------------------------------------------------
+    // 設定カタログ（Rust `SettingsCatalog`）をそのまま描く部品
+    // ------------------------------------------------------------------
+
+    /**
+     * 項目のスイッチ行（タイトル + 説明 + 右端のスイッチ）。
+     * 文言はカタログ（[NayutaRustBridge.CatalogItem]）から取る。
+     */
+    fun switchRow(
+        item: NayutaRustBridge.CatalogItem,
+        checked: Boolean,
+        onChange: (Boolean) -> Unit,
+    ): LinearLayout = LinearLayout(context).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        minimumHeight = dp(56)
+        val texts = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(8), dp(8), dp(8))
+            addView(titleOf(item))
+            if (item.description.isNotEmpty()) addView(description(item.description))
+        }
+        addView(texts, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        addView(
+            MaterialSwitch(context).apply {
+                isChecked = checked
+                setOnCheckedChangeListener { _, on -> onChange(on) }
+            },
+        )
+    }
+
+    /** 項目のプルダウン（選択肢ラベルもカタログから）。 */
+    fun dropdown(
+        item: NayutaRustBridge.CatalogItem,
+        selected: Int,
+        onChange: (Int) -> Unit,
+    ): LinearLayout = dropdown(
+        title = item.title,
+        items = choiceLabels(item),
+        selected = selected,
+        detail = item.description,
+        onChange = onChange,
+    )
+
+    /**
+     * 項目のスライダー（Rust の `SettingControl::Slider` の min / max / step をそのまま使う）。
+     *
+     * 保存値が刻みに乗っていない（旧バージョンの値など）場合は最寄りへ丸めて表示する。
+     * 表示中の値ラベルはドラッグ中に [valueLabel] で書き換える。
+     */
+    fun slider(
+        item: NayutaRustBridge.CatalogItem,
+        value: Int,
+        valueLabel: (Int) -> String,
+        onChange: (Int) -> Unit,
+    ): LinearLayout = LinearLayout(context).apply {
+        orientation = LinearLayout.VERTICAL
+        addView(label(item.title))
+        if (item.description.isNotEmpty()) addView(description(item.description))
+
+        val range = item.control as? NayutaRustBridge.CatalogControl.Slider
+            ?: NayutaRustBridge.CatalogControl.Slider(0, 100, 1)
+        val step = range.step.coerceAtLeast(1)
+        val clamped = value.coerceIn(range.min, range.max)
+        val snapped = range.min + ((clamped - range.min + step / 2) / step) * step
+
+        val valueView = TextView(context).apply {
+            text = valueLabel(clamped)
+            setTextAppearance(STYLE_BODY_SMALL)
+            setTextColor(
+                MaterialColors.getColor(context, ATTR_COLOR_ON_SURFACE_VARIANT, FALLBACK_ON_SURFACE_VARIANT),
+            )
+            setPadding(0, 0, 0, dp(4))
+        }
+        addView(valueView)
+        addView(
+            Slider(context).apply {
+                valueFrom = range.min.toFloat()
+                valueTo = range.max.toFloat()
+                stepSize = step.toFloat()
+                this.value = snapped.toFloat()
+                addOnChangeListener { _, current, _ ->
+                    val intValue = current.toInt()
+                    valueView.text = valueLabel(intValue)
+                    onChange(intValue)
+                }
+            },
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = dp(12) },
+        )
+    }
+
+    /**
+     * 表示専用の行（タイトル + 現在値 + 説明）。
+     *
+     * @return 行の [LinearLayout] と、値を書き換えるための [TextView]
+     *   （エンジンの状態のように、あとから更新する行で使う）。
+     */
+    fun infoRow(item: NayutaRustBridge.CatalogItem, value: String): Pair<LinearLayout, TextView> {
+        val valueView = TextView(context).apply {
+            text = value
+            setTextAppearance(STYLE_BODY_LARGE)
+            setTextColor(
+                MaterialColors.getColor(context, ATTR_COLOR_ON_SURFACE_VARIANT, FALLBACK_ON_SURFACE_VARIANT),
+            )
+            setPadding(0, dp(2), 0, 0)
+        }
+        val row = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(10), 0, dp(10))
+            addView(titleOf(item))
+            addView(valueView)
+            if (item.description.isNotEmpty()) addView(description(item.description))
+        }
+        return row to valueView
+    }
+
+    /**
+     * 複数行の入力欄（`en_words.txt` の編集など）。
+     *
+     * @return 見出し込みの [LinearLayout] と、本文を読み書きするための [EditText]。
+     */
+    fun multilineTextInput(
+        item: NayutaRustBridge.CatalogItem,
+        value: String,
+        minLines: Int = 8,
+    ): Pair<LinearLayout, EditText> {
+        val field = AppCompatEditText(context).apply {
+            setText(value)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            gravity = Gravity.TOP or Gravity.START
+            this.minLines = minLines
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+        }
+        val group = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(label(item.title))
+            if (item.description.isNotEmpty()) addView(description(item.description))
+            addView(
+                TextInputLayout(context).apply { addView(field) },
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ),
+            )
+        }
+        return group to field
+    }
+
+    /**
+     * 単一行の入力欄（絞り込み・登録フォームなど）。
+     *
+     * @return 見出し込みの [LinearLayout] と、本文を読み書きするための [EditText]。
+     */
+    fun textField(
+        title: String,
+        hint: String,
+        detail: String? = null,
+        value: String = "",
+    ): Pair<LinearLayout, EditText> {
+        val field = AppCompatEditText(context).apply {
+            this.hint = hint
+            setText(value)
+            inputType = InputType.TYPE_CLASS_TEXT
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+        }
+        val group = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(label(title))
+            if (!detail.isNullOrEmpty()) addView(description(detail))
+            addView(
+                TextInputLayout(context).apply { addView(field) },
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { bottomMargin = dp(8) },
+            )
+        }
+        return group to field
+    }
+
+    /** 選択状態を持つチップ（品詞の選択・一覧のバッジ）。 */
+    fun chipButton(text: String, selected: Boolean, onClick: () -> Unit): Chip =
+        Chip(context).apply {
+            this.text = text
+            isCheckable = true
+            isChecked = selected
+            setOnClickListener { onClick() }
+        }
+
+    /**
+     * チップを横に並べる入れ物。
+     *
+     * 選択状態は呼び出し側が持つ（押されるたびに作り直す）ので、
+     * [ChipGroup] の単一選択には頼らない。
+     */
+    fun chipGroup(): ChipGroup = ChipGroup(context).apply {
+        isSingleSelection = false
+        chipSpacingHorizontal = dp(6)
+        chipSpacingVertical = dp(4)
+    }
+
+    /** カタログ項目のタイトル（項目が無いときは ID を出す）。 */
+    private fun titleOf(item: NayutaRustBridge.CatalogItem): TextView = TextView(context).apply {
+        text = item.title.ifEmpty { item.id }
+        setTextAppearance(STYLE_BODY_LARGE)
+        setTextColor(MaterialColors.getColor(context, ATTR_COLOR_ON_SURFACE, FALLBACK_ON_SURFACE))
+    }
+
+    /** 択一項目のラベル一覧（択一でなければ空）。 */
+    private fun choiceLabels(item: NayutaRustBridge.CatalogItem): List<String> =
+        (item.control as? NayutaRustBridge.CatalogControl.Choice)
+            ?.options
+            ?.map { it.label }
+            .orEmpty()
 
     /** 塗りつぶしボタン（主要操作）。 */
     fun filledButton(text: String, onClick: () -> Unit): MaterialButton =

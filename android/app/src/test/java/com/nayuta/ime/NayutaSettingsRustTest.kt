@@ -148,6 +148,35 @@ class NayutaSettingsRustTest {
     }
 
     @Test
+    fun `live_ambiguous_candidates は既定オフでトップレベルに保存する`() {
+        // Rust（`NayutaConfig::live_ambiguous_candidates`）と同じ既定値。
+        assertEquals(false, NayutaSettings.liveAmbiguousCandidatesEnabled)
+
+        NayutaSettings.liveAmbiguousCandidatesEnabled = true
+
+        assertEquals(true, MiniJson.bool(stored()["live_ambiguous_candidates"]))
+
+        // 読み直しても残る。
+        NayutaSettings.resetForTest()
+        NayutaSettings.init(context)
+        assertTrue(NayutaSettings.liveAmbiguousCandidatesEnabled)
+    }
+
+    @Test
+    fun `include_prereleases は既定オンでトップレベルに保存する`() {
+        // Rust（`NayutaConfig::include_prereleases`）と同じ既定値。
+        assertEquals(true, NayutaSettings.includePrereleasesEnabled)
+
+        NayutaSettings.includePrereleasesEnabled = false
+
+        assertEquals(false, MiniJson.bool(stored()["include_prereleases"]))
+
+        NayutaSettings.resetForTest()
+        NayutaSettings.init(context)
+        assertFalse(NayutaSettings.includePrereleasesEnabled)
+    }
+
+    @Test
     fun `未初期化でも既定値を返して落ちない`() {
         NayutaSettings.resetForTest()
 
