@@ -66,6 +66,8 @@ debug ビルドには端末内デバッグ API が入る（release には入ら�
 ./scripts/nayuta/nayuta state          # 未確定の読み・候補・エディタの状態
 ./scripts/nayuta/nayuta keyboard       # 今のキー配列（ラベル・出力・矩形）
 ./scripts/nayuta/nayuta flick か down  # 本物のタッチとしてフリックを送る
+./scripts/nayuta/flicktype にほんご  # ひらがなをフリック列に開いてまとめて打つ
+./scripts/nayuta/nayuta open --hero   # 入力欄をキーボード直上へ寄せる（スクショ・録画用）
 ./scripts/nayuta/nayuta test tests/ui  # 回帰テスト
 ```
 
