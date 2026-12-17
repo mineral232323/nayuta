@@ -1,0 +1,523 @@
+<!doctype html>
+<html lang="ja" data-type="software" data-radius="soft" data-buttons="pill" data-ground="sand" data-motion>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>{{meta.title}}</title>
+<meta name="description" content="{{meta.description}}">
+<meta property="og:type" content="website">
+<meta property="og:title" content="{{meta.ogTitle}}">
+<meta property="og:description" content="{{meta.ogDescription}}">
+<meta property="og:image" content="share.jpg">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<meta name="theme-color" content="{{meta.themeColor}}">
+<!-- <link rel="canonical" href="https://[the client's domain]/"> -->
+<meta name="site-kind" content="software">
+<meta name="page-type" content="software">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="__FONT_URL__" rel="stylesheet">
+<link rel="stylesheet" href="/assets/system.css">
+<link rel="stylesheet" href="/assets/ui/cards.css">
+<link rel="stylesheet" href="/assets/motion/motion.css">
+<link rel="stylesheet" href="/assets/backgrounds/backgrounds.css">
+<link rel="stylesheet" href="/assets/layout/layout.css">
+<link rel="stylesheet" href="/assets/icons/icon.css">
+<style>
+:root {
+  --p-bg: #dfdedb; --p-surface: #d3d2ce; --p-ink: #26251e; --p-muted: #5a5850;
+  --p-accent: #2456d6; --p-accent-ink: #ffffff; --p-action: #2456d6; --p-action-ink: #ffffff;
+  --p-inv-bg: #26251e; --p-inv-surface: #313029; --p-inv-ink: #dfdedb; --p-inv-muted: #9e9d99;
+  --p-inv-accent: #dfdedb; --p-inv-accent-ink: #26251e; --p-inv-action: #dfdedb; --p-inv-action-ink: #26251e;
+  --font-display: "IBM Plex Sans JP", "IBM Plex Sans", system-ui, sans-serif;
+  --font-text: "IBM Plex Sans JP", "IBM Plex Sans", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  --display-weight: 500;
+  --display-tracking: -0.025em;
+  --display-tracking-xl: -0.035em;
+  --ly-scale: 0.98;
+}
+</style>
+<link rel="stylesheet" href="/assets/ui/base.css">
+<link rel="stylesheet" href="/assets/ui/toggles/fragment.css">
+<script>
+/* the visitor's platform: Android / Linux / Windows / macOS / other. ?os=linux previews another one. */
+(function(){var u=navigator.userAgent||'',q=/[?&]os=(android|linux|windows|macos|other)\b/.exec(location.search);
+var os=q?q[1]:/Android/i.test(u)?'android':/Windows/i.test(u)?'windows':/Linux|X11|CrOS/i.test(u)?'linux':/Macintosh|Mac OS X/i.test(u)?'macos':'other';
+document.documentElement.dataset.os=os;})();
+</script>
+<script>document.documentElement.classList.add('m-enter');setTimeout(()=>document.documentElement.classList.add('m-enter-done'),700)</script>
+<script src="/assets/backgrounds/backgrounds.js"></script>
+<script>document.documentElement.classList.add('mo-js');setTimeout(()=>document.documentElement.classList.add('mo-safe'),2500)</script>
+<link rel="modulepreload" href="/assets/moments/moments.js">
+<link rel="modulepreload" href="/assets/moments/lib.js">
+<link rel="modulepreload" href="/assets/moments/liquid-type/moment.js">
+<style>
+  /* the conversion window: the app-frame recipe (sections-library.md), the candidate list beside the memo */
+  .app.ui { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); margin-top: var(--s-7);
+    --fx-bg: #f2f5fa; --fx-surface: #e6eaf1; --fx-ink: #0d1219; --fx-muted: #566072; --fx-accent: #2b74c4; --fx-accent-ink: #ffffff;
+    --ui-radius: 14px;
+    background: var(--u-bg); border: 1px solid var(--u-border); border-radius: var(--u-r); box-shadow: var(--u-shadow); }
+  .app > .app__pane { position: relative; min-width: 0; min-height: 0; overflow: hidden; }
+  .app > .app__pane + .app__pane { border-left: 1px solid var(--u-line); }
+  .app > .app__pane::after { content: ""; position: absolute; inset: auto 0 0 0; height: 64px; background: linear-gradient(transparent, var(--u-bg)); pointer-events: none; }
+  @media (min-width: 1024px) and (max-width: 1279px) { .app.ui { grid-template-columns: minmax(0, 4fr) minmax(0, 8fr); } }
+  @media (max-width: 1023px) { .app.ui { grid-template-columns: minmax(0, 1fr); }
+    .app > .app__pane--list { max-height: 248px; } .app > .app__pane--list::after { display: none; }
+    .app > .app__pane + .app__pane { border-left: 0; border-top: 1px solid var(--u-line); } }
+  /* the panes' own chrome and text */
+  .app__head { display: flex; align-items: center; gap: var(--s-2); height: 44px; padding: 0 var(--s-4); border-bottom: 1px solid var(--u-line);
+    font: 500 13px/1 var(--font-text); color: var(--u-ink); white-space: nowrap; }
+  .app__chip { margin-left: auto; padding: 4px 8px; border: 1px solid var(--u-line-2); border-radius: 999px; font: 500 12px/1 var(--font-text); color: var(--u-muted); }
+  .cand { list-style: none; margin: 0; padding: var(--s-2) var(--s-2) 0; }
+  .cand__grp { padding: 10px 10px 2px; font: 500 12px/1 var(--font-text); color: var(--u-muted); }
+  .cand__row { display: flex; align-items: center; gap: var(--s-3); height: 44px; padding: 0 10px; border-radius: 8px;
+    font: 400 17px/1 var(--font-text); color: var(--u-ink); }
+  .cand__row.is-on { background: var(--u-tint); }
+  .cand__k { margin-left: auto; font: 400 12px/1 var(--font-mono); color: var(--u-muted); }
+  .note { padding: var(--s-5) var(--s-6) 0; font: 400 19px/1.9 var(--font-text); color: var(--u-ink); }
+  .note p { margin: 0 0 var(--s-2); }
+  .note .comp { text-decoration: underline; text-decoration-thickness: 2px; text-underline-offset: 5px; text-decoration-color: var(--u-accent); }
+  .note .caret { display: inline-block; width: 2px; height: 1.1em; margin-left: 2px; vertical-align: -0.18em; background: var(--u-accent); }
+  .note__bar { position: absolute; inset: auto 0 0 0; height: 40px; display: flex; align-items: center; gap: var(--s-3); padding: 0 var(--s-4);
+    border-top: 1px solid var(--u-line); background: var(--u-bg); font: 500 12px/1 var(--font-text); color: var(--u-muted); }
+  .note__bar b { font-weight: 500; color: var(--u-ink); }
+  @media (max-width: 639px) { .note { padding: var(--s-4) var(--s-4) 0; font-size: 16px; line-height: 1.8; } .cand__row { font-size: 16px; }
+    .app .note p:nth-child(n+4) { display: none; } .app .cand > li:nth-child(n+5) { display: none; } }
+
+  /* a section's grey half reads as the line under its heading, not as a second heading */
+  .section-head h2 .muted { display: block; margin-top: var(--s-4); font-size: .48em; line-height: 1.4;
+    font-weight: 400; letter-spacing: 0; }
+  /* the page's cards are the paper itself, a step lighter than the stone ground: the palette's own
+     surface sits darker than its bg and reads as a recess, not as a card standing on the page */
+  :root { --card: color-mix(in oklab, var(--p-bg) 12%, #ffffff); }
+  /* the headline is 13 characters: one line at 1440 (the words column is wider than the recipe's 880),
+     two on a phone; the window is a tight stage around the card, not a wide empty frame */
+  .hero--centred .hero__c { max-width: 1060px; }
+  .hero--centred h1 { max-width: none; text-wrap: balance; }
+  .hero--centred .hero__lead { max-width: 52em; text-wrap: pretty; }
+  /* the hero's window (hero--centred): the app at work on one dark card, standing on the sand ground.
+     The card is the real screenshot at its own width, never upscaled; the fold cuts it, as the recipe sets. */
+  .hero--centred .hero__window > .kb { width: min(600px, calc(100% - 2 * var(--s-5))); height: calc(100% - var(--s-6));
+    display: grid; grid-template-rows: auto minmax(0, 1fr);
+    border-radius: 16px 16px 0 0; background: #17181b; overflow: hidden;
+    box-shadow: 0 1px 2px rgb(38 22 10 / .22), 0 30px 60px -34px rgb(38 22 10 / .5); }
+  .kb__bar { display: flex; align-items: center; gap: var(--s-3); height: 42px; padding: 0 var(--s-4);
+    border-bottom: 1px solid rgb(255 255 255 / .09); font: 400 13px/1 var(--font-text); color: #9aa0a8; }
+  .kb__dots { display: flex; gap: 6px; }
+  .kb__dots i { width: 10px; height: 10px; border-radius: 50%; background: rgb(255 255 255 / .18); }
+  .kb__bar b { font-weight: 500; color: #eef0f2; }
+  .kb__sp { flex: 1; }
+  .kb__off { color: #7fd0a8; }
+  .kb__shot { min-height: 0; overflow: hidden; }
+  .kb__shot img { display: block; width: 100%; height: 100%; object-fit: cover; object-position: 50% 0; }
+
+  /* the platforms, under the hero's two actions (the strip the recipe puts above the window) */
+  .hero__plats { justify-self: stretch; margin: var(--s-5) 0 0; font: 400 13px/1.9 var(--font-text); color: var(--muted); text-wrap: balance; }
+  .hero__plats .dot { padding: 0 6px; }
+  @media (max-width: 639px) {
+    .kb__bar { height: 38px; font-size: 12px; } .hero__plats { font-size: 12px; margin-top: var(--s-4); }
+    /* the hero keeps the longest allowed headline on the first screen: the window gives up the height */
+    .hero--centred .hero__c { gap: var(--s-3); }
+    .hero--centred .hero__window { min-height: 158px; margin-top: var(--s-4); }
+  }
+
+  /* the feature panels */
+  #features .panel { --p-h: 312px; }
+  @media (max-width: 639px) { #features .panel { --p-h: 196px; } }
+  #features .panel > .frame__img { object-position: 50% 42%; }
+
+  /* the context card in the engine section: two readings, two answers (the frame is the card) */
+  #engine .frame--split { padding: 0; border: 0; background: none; }
+  @media (min-width: 1024px) { #engine .frame--split { min-height: 420px; } }
+  @media (max-width: 1023px) { #engine .frame--split { min-height: 360px; margin-top: var(--s-6); } }
+  .ctx.ui { --fx-bg: #f2f5fa; --fx-ink: #0d1219; --fx-muted: #4a5464; --fx-accent: #2b74c4;
+    display: grid; align-content: start; gap: 0; width: 100%; height: 100%; padding: var(--s-5) var(--s-7);
+    background: var(--u-bg); border: 1px solid var(--u-border); border-radius: var(--r-lg); box-shadow: var(--u-shadow); }
+  .ctx__h { margin: 0 0 var(--s-4); font: 500 13px/1 var(--font-text); color: var(--u-muted); }
+  .ctx__row { display: flex; align-items: center; gap: var(--s-5); padding: var(--s-5) 0; border-top: 1px solid var(--u-line); }
+  .ctx__in { font: 400 17px/1.5 var(--font-text); color: var(--u-ink); }
+  .ctx__in u { text-decoration-color: var(--u-accent); text-decoration-thickness: 2px; text-underline-offset: 4px; }
+  .ctx__out { margin-left: auto; font: 500 32px/1 var(--font-display); letter-spacing: var(--display-tracking); color: var(--u-ink); }
+  .ctx__foot { margin: var(--s-4) 0 0; font: 400 14px/1.6 var(--font-text); color: var(--u-muted); }
+  /* 長い英字トークン（IME_FLAG_NO_EXTRACT_UI など）があっても、狭い画面で横に溢れさせない */
+  main :is(p, li, dd, dt) { overflow-wrap: anywhere; }
+  /* the engine section carries the client's own numbers: one screen at 1440 */
+  @media (min-width: 1024px) { #engine .frame--split { min-height: 380px; } #engine .rows > li { padding-block: var(--s-3); } }
+  /* on a phone it keeps one screen too: three numbers and the stage card stay, the rest rests */
+  @media (max-width: 639px) {
+    #engine .rows > li:nth-child(n+4) { display: none; }
+    #engine .frame--split { min-height: 0; margin-top: var(--s-5); }
+    #engine .ctx__foot { display: none; }
+    #engine .ctx__row { padding: var(--s-4) 0; }
+  }
+  /* the versions this page runs on, under the two columns */
+  .spec-band { display: grid; grid-template-columns: repeat(3, 1fr); gap: var(--s-6); margin: var(--s-10) 0 0; }
+  .spec-band dt { font: 500 var(--t-label)/1.2 var(--font-text); color: var(--muted); letter-spacing: 0; }
+  .spec-band dd { margin: var(--s-2) 0 0; font: 400 var(--t-small)/1.45 var(--font-text); color: var(--ink); }
+  @media (max-width: 719px) { .spec-band { grid-template-columns: 1fr; gap: var(--s-4); } }
+  /* what the section shows depends on the visitor's platform (html[data-os], set in the head);
+     without script the "other" line and block show, and nothing is hidden from a reader */
+  .osline, .osblock, .rel__mine { display: none; }
+  .osblock { gap: var(--s-4); }
+  html[data-os="android"] .osline[data-os="android"], html[data-os="linux"] .osline[data-os="linux"],
+  html[data-os="windows"] .osline[data-os="windows"], html[data-os="macos"] .osline[data-os="macos"],
+  html[data-os="other"] .osline[data-os="other"], html:not([data-os]) .osline[data-os="other"] { display: inline; }
+  html[data-os="android"] .osblock[data-os="android"], html[data-os="linux"] .osblock[data-os="linux"],
+  html[data-os="windows"] .osblock[data-os="windows"], html[data-os="macos"] .osblock[data-os="macos"],
+  html[data-os="other"] .osblock[data-os="other"], html:not([data-os]) .osblock[data-os="other"] { display: grid; }
+  .rel__mine { margin-left: var(--s-2); padding: 3px 7px; border-radius: 999px; background: var(--u-tint-2); color: var(--u-accent-text);
+    font: 500 11px/1 var(--font-text); flex: none; }
+  html[data-os="android"] .rel__mine[data-for="android"], html[data-os="linux"] .rel__mine[data-for="linux"],
+  html[data-os="windows"] .rel__mine[data-for="windows"] { display: inline-flex; }
+  html[data-os="android"] .rel__list li[data-for="android"], html[data-os="linux"] .rel__list li[data-for="linux"],
+  html[data-os="windows"] .rel__list li[data-for="windows"] { background: var(--u-tint); }
+  /* the release card: the project's own release listing, in the page's app-window surface */
+  .rel.ui { --fx-bg: #f2f5fa; --fx-surface: #e6eaf1; --fx-ink: #0d1219; --fx-muted: #566072; --fx-accent: #2b74c4;
+    background: var(--u-bg); border: 1px solid var(--u-border); border-radius: var(--r-lg); box-shadow: var(--u-shadow); overflow: hidden; }
+  .rel__head { display: flex; align-items: center; gap: var(--s-2); height: 48px; padding: 0 var(--s-5); border-bottom: 1px solid var(--u-line); font: 500 14px/1 var(--font-text); color: var(--u-ink); }
+  .rel__mark { width: 18px; height: 18px; }
+  .rel__tag { margin-left: auto; padding: 3px 8px; border-radius: 999px; background: var(--u-tint-2); color: var(--u-accent-text); font: 500 12px/1 var(--font-text); }
+  .rel__list { list-style: none; margin: 0; padding: 0; }
+  .rel__list li { display: flex; align-items: center; gap: var(--s-3); padding: 0 var(--s-5); height: 52px; border-bottom: 1px solid var(--u-line); }
+  .rel__ico { width: auto; height: 18px; flex: none; }
+  .rel__os { font: 500 14px/1 var(--font-text); color: var(--u-ink); }
+  .rel__file { margin-left: auto; font: 400 13px/1 var(--font-mono); color: var(--u-muted); }
+  .rel__soon { color: var(--u-muted); padding-left: 30px; }
+  .rel__foot { margin: 0; padding: var(--s-3) var(--s-5); font: 400 13px/1.4 var(--font-text); color: var(--u-muted); }
+  /* the settings fragment on a light panel, like every other panel on the page */
+  #features .panel--ui { background: #f2f5fa; border-color: color-mix(in oklab, #0d1219 12%, transparent); }
+  #features .panel--ui .stage { --fx-bg: #f2f5fa; --fx-surface: #e6eaf1; --fx-ink: #0d1219; --fx-muted: #4a5464; --fx-accent: #2b74c4; --fx-accent-ink: #ffffff; --action: #2b74c4; }
+  /* the install command */
+  .cmd { margin: 0; padding: var(--s-5) var(--s-5); border: 1px solid var(--line); border-radius: var(--r-md); background: var(--surface);
+    font: 400 13px/1.8 var(--font-mono); color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere; }
+  .plat { display: inline-block; width: auto; height: 20px; margin-right: var(--s-2); vertical-align: -4px; }
+</style>
+</head>
+<body>
+<!-- type: software
+     deal: hero centred (the client's own reference sets a centred statement over one product window; the hero dealer's
+           triptych/collage/split were dealt and set aside for it) · nav nav-mega · close close-type · footer footer--dark →
+           footer on the page's own paper · rhythm dark-band (one ground-inverse band: #privacy) · buttons pill · mark wordmark ·
+           grounds bg-halo on the hero (the one ground)
+     moments: liquid-type in #privacy (the band's headline ripples under the pointer; still on a phone)
+     palette stone-blueprint (start.mjs deal --page software --trade devtool; the first deal, soot-pale-lime, is a near-black
+     ground and clashes with the client's warm paper reference), type plex (IBM Plex Sans + Mono, with the JP cut for Japanese),
+     radius soft: a warm stone ground with one blueprint-blue accent, the colour of the selected candidate in the IME's own UI.
+     Cards are the paper itself (--card, a step lighter than the ground) so each one stands on the page as in the reference.
+     A look at the page: one section per screen, the keyboard and the candidate list are the subject. -->
+
+<header class="nav">
+  <div class="wrap nav__bar">
+    <a class="skip-link" href="#top">{{nav.skip}}</a>
+    <a class="nav__logo" href="#top">{{site.name}}</a>
+    <nav class="nav__links" aria-label="{{nav.main}}">
+      <div class="nav__item">
+        <a class="nav__link" href="#convert">{{nav.convert}} <svg class="chev" viewBox="0 0 12 12" aria-hidden="true"><path d="M3 4.5l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></a>
+        <div class="nav__menu">
+          <div class="wrap grid">
+            <div class="menu-col span-3">
+              <p class="t-label">{{nav.convertLabel}}</p>
+{{#each nav.convertLinks}}              <a href="{{this.href}}">{{this.title}}<span>{{this.sub}}</span></a>
+{{/each}}
+            </div>
+            <div class="menu-col span-3">
+              <p class="t-label">{{nav.engineLabel}}</p>
+{{#each nav.engineLinks}}              <a href="{{this.href}}">{{this.title}}<span>{{this.sub}}</span></a>
+{{/each}}
+            </div>
+            <a class="menu-card span-3 start-10" href="#features">
+              <div class="panel">
+                <div class="stage"><div class="pc" style="padding:16px;display:grid;gap:8px;font:400 13px/1.4 var(--font-text);color:#0d1219;background:#f2f5fa">
+                  <span style="color:#566072;font-weight:500">{{nav.menuCard.label}}</span>
+                  <span style="background:#dbe8f6;border-radius:6px;padding:6px 8px;font-size:16px">{{nav.menuCard.words.0}}</span>
+                  <span style="padding:6px 8px;font-size:16px">{{nav.menuCard.words.1}}</span>
+                  <span style="padding:6px 8px;font-size:16px">{{nav.menuCard.words.2}}</span>
+                </div></div>
+              </div>
+              <span class="t-card">{{nav.menuCard.title}}</span>
+              <span class="t-small muted">{{nav.menuCard.sub}}</span>
+            </a>
+          </div>
+        </div>
+      </div>
+      <div class="nav__item"><a class="nav__link" href="#features">{{nav.features}}</a></div>
+      <div class="nav__item"><a class="nav__link" href="#engine">{{nav.engine}}</a></div>
+      <div class="nav__item"><a class="nav__link" href="#privacy">{{nav.privacy}}</a></div>
+    </nav>
+    <div class="nav__actions">
+      <a data-main-action class="btn btn--primary" href="#download">{{nav.cta}}</a>
+    </div>
+    <button class="nav__toggle" type="button" aria-expanded="false" aria-label="{{nav.menu}}">
+      <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true"><path d="M2 5h14M2 13h14" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+    </button>
+  </div>
+</header>
+
+<main id="top">
+
+  <!-- HERO (hero--centred): the words on the middle line, the action inside the first screen, then the product
+       at work in one dark window on the lit ground. The window is cut by the fold, as the recipe sets it. -->
+  <section class="hero hero--centred bg-halo" data-enter aria-labelledby="hero-h">
+    <div class="wrap"><div class="hero-text">
+      <div class="hero__c">
+        <a class="pill" href="#download"><span>{{hero.pillVersion}}</span><span class="muted">{{hero.pillNote}}</span></a>
+        <h1 id="hero-h">{{hero.h1}}</h1>
+        <p class="hero__lead">{{hero.lead}}</p>
+        <div class="btn-row">
+          <a data-main-action class="btn btn--primary" href="#download">{{hero.download}}</a>
+          <a class="btn btn--secondary" href="#engine">{{hero.how}}</a>
+        </div>
+        <p class="hero__plats">{{#each hero.platforms}}{{this}}{{#if @last}}{{else}}<span class="dot" aria-hidden="true">・</span>{{/if}}{{/each}}</p>
+      </div>
+      <div class="hero__window" role="img" aria-label="{{hero.windowAria}}">
+        <div class="ly-piece kb" aria-hidden="true">
+          <div class="kb__bar"><span class="kb__dots"><i></i><i></i><i></i></span><b>{{hero.windowBar.app}}</b><span>{{hero.windowBar.doc}}</span><span class="kb__sp"></span><span>{{hero.windowBar.mode}}</span><span class="kb__off">{{hero.windowBar.offline}}</span></div>
+          <div class="kb__shot"><img src="{{hero.shot}}" alt="{{hero.shotAlt}}" width="600" height="547"></div>
+        </div>
+      </div>
+    </div></div>
+  </section>
+
+  <!-- 2. THE PRODUCT: the conversion window, the candidate list beside the memo being typed (app-frame). -->
+  <section class="section" id="convert" aria-labelledby="convert-h">
+    <div class="wrap">
+      <div class="grid">
+        <div class="span-6"><h2 id="convert-h">{{convert.h2}}</h2></div>
+        <div class="span-6 start-7">
+          <p class="t-lead">{{convert.lead}}</p>
+          <p style="margin-top: var(--s-4)"><a class="link" href="{{convert.linkHref}}">{{convert.link}}</a></p>
+        </div>
+      </div>
+      <div class="ui app fill" role="img" aria-label="{{convert.windowAria}}">
+        <div class="app__pane app__pane--list">
+          <div class="app__head">{{convert.listHead}}<span class="app__chip">{{convert.listChip}}</span></div>
+          <ul class="cand">
+{{#each convert.candidates}}            <li class="cand__grp">{{this.group}}</li>
+{{#each this.rows}}            <li class="cand__row{{this.cls}}">{{this.word}}{{#if this.key}}<span class="cand__k">{{this.key}}</span>{{/if}}</li>
+{{/each}}{{/each}}          </ul>
+        </div>
+        <div class="app__pane app__pane--open">
+          <div class="app__head">{{convert.memoHead}}<span class="app__chip">{{convert.memoChip}}</span></div>
+          <div class="note">
+{{#each convert.memo}}            <p>{{this}}</p>
+{{/each}}          </div>
+          <div class="note__bar"><b>{{convert.bar.app}}</b><span>{{convert.bar.mode}}</span><span>{{convert.bar.offline}}</span></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 3. FOUR THINGS IT DOES (features-2x2, two screens) -->
+  <section class="section g2" id="features" aria-labelledby="features-h">
+    <div class="wrap">
+      <div class="group">
+        <div class="section-head">
+          <h2 id="features-h">{{features.h2}} <span class="muted">{{features.h2sub}}</span></h2>
+        </div>
+        <div class="grid">
+          <article class="card card--row span-6">
+            <h3>{{features.cards.0.title}}</h3>
+            <p>{{features.cards.0.text}}</p>
+            <div class="panel"><img class="frame__img" src="{{features.cards.0.shot}}" alt="{{features.cards.0.alt}}" loading="lazy" width="600" height="547"></div>
+          </article>
+          <article class="card card--row span-6">
+            <h3>{{features.cards.1.title}}</h3>
+            <p>{{features.cards.1.text}}</p>
+            <div class="panel"><img class="frame__img" src="{{features.cards.1.shot}}" alt="{{features.cards.1.alt}}" loading="lazy" width="600" height="547"></div>
+          </article>
+        </div>
+      </div>
+      <div class="grid">
+        <article class="card card--row span-6">
+          <h3>{{features.cards.2.title}}</h3>
+          <p>{{features.cards.2.text}}</p>
+          <div class="panel"><img class="frame__img" src="{{features.cards.2.shot}}" alt="{{features.cards.2.alt}}" loading="lazy" width="600" height="547"></div>
+        </article>
+        <article class="card card--row span-6">
+          <h3>{{features.cards.3.title}}</h3>
+          <p>{{features.cards.3.text}}</p>
+          <div class="panel panel--ui"><div class="stage stage--fade-b"><div class="at-right to-edge" style="--ax:32px;--ay:56px" data-ui-loop>
+            <div class="ui ui-panel ui-toggles" data-ui="toggles">
+              <div class="ui-head">
+                <svg class="ui-icon ui-toggles__ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.8 13 4v3.6c0 3-2.1 5.4-5 6.6-2.9-1.2-5-3.6-5-6.6V4z"/><path d="m5.8 8 1.6 1.6 3-3.2"/></svg>
+                <div class="ui-title">{{features.cards.3.toggles.title}}</div>
+                <span class="ui-spacer"></span>
+                <div class="ui-meta" data-tg-count>{{features.cards.3.toggles.count}}</div>
+              </div>
+              <ul class="ui-toggles__list">
+{{#each features.cards.3.toggles.rows}}                <li class="ui-tg">
+                  <span class="ui-tg__text"><span class="ui-tg__label">{{this.label}}</span><span class="ui-tg__sub">{{this.sub}}</span></span>
+                  <button class="ui-switch{{#if this.on}} is-on{{/if}}" type="button" role="switch" aria-checked="{{#if this.on}}true{{else}}false{{/if}}" aria-label="{{this.label}}"><i></i></button>
+                </li>
+{{/each}}              </ul>
+            </div>
+          </div></div></div>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <!-- 4. HOW THE CONVERSION WORKS: the head on its own line, then the two facts and the card that shows
+       the same reading resolving two ways. -->
+  <section class="section" id="engine" aria-labelledby="engine-h">
+    <div class="wrap">
+      <div class="grid grid--top">
+        <div class="span-5 stack-5">
+          <div class="section-head">
+            <h2 id="engine-h">{{engine.h2}}</h2>
+            <p class="t-lead">{{engine.lead}}</p>
+          </div>
+          <ul class="rows">
+{{#each engine.rows}}            <li><span class="rows__name">{{this.name}}</span><span class="rows__value">{{this.value}}</span></li>
+{{/each}}          </ul>
+          <p><a class="link" href="{{engine.linkHref}}">{{engine.link}}</a></p>
+        </div>
+        <div class="frame frame--split span-6 start-7">
+          <div class="ctx ui" role="img" aria-label="{{engine.card.aria}}">
+            <p class="ctx__h">{{engine.card.head}}</p>
+{{#each engine.card.rows}}            <div class="ctx__row">
+              <span class="ctx__in">{{this.in}}</span>
+              <span class="ctx__out">{{this.out}}</span>
+            </div>
+{{/each}}            <p class="ctx__foot">{{engine.card.foot}}</p>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 5. THE BAND: what does not leave the device. The dealt statement moment (liquid-type) on the page's light band. -->
+  <section class="section ground-inverse" id="privacy" aria-labelledby="privacy-h">
+    <div class="wrap">
+      <div class="section-head" data-moment="liquid-type">
+        <h2 id="privacy-h" class="mo-lt__type">{{privacy.h2}}</h2>
+        <p>{{privacy.lead}}</p>
+      </div>
+      <div class="grid">
+        <div class="span-6">
+          <ul class="rows">
+{{#each privacy.rows}}            <li><span class="rows__name">{{this.name}}</span><span class="rows__value">{{this.value}}</span></li>
+{{/each}}          </ul>
+        </div>
+        <div class="span-6 start-7 stack-4">
+{{#each privacy.notes}}          <p>{{this}}</p>
+{{/each}}{{#each privacy.links}}          <p><a class="link" href="{{this.href}}">{{this.label}}</a></p>
+{{/each}}
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 6. PLATFORMS AND INSTALL. The section reads the visitor's OS (html[data-os], set in the head) and shows
+       that platform's steps first; without script every block shows. -->
+  <section class="section" id="download" aria-labelledby="download-h">
+    <div class="wrap">
+      <div class="section-head">
+        <h2 id="download-h">{{download.h2}}</h2>
+        <p>
+          <span class="osline" data-os="android">{{download.osline.android}}</span>
+          <span class="osline" data-os="linux">{{download.osline.linux}}</span>
+          <span class="osline" data-os="windows">{{download.osline.windows}}</span>
+          <span class="osline" data-os="macos">{{download.osline.macos}}</span>
+          <span class="osline" data-os="other">{{download.osline.other}}</span>
+        </p>
+      </div>
+      <div class="grid grid--top">
+        <div class="span-6">
+          <div class="rel ui" role="img" aria-label="{{download.release.aria}}">
+            <div class="rel__head">
+              <img class="rel__mark" data-icon="github" src="/assets/icons/github.svg" alt="" width="256" height="250" loading="lazy">
+              <b>{{download.release.version}}</b>
+              <span class="rel__tag">{{download.release.tag}}</span>
+            </div>
+            <ul class="rel__list">
+{{#each download.release.rows}}              <li data-for="{{this.os}}">{{#if this.icon}}<img class="rel__ico" data-icon="{{this.icon}}" src="/assets/icons/{{this.icon}}.svg" alt="" width="{{this.w}}" height="{{this.h}}" loading="lazy">{{/if}}<span class="rel__os{{#if this.icon}}{{else}} rel__soon{{/if}}">{{this.label}}</span>{{#if this.icon}}<span class="rel__mine" data-for="{{this.os}}">{{download.release.mine}}</span>{{/if}}<span class="rel__file">{{this.file}}</span></li>
+{{/each}}
+            </ul>
+            <p class="rel__foot">{{download.release.foot}}</p>
+          </div>
+          <p style="margin-top: var(--s-5)"><a class="link" href="{{download.release.linkHref}}">{{download.release.link}}</a></p>
+        </div>
+        <div class="span-6 start-7">
+          <div class="osblock" data-os="android">
+            <p class="t-label">{{download.blocks.android.label}}</p>
+            <ul class="rows rows--spec">
+{{#each download.blocks.android.rows}}              <li><span class="rows__name">{{this.name}}</span><span class="rows__value">{{this.value}}</span></li>
+{{/each}}            </ul>
+{{#each download.blocks.android.notes}}            <p class="t-small">{{this}}</p>
+{{/each}}
+          </div>
+          <div class="osblock" data-os="linux">
+            <p class="t-label">{{download.blocks.linux.label}}</p>
+            <pre class="cmd"><code>{{download.blocks.linux.command}}</code></pre>
+{{#each download.blocks.linux.notes}}            <p class="t-small">{{this}}</p>
+{{/each}}
+          </div>
+          <div class="osblock" data-os="windows">
+            <p class="t-label">{{download.blocks.windows.label}}</p>
+            <ul class="rows rows--spec">
+{{#each download.blocks.windows.rows}}              <li><span class="rows__name">{{this.name}}</span><span class="rows__value">{{this.value}}</span></li>
+{{/each}}            </ul>
+{{#each download.blocks.windows.notes}}            <p class="t-small">{{this}}</p>
+{{/each}}
+          </div>
+          <div class="osblock" data-os="macos">
+            <p class="t-label">{{download.blocks.macos.label}}</p>
+{{#each download.blocks.macos.notes}}            <p class="t-small">{{this}}</p>
+{{/each}}
+          </div>
+          <div class="osblock" data-os="other">
+            <p class="t-label">{{download.blocks.other.label}}</p>
+{{#each download.blocks.other.notes}}            <p class="t-small">{{this}}</p>
+{{/each}}
+          </div>
+        </div>
+      </div>
+      <dl class="spec-band">
+{{#each download.spec}}        <div><dt>{{this.name}}</dt><dd>{{this.value}}</dd></div>
+{{/each}}      </dl>
+    </div>
+  </section>
+
+</main>
+
+<!-- THE CLOSE AND THE FOOTER (one screen). The close repeats the main action word for word. -->
+<footer class="footer closing ground-base" id="contact" aria-labelledby="close-h">
+  <div class="wrap">
+    <div class="closing__cta close--type">
+      <div class="section-head">
+        <h2 id="close-h">{{close.h2}}</h2>
+        <p>{{close.lead}}</p>
+      </div>
+      <a data-main-action class="btn btn--primary btn--xl" href="#download">{{close.cta}}</a>
+    </div>
+    <div class="closing__links">
+      <div class="grid">
+        <div class="span-4 stack-4">
+          <a class="nav__logo" href="#top">{{site.name}}</a>
+          <p class="footer__lede">{{close.lede}}</p>
+        </div>
+{{#each close.columns}}        <div class="span-2 footer__col"><h3>{{this.title}}</h3><ul>{{#each this.links}}<li><a href="{{this.href}}">{{this.label}}</a></li>{{/each}}</ul></div>
+{{/each}}
+      </div>
+      <div class="footer__legal">
+        <span>{{close.copyright}} &nbsp; <a href="{{close.legal.0.href}}">{{close.legal.0.label}}</a> &nbsp; <a href="{{close.legal.1.href}}">{{close.legal.1.label}}</a></span>
+        <div class="socials"></div>
+        <span class="credits">{{close.credits}}</span>
+      </div>
+    </div>
+  </div>
+</footer>
+
+<script>
+(function(){var os=document.documentElement.dataset.os,
+m={{json download.actions}},l=m[os];
+if(l)document.querySelectorAll('[data-main-action]').forEach(function(a){a.textContent=l;});})();
+</script>
+<script type="module" src="/assets/system.js"></script>
+<script type="module" src="/assets/motion/motion.js"></script>
+<script type="module" src="/assets/layout/layout.js"></script>
+</body>
+</html>

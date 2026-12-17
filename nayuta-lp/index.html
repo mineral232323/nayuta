@@ -1,0 +1,585 @@
+<!doctype html>
+<!-- このファイルは生成物です。文面は content/copy.mjs、構造は *template.html を直して `npm run copy`。
+     直接編集しても次の生成で上書きされます。 -->
+<html lang="ja" data-type="software" data-radius="soft" data-buttons="pill" data-ground="sand" data-motion>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Nayuta 日本語IME</title>
+<meta name="description" content="Mozc 辞書、ruri-v3 意味ベクトル、ModernBERT-ja-70M を組み合わせた、Rust 製の 2 段構成・オンデバイス日本語IME。">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Nayuta 日本語IME">
+<meta property="og:description" content="純 Rust の Stage 1 デコーダと ModernBERT-ja-70M による 2 段構成。AJIMEE-200 で 76.00%（CPU 中央値 15.21 ms）、Android / Linux / Windows ベータ対応。">
+<meta property="og:image" content="share.jpg">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<meta name="theme-color" content="#dfdedb">
+<!-- <link rel="canonical" href="https://[the client's domain]/"> -->
+<meta name="site-kind" content="software">
+<meta name="page-type" content="software">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+JP:wght@400;500;600&amp;family=IBM+Plex+Mono:wght@400;500&amp;display=swap&amp;text=%25%26()%2B-.%2F0123456789%3A%3BABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnoprstuvwxyz%7C~%C2%A9%C2%B7%E2%86%92%E3%80%81%E3%80%82%E3%81%82%E3%81%84%E3%81%86%E3%81%88%E3%81%8A%E3%81%8B%E3%81%8C%E3%81%8D%E3%81%8F%E3%81%90%E3%81%91%E3%81%93%E3%81%94%E3%81%95%E3%81%97%E3%81%98%E3%81%99%E3%81%9A%E3%81%9B%E3%81%9C%E3%81%9D%E3%81%9E%E3%81%9F%E3%81%A0%E3%81%A1%E3%81%A3%E3%81%A4%E3%81%A6%E3%81%A7%E3%81%A8%E3%81%A9%E3%81%AA%E3%81%AB%E3%81%AE%E3%81%AF%E3%81%B0%E3%81%B2%E3%81%B3%E3%81%B6%E3%81%B8%E3%81%B9%E3%81%BE%E3%81%BF%E3%82%80%E3%82%81%E3%82%82%E3%82%84%E3%82%88%E3%82%89%E3%82%8A%E3%82%8B%E3%82%8C%E3%82%8F%E3%82%92%E3%82%93%E3%82%A2%E3%82%A3%E3%82%A4%E3%82%A6%E3%82%A7%E3%82%A8%E3%82%AA%E3%82%AB%E3%82%AD%E3%82%AF%E3%82%B0%E3%82%B3%E3%82%B4%E3%82%B6%E3%82%B7%E3%82%B8%E3%82%B9%E3%82%BB%E3%82%BC%E3%82%BD%E3%82%BF%E3%83%80%E3%83%83%E3%83%86%E3%83%87%E3%83%88%E3%83%89%E3%83%8A%E3%83%8D%E3%83%90%E3%83%91%E3%83%92%E3%83%93%E3%83%94%E3%83%95%E3%83%96%E3%83%97%E3%83%99%E3%83%9A%E3%83%9B%E3%83%9C%E3%83%9D%E3%83%9E%E3%83%A0%E3%83%A1%E3%83%A2%E3%83%A6%E3%83%A7%E3%83%A9%E3%83%AA%E3%83%AB%E3%83%AC%E3%83%AD%E3%83%AF%E3%83%B3%E3%83%BB%E3%83%BC%E4%B8%87%E4%B8%8A%E4%B8%8B%E4%B8%8D%E4%B8%A6%E4%B8%AD%E4%BA%88%E4%BA%98%E4%BB%8A%E4%BB%95%E4%BB%A5%E4%BB%B6%E4%BC%B8%E4%BD%8D%E4%BD%9C%E4%BD%BF%E4%BE%9B%E4%BE%9D%E4%BE%A1%E4%BF%A1%E5%80%99%E5%80%A4%E5%82%99%E5%85%A5%E5%85%A8%E5%85%AC%E5%85%B8%E5%86%85%E5%86%8D%E5%87%A6%E5%87%BA%E5%88%87%E5%88%97%E5%88%9D%E5%88%A9%E5%88%B6%E5%89%8D%E5%89%B2%E5%8A%9B%E5%8A%A0%E5%8B%95%E5%8C%96%E5%8D%98%E5%8F%8C%E5%8F%96%E5%8F%A3%E5%8F%AF%E5%8F%B3%E5%90%84%E5%90%88%E5%90%8C%E5%90%8D%E5%90%91%E5%90%AB%E5%91%8A%E5%91%B3%E5%93%81%E5%95%86%E5%95%8F%E5%9B%9B%E5%9B%9E%E5%9C%92%E5%9C%B0%E5%9F%9F%E5%A0%B1%E5%A0%B4%E5%A2%83%E5%A4%89%E5%A4%96%E5%A4%A7%E5%A4%AE%E5%A5%A5%E5%A5%A8%E5%AD%97%E5%AD%98%E5%AE%89%E5%AE%8C%E5%AE%9A%E5%AE%9F%E5%AE%A3%E5%AE%B9%E5%AF%86%E5%AF%BE%E5%B0%8F%E5%B1%9E%E5%B7%AE%E5%B8%83%E5%B8%B0%E5%BD%B9%E5%BE%85%E5%BE%8C%E5%BF%9C%E6%83%85%E6%84%8F%E6%88%90%E6%88%BB%E6%89%80%E6%89%8B%E6%89%93%E6%89%B1%E6%8A%9E%E6%8A%BC%E6%8C%87%E6%8C%AF%E6%8E%A1%E6%8E%A5%E6%8E%A8%E6%8F%90%E6%8F%9B%E6%95%B0%E6%96%87%E6%96%B0%E6%96%B9%E6%97%A2%E6%97%A5%E6%98%8E%E6%99%82%E6%9B%B4%E6%9B%B8%E6%9B%BF%E6%9C%80%E6%9C%89%E6%9C%AB%E6%9C%AC%E6%9D%A1%E6%9E%9C%E6%9F%BB%E6%A2%B1%E6%A4%9C%E6%A7%8B%E6%A7%98%E6%A8%99%E6%A8%A9%E6%A9%8B%E6%A9%9F%E6%AC%84%E6%AD%A2%E6%AE%8B%E6%AE%B5%E6%AF%94%E6%B1%BA%E6%B7%B7%E6%B8%A1%E6%B8%AC%E6%BA%96%E6%BC%A2%E7%81%AB%E7%82%B9%E7%89%88%E7%89%A9%E7%8E%87%E7%90%86%E7%92%B0%E7%94%9F%E7%94%A8%E7%94%BB%E7%95%8C%E7%96%8E%E7%99%BA%E7%99%BB%E7%9B%B4%E7%9F%A5%E7%A2%BA%E7%A4%BA%E7%A7%BB%E7%AB%AF%E7%AE%B8%E7%AF%80%E7%B4%84%E7%B4%94%E7%B4%B0%E7%B5%82%E7%B5%8C%E7%B5%90%E7%B5%B1%E7%B6%9A%E7%B8%AE%E8%80%85%E8%83%BD%E8%84%88%E8%87%AA%E8%8B%B1%E8%A1%8C%E8%A1%A8%E8%A3%9C%E8%A3%BD%E8%A6%81%E8%A6%8B%E8%A8%80%E8%A8%98%E8%A8%AD%E8%A8%B1%E8%A8%BC%E8%A9%95%E8%AA%8D%E8%AA%9E%E8%AA%AC%E8%AA%AD%E8%B5%B0%E8%B7%AF%E8%BA%AB%E8%BC%83%E8%BC%89%E8%BE%9E%E8%BE%BC%E8%BF%B7%E8%BF%BD%E9%80%81%E9%80%9A%E9%80%A3%E9%81%A9%E9%81%B8%E9%83%A8%E9%85%8D%E9%8C%B2%E9%8E%96%E9%96%8B%E9%96%93%E9%99%8D%E9%99%90%E9%9A%8E%E9%9B%A2%E9%9B%A8%E9%9D%A2%E9%A0%86%E9%A7%85%E9%AB%98%EF%BC%88%EF%BC%89" rel="stylesheet">
+<link rel="stylesheet" href="/assets/system.css">
+<link rel="stylesheet" href="/assets/ui/cards.css">
+<link rel="stylesheet" href="/assets/motion/motion.css">
+<link rel="stylesheet" href="/assets/backgrounds/backgrounds.css">
+<link rel="stylesheet" href="/assets/layout/layout.css">
+<link rel="stylesheet" href="/assets/icons/icon.css">
+<style>
+:root {
+  --p-bg: #dfdedb; --p-surface: #d3d2ce; --p-ink: #26251e; --p-muted: #5a5850;
+  --p-accent: #2456d6; --p-accent-ink: #ffffff; --p-action: #2456d6; --p-action-ink: #ffffff;
+  --p-inv-bg: #26251e; --p-inv-surface: #313029; --p-inv-ink: #dfdedb; --p-inv-muted: #9e9d99;
+  --p-inv-accent: #dfdedb; --p-inv-accent-ink: #26251e; --p-inv-action: #dfdedb; --p-inv-action-ink: #26251e;
+  --font-display: "IBM Plex Sans JP", "IBM Plex Sans", system-ui, sans-serif;
+  --font-text: "IBM Plex Sans JP", "IBM Plex Sans", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  --display-weight: 500;
+  --display-tracking: -0.025em;
+  --display-tracking-xl: -0.035em;
+  --ly-scale: 0.98;
+}
+</style>
+<link rel="stylesheet" href="/assets/ui/base.css">
+<link rel="stylesheet" href="/assets/ui/toggles/fragment.css">
+<script>
+/* the visitor's platform: Android / Linux / Windows / macOS / other. ?os=linux previews another one. */
+(function(){var u=navigator.userAgent||'',q=/[?&]os=(android|linux|windows|macos|other)\b/.exec(location.search);
+var os=q?q[1]:/Android/i.test(u)?'android':/Windows/i.test(u)?'windows':/Linux|X11|CrOS/i.test(u)?'linux':/Macintosh|Mac OS X/i.test(u)?'macos':'other';
+document.documentElement.dataset.os=os;})();
+</script>
+<script>document.documentElement.classList.add('m-enter');setTimeout(()=>document.documentElement.classList.add('m-enter-done'),700)</script>
+<script src="/assets/backgrounds/backgrounds.js"></script>
+<script>document.documentElement.classList.add('mo-js');setTimeout(()=>document.documentElement.classList.add('mo-safe'),2500)</script>
+<link rel="modulepreload" href="/assets/moments/moments.js">
+<link rel="modulepreload" href="/assets/moments/lib.js">
+<link rel="modulepreload" href="/assets/moments/liquid-type/moment.js">
+<style>
+  /* the conversion window: the app-frame recipe (sections-library.md), the candidate list beside the memo */
+  .app.ui { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); margin-top: var(--s-7);
+    --fx-bg: #f2f5fa; --fx-surface: #e6eaf1; --fx-ink: #0d1219; --fx-muted: #566072; --fx-accent: #2b74c4; --fx-accent-ink: #ffffff;
+    --ui-radius: 14px;
+    background: var(--u-bg); border: 1px solid var(--u-border); border-radius: var(--u-r); box-shadow: var(--u-shadow); }
+  .app > .app__pane { position: relative; min-width: 0; min-height: 0; overflow: hidden; }
+  .app > .app__pane + .app__pane { border-left: 1px solid var(--u-line); }
+  .app > .app__pane::after { content: ""; position: absolute; inset: auto 0 0 0; height: 64px; background: linear-gradient(transparent, var(--u-bg)); pointer-events: none; }
+  @media (min-width: 1024px) and (max-width: 1279px) { .app.ui { grid-template-columns: minmax(0, 4fr) minmax(0, 8fr); } }
+  @media (max-width: 1023px) { .app.ui { grid-template-columns: minmax(0, 1fr); }
+    .app > .app__pane--list { max-height: 248px; } .app > .app__pane--list::after { display: none; }
+    .app > .app__pane + .app__pane { border-left: 0; border-top: 1px solid var(--u-line); } }
+  /* the panes' own chrome and text */
+  .app__head { display: flex; align-items: center; gap: var(--s-2); height: 44px; padding: 0 var(--s-4); border-bottom: 1px solid var(--u-line);
+    font: 500 13px/1 var(--font-text); color: var(--u-ink); white-space: nowrap; }
+  .app__chip { margin-left: auto; padding: 4px 8px; border: 1px solid var(--u-line-2); border-radius: 999px; font: 500 12px/1 var(--font-text); color: var(--u-muted); }
+  .cand { list-style: none; margin: 0; padding: var(--s-2) var(--s-2) 0; }
+  .cand__grp { padding: 10px 10px 2px; font: 500 12px/1 var(--font-text); color: var(--u-muted); }
+  .cand__row { display: flex; align-items: center; gap: var(--s-3); height: 44px; padding: 0 10px; border-radius: 8px;
+    font: 400 17px/1 var(--font-text); color: var(--u-ink); }
+  .cand__row.is-on { background: var(--u-tint); }
+  .cand__k { margin-left: auto; font: 400 12px/1 var(--font-mono); color: var(--u-muted); }
+  .note { padding: var(--s-5) var(--s-6) 0; font: 400 19px/1.9 var(--font-text); color: var(--u-ink); }
+  .note p { margin: 0 0 var(--s-2); }
+  .note .comp { text-decoration: underline; text-decoration-thickness: 2px; text-underline-offset: 5px; text-decoration-color: var(--u-accent); }
+  .note .caret { display: inline-block; width: 2px; height: 1.1em; margin-left: 2px; vertical-align: -0.18em; background: var(--u-accent); }
+  .note__bar { position: absolute; inset: auto 0 0 0; height: 40px; display: flex; align-items: center; gap: var(--s-3); padding: 0 var(--s-4);
+    border-top: 1px solid var(--u-line); background: var(--u-bg); font: 500 12px/1 var(--font-text); color: var(--u-muted); }
+  .note__bar b { font-weight: 500; color: var(--u-ink); }
+  @media (max-width: 639px) { .note { padding: var(--s-4) var(--s-4) 0; font-size: 16px; line-height: 1.8; } .cand__row { font-size: 16px; }
+    .app .note p:nth-child(n+4) { display: none; } .app .cand > li:nth-child(n+5) { display: none; } }
+
+  /* a section's grey half reads as the line under its heading, not as a second heading */
+  .section-head h2 .muted { display: block; margin-top: var(--s-4); font-size: .48em; line-height: 1.4;
+    font-weight: 400; letter-spacing: 0; }
+  /* the page's cards are the paper itself, a step lighter than the stone ground: the palette's own
+     surface sits darker than its bg and reads as a recess, not as a card standing on the page */
+  :root { --card: color-mix(in oklab, var(--p-bg) 12%, #ffffff); }
+  /* the headline is 13 characters: one line at 1440 (the words column is wider than the recipe's 880),
+     two on a phone; the window is a tight stage around the card, not a wide empty frame */
+  .hero--centred .hero__c { max-width: 1060px; }
+  .hero--centred h1 { max-width: none; text-wrap: balance; }
+  .hero--centred .hero__lead { max-width: 52em; text-wrap: pretty; }
+  /* the hero's window (hero--centred): the app at work on one dark card, standing on the sand ground.
+     The card is the real screenshot at its own width, never upscaled; the fold cuts it, as the recipe sets. */
+  .hero--centred .hero__window > .kb { width: min(600px, calc(100% - 2 * var(--s-5))); height: calc(100% - var(--s-6));
+    display: grid; grid-template-rows: auto minmax(0, 1fr);
+    border-radius: 16px 16px 0 0; background: #17181b; overflow: hidden;
+    box-shadow: 0 1px 2px rgb(38 22 10 / .22), 0 30px 60px -34px rgb(38 22 10 / .5); }
+  .kb__bar { display: flex; align-items: center; gap: var(--s-3); height: 42px; padding: 0 var(--s-4);
+    border-bottom: 1px solid rgb(255 255 255 / .09); font: 400 13px/1 var(--font-text); color: #9aa0a8; }
+  .kb__dots { display: flex; gap: 6px; }
+  .kb__dots i { width: 10px; height: 10px; border-radius: 50%; background: rgb(255 255 255 / .18); }
+  .kb__bar b { font-weight: 500; color: #eef0f2; }
+  .kb__sp { flex: 1; }
+  .kb__off { color: #7fd0a8; }
+  .kb__shot { min-height: 0; overflow: hidden; }
+  .kb__shot img { display: block; width: 100%; height: 100%; object-fit: cover; object-position: 50% 0; }
+
+  /* the platforms, under the hero's two actions (the strip the recipe puts above the window) */
+  .hero__plats { justify-self: stretch; margin: var(--s-5) 0 0; font: 400 13px/1.9 var(--font-text); color: var(--muted); text-wrap: balance; }
+  .hero__plats .dot { padding: 0 6px; }
+  @media (max-width: 639px) {
+    .kb__bar { height: 38px; font-size: 12px; } .hero__plats { font-size: 12px; margin-top: var(--s-4); }
+    /* the hero keeps the longest allowed headline on the first screen: the window gives up the height */
+    .hero--centred .hero__c { gap: var(--s-3); }
+    .hero--centred .hero__window { min-height: 158px; margin-top: var(--s-4); }
+  }
+
+  /* the feature panels */
+  #features .panel { --p-h: 312px; }
+  @media (max-width: 639px) { #features .panel { --p-h: 196px; } }
+  #features .panel > .frame__img { object-position: 50% 42%; }
+
+  /* the context card in the engine section: two readings, two answers (the frame is the card) */
+  #engine .frame--split { padding: 0; border: 0; background: none; }
+  @media (min-width: 1024px) { #engine .frame--split { min-height: 420px; } }
+  @media (max-width: 1023px) { #engine .frame--split { min-height: 360px; margin-top: var(--s-6); } }
+  .ctx.ui { --fx-bg: #f2f5fa; --fx-ink: #0d1219; --fx-muted: #4a5464; --fx-accent: #2b74c4;
+    display: grid; align-content: start; gap: 0; width: 100%; height: 100%; padding: var(--s-5) var(--s-7);
+    background: var(--u-bg); border: 1px solid var(--u-border); border-radius: var(--r-lg); box-shadow: var(--u-shadow); }
+  .ctx__h { margin: 0 0 var(--s-4); font: 500 13px/1 var(--font-text); color: var(--u-muted); }
+  .ctx__row { display: flex; align-items: center; gap: var(--s-5); padding: var(--s-5) 0; border-top: 1px solid var(--u-line); }
+  .ctx__in { font: 400 17px/1.5 var(--font-text); color: var(--u-ink); }
+  .ctx__in u { text-decoration-color: var(--u-accent); text-decoration-thickness: 2px; text-underline-offset: 4px; }
+  .ctx__out { margin-left: auto; font: 500 32px/1 var(--font-display); letter-spacing: var(--display-tracking); color: var(--u-ink); }
+  .ctx__foot { margin: var(--s-4) 0 0; font: 400 14px/1.6 var(--font-text); color: var(--u-muted); }
+  /* 長い英字トークン（IME_FLAG_NO_EXTRACT_UI など）があっても、狭い画面で横に溢れさせない */
+  main :is(p, li, dd, dt) { overflow-wrap: anywhere; }
+  /* the engine section carries the client's own numbers: one screen at 1440 */
+  @media (min-width: 1024px) { #engine .frame--split { min-height: 380px; } #engine .rows > li { padding-block: var(--s-3); } }
+  /* on a phone it keeps one screen too: three numbers and the stage card stay, the rest rests */
+  @media (max-width: 639px) {
+    #engine .rows > li:nth-child(n+4) { display: none; }
+    #engine .frame--split { min-height: 0; margin-top: var(--s-5); }
+    #engine .ctx__foot { display: none; }
+    #engine .ctx__row { padding: var(--s-4) 0; }
+  }
+  /* the versions this page runs on, under the two columns */
+  .spec-band { display: grid; grid-template-columns: repeat(3, 1fr); gap: var(--s-6); margin: var(--s-10) 0 0; }
+  .spec-band dt { font: 500 var(--t-label)/1.2 var(--font-text); color: var(--muted); letter-spacing: 0; }
+  .spec-band dd { margin: var(--s-2) 0 0; font: 400 var(--t-small)/1.45 var(--font-text); color: var(--ink); }
+  @media (max-width: 719px) { .spec-band { grid-template-columns: 1fr; gap: var(--s-4); } }
+  /* what the section shows depends on the visitor's platform (html[data-os], set in the head);
+     without script the "other" line and block show, and nothing is hidden from a reader */
+  .osline, .osblock, .rel__mine { display: none; }
+  .osblock { gap: var(--s-4); }
+  html[data-os="android"] .osline[data-os="android"], html[data-os="linux"] .osline[data-os="linux"],
+  html[data-os="windows"] .osline[data-os="windows"], html[data-os="macos"] .osline[data-os="macos"],
+  html[data-os="other"] .osline[data-os="other"], html:not([data-os]) .osline[data-os="other"] { display: inline; }
+  html[data-os="android"] .osblock[data-os="android"], html[data-os="linux"] .osblock[data-os="linux"],
+  html[data-os="windows"] .osblock[data-os="windows"], html[data-os="macos"] .osblock[data-os="macos"],
+  html[data-os="other"] .osblock[data-os="other"], html:not([data-os]) .osblock[data-os="other"] { display: grid; }
+  .rel__mine { margin-left: var(--s-2); padding: 3px 7px; border-radius: 999px; background: var(--u-tint-2); color: var(--u-accent-text);
+    font: 500 11px/1 var(--font-text); flex: none; }
+  html[data-os="android"] .rel__mine[data-for="android"], html[data-os="linux"] .rel__mine[data-for="linux"],
+  html[data-os="windows"] .rel__mine[data-for="windows"] { display: inline-flex; }
+  html[data-os="android"] .rel__list li[data-for="android"], html[data-os="linux"] .rel__list li[data-for="linux"],
+  html[data-os="windows"] .rel__list li[data-for="windows"] { background: var(--u-tint); }
+  /* the release card: the project's own release listing, in the page's app-window surface */
+  .rel.ui { --fx-bg: #f2f5fa; --fx-surface: #e6eaf1; --fx-ink: #0d1219; --fx-muted: #566072; --fx-accent: #2b74c4;
+    background: var(--u-bg); border: 1px solid var(--u-border); border-radius: var(--r-lg); box-shadow: var(--u-shadow); overflow: hidden; }
+  .rel__head { display: flex; align-items: center; gap: var(--s-2); height: 48px; padding: 0 var(--s-5); border-bottom: 1px solid var(--u-line); font: 500 14px/1 var(--font-text); color: var(--u-ink); }
+  .rel__mark { width: 18px; height: 18px; }
+  .rel__tag { margin-left: auto; padding: 3px 8px; border-radius: 999px; background: var(--u-tint-2); color: var(--u-accent-text); font: 500 12px/1 var(--font-text); }
+  .rel__list { list-style: none; margin: 0; padding: 0; }
+  .rel__list li { display: flex; align-items: center; gap: var(--s-3); padding: 0 var(--s-5); height: 52px; border-bottom: 1px solid var(--u-line); }
+  .rel__ico { width: auto; height: 18px; flex: none; }
+  .rel__os { font: 500 14px/1 var(--font-text); color: var(--u-ink); }
+  .rel__file { margin-left: auto; font: 400 13px/1 var(--font-mono); color: var(--u-muted); }
+  .rel__soon { color: var(--u-muted); padding-left: 30px; }
+  .rel__foot { margin: 0; padding: var(--s-3) var(--s-5); font: 400 13px/1.4 var(--font-text); color: var(--u-muted); }
+  /* the settings fragment on a light panel, like every other panel on the page */
+  #features .panel--ui { background: #f2f5fa; border-color: color-mix(in oklab, #0d1219 12%, transparent); }
+  #features .panel--ui .stage { --fx-bg: #f2f5fa; --fx-surface: #e6eaf1; --fx-ink: #0d1219; --fx-muted: #4a5464; --fx-accent: #2b74c4; --fx-accent-ink: #ffffff; --action: #2b74c4; }
+  /* the install command */
+  .cmd { margin: 0; padding: var(--s-5) var(--s-5); border: 1px solid var(--line); border-radius: var(--r-md); background: var(--surface);
+    font: 400 13px/1.8 var(--font-mono); color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere; }
+  .plat { display: inline-block; width: auto; height: 20px; margin-right: var(--s-2); vertical-align: -4px; }
+</style>
+</head>
+<body>
+<!-- type: software
+     deal: hero centred (the client's own reference sets a centred statement over one product window; the hero dealer's
+           triptych/collage/split were dealt and set aside for it) · nav nav-mega · close close-type · footer footer--dark →
+           footer on the page's own paper · rhythm dark-band (one ground-inverse band: #privacy) · buttons pill · mark wordmark ·
+           grounds bg-halo on the hero (the one ground)
+     moments: liquid-type in #privacy (the band's headline ripples under the pointer; still on a phone)
+     palette stone-blueprint (start.mjs deal --page software --trade devtool; the first deal, soot-pale-lime, is a near-black
+     ground and clashes with the client's warm paper reference), type plex (IBM Plex Sans + Mono, with the JP cut for Japanese),
+     radius soft: a warm stone ground with one blueprint-blue accent, the colour of the selected candidate in the IME's own UI.
+     Cards are the paper itself (--card, a step lighter than the ground) so each one stands on the page as in the reference.
+     A look at the page: one section per screen, the keyboard and the candidate list are the subject. -->
+
+<header class="nav">
+  <div class="wrap nav__bar">
+    <a class="skip-link" href="#top">本文へスキップ</a>
+    <a class="nav__logo" href="#top">Nayuta</a>
+    <nav class="nav__links" aria-label="メイン">
+      <div class="nav__item">
+        <a class="nav__link" href="#convert">変換 <svg class="chev" viewBox="0 0 12 12" aria-hidden="true"><path d="M3 4.5l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></a>
+        <div class="nav__menu">
+          <div class="wrap grid">
+            <div class="menu-col span-3">
+              <p class="t-label">変換</p>
+              <a href="#convert">文脈で候補を選ぶ<span>意味ベクトルと ModernBERT で再評価</span></a>
+              <a href="#features">よく使う語を残す<span>ユーザー辞書へ端末内で登録</span></a>
+
+            </div>
+            <div class="menu-col span-3">
+              <p class="t-label">しくみ</p>
+              <a href="#engine">2 段構成の変換<span>Rust デコーダと ModernBERT</span></a>
+              <a href="#privacy">オフライン動作と権限<span>変換と辞書は端末内</span></a>
+
+            </div>
+            <a class="menu-card span-3 start-10" href="#features">
+              <div class="panel">
+                <div class="stage"><div class="pc" style="padding:16px;display:grid;gap:8px;font:400 13px/1.4 var(--font-text);color:#0d1219;background:#f2f5fa">
+                  <span style="color:#566072;font-weight:500">候補</span>
+                  <span style="background:#dbe8f6;border-radius:6px;padding:6px 8px;font-size:16px">橋</span>
+                  <span style="padding:6px 8px;font-size:16px">箸</span>
+                  <span style="padding:6px 8px;font-size:16px">端</span>
+                </div></div>
+              </div>
+              <span class="t-card">設定は 500ms から</span>
+              <span class="t-small muted">ライブ変換の待ち時間を選べます</span>
+            </a>
+          </div>
+        </div>
+      </div>
+      <div class="nav__item"><a class="nav__link" href="#features">機能</a></div>
+      <div class="nav__item"><a class="nav__link" href="#engine">しくみ</a></div>
+      <div class="nav__item"><a class="nav__link" href="#privacy">端末内</a></div>
+    </nav>
+    <div class="nav__actions">
+      <a data-main-action class="btn btn--primary" href="#download">Nayuta をダウンロード</a>
+    </div>
+    <button class="nav__toggle" type="button" aria-expanded="false" aria-label="メニュー">
+      <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true"><path d="M2 5h14M2 13h14" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+    </button>
+  </div>
+</header>
+
+<main id="top">
+
+  <!-- HERO (hero--centred): the words on the middle line, the action inside the first screen, then the product
+       at work in one dark window on the lit ground. The window is cut by the fold, as the recipe sets it. -->
+  <section class="hero hero--centred bg-halo" data-enter aria-labelledby="hero-h">
+    <div class="wrap"><div class="hero-text">
+      <div class="hero__c">
+        <a class="pill" href="#download"><span>Nayuta 0.3.4</span><span class="muted">Apache-2.0 · Android / Linux / Windows (Beta)</span></a>
+        <h1 id="hero-h">日本語入力のための、新しい変換エンジン。</h1>
+        <p class="hero__lead">Mozc 辞書、ruri-v3 意味ベクトル、ModernBERT-ja-70M。<br>Rust で書いた 2 段構成のかな漢字変換を、スマホでもデスクトップでも。</p>
+        <div class="btn-row">
+          <a data-main-action class="btn btn--primary" href="#download">Nayuta をダウンロード</a>
+          <a class="btn btn--secondary" href="#engine">変換のしくみ</a>
+        </div>
+        <p class="hero__plats">Android 8.0 以降<span class="dot" aria-hidden="true">・</span>Linux x64<span class="dot" aria-hidden="true">・</span>Windows ベータ<span class="dot" aria-hidden="true">・</span>macOS 準備中</p>
+      </div>
+      <div class="hero__window" role="img" aria-label="Nayuta の入力画面。入力欄の「にほん」に、にほん・ニホン・日本の候補が並び、下に12キーのキーボードが出ている。">
+        <div class="ly-piece kb" aria-hidden="true">
+          <div class="kb__bar"><span class="kb__dots"><i></i><i></i><i></i></span><b>Nayuta</b><span>メモ</span><span class="kb__sp"></span><span>かな</span><span class="kb__off">オフライン</span></div>
+          <div class="kb__shot"><img src="/assets/shots/word.png" alt="" width="600" height="547"></div>
+        </div>
+      </div>
+    </div></div>
+  </section>
+
+  <!-- 2. THE PRODUCT: the conversion window, the candidate list beside the memo being typed (app-frame). -->
+  <section class="section" id="convert" aria-labelledby="convert-h">
+    <div class="wrap">
+      <div class="grid">
+        <div class="span-6"><h2 id="convert-h">候補の文脈選択</h2></div>
+        <div class="span-6 start-7">
+          <p class="t-lead">読みだけでは漢字は決まりません。Stage 1 で意味ベクトルと連鎖テーブルから経路を作り、迷った文だけ ModernBERT-ja-70M で最大 4 経路を比較します。</p>
+          <p style="margin-top: var(--s-4)"><a class="link" href="https://github.com/mineral232323/nayuta/blob/master/docs/v2-hybrid-integration.md">統合メモを読む</a></p>
+        </div>
+      </div>
+      <div class="ui app fill" role="img" aria-label="Nayuta の変換ウィンドウ。左の候補に橋・箸・端、右のメモで「はし」が変換中。">
+        <div class="app__pane app__pane--list">
+          <div class="app__head">候補<span class="app__chip">文脈で並べ替え</span></div>
+          <ul class="cand">
+            <li class="cand__grp">はし</li>
+            <li class="cand__row is-on">橋<span class="cand__k">1</span></li>
+            <li class="cand__row">箸<span class="cand__k">2</span></li>
+            <li class="cand__row">端<span class="cand__k">3</span></li>
+            <li class="cand__row">はし<span class="cand__k">4</span></li>
+            <li class="cand__grp">わたる</li>
+            <li class="cand__row">渡る</li>
+            <li class="cand__row">亘る</li>
+            <li class="cand__row">わたる</li>
+          </ul>
+        </div>
+        <div class="app__pane app__pane--open">
+          <div class="app__head">メモ<span class="app__chip">かな</span></div>
+          <div class="note">
+            <p>この<span class="comp">はし</span><span class="caret"></span>をわたると、駅の前に出ます。</p>
+            <p>ひだりにまがると、公園の入口です。</p>
+            <p>しごとばは 3 階の奥です。</p>
+            <p>10 時に うけつけ で。</p>
+            <p>雨なら 2 階のカフェに います。</p>
+            <p>よやくは 前の日までに。</p>
+            <p>あとで したがきを なおします。</p>
+          </div>
+          <div class="note__bar"><b>Nayuta</b><span>かな</span><span>オフライン</span></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 3. FOUR THINGS IT DOES (features-2x2, two screens) -->
+  <section class="section g2" id="features" aria-labelledby="features-h">
+    <div class="wrap">
+      <div class="group">
+        <div class="section-head">
+          <h2 id="features-h">入力の四つの機能 <span class="muted">キー配列も待ち時間も、ここで決まります。</span></h2>
+        </div>
+        <div class="grid">
+          <article class="card card--row span-6">
+            <h3>12キーで続けて打つ</h3>
+            <p>連続フリックと、キーの上をなぞるカーソル移動。指を離さずに打ち続けられます。</p>
+            <div class="panel"><img class="frame__img" src="/assets/shots/kana.png" alt="Nayuta の日本語12キー配列。あ・か・さ・た・な・は・ま・や・ら・わ の各列と、変換・削除のキー。" loading="lazy" width="600" height="547"></div>
+          </article>
+          <article class="card card--row span-6">
+            <h3>英字は予測で打つ</h3>
+            <p>英単語の予測変換に、Shift と CapsLock、ダブルスペースでピリオド。</p>
+            <div class="panel"><img class="frame__img" src="/assets/shots/qwerty.png" alt="Nayuta の QWERTY 配列。数字の行と英字の行、空白・記号・確定のキー。" loading="lazy" width="600" height="547"></div>
+          </article>
+        </div>
+      </div>
+      <div class="grid">
+        <article class="card card--row span-6">
+          <h3>文節を選び直す</h3>
+          <p>変換した文節を、その場で伸ばしたり縮めたりできます。</p>
+          <div class="panel"><img class="frame__img" src="/assets/shots/convert.png" alt="変換中の「日本」と、ひらがなのキーボード。" loading="lazy" width="600" height="547"></div>
+        </article>
+        <article class="card card--row span-6">
+          <h3>設定を細かく決める</h3>
+          <p>キーの高さ、フリックのヒント、振動、ライブ変換の待ち時間。</p>
+          <div class="panel panel--ui"><div class="stage stage--fade-b"><div class="at-right to-edge" style="--ax:32px;--ay:56px" data-ui-loop>
+            <div class="ui ui-panel ui-toggles" data-ui="toggles">
+              <div class="ui-head">
+                <svg class="ui-icon ui-toggles__ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.8 13 4v3.6c0 3-2.1 5.4-5 6.6-2.9-1.2-5-3.6-5-6.6V4z"/><path d="m5.8 8 1.6 1.6 3-3.2"/></svg>
+                <div class="ui-title">キーボードと変換</div>
+                <span class="ui-spacer"></span>
+                <div class="ui-meta" data-tg-count>3 / 5 オン</div>
+              </div>
+              <ul class="ui-toggles__list">
+                <li class="ui-tg">
+                  <span class="ui-tg__text"><span class="ui-tg__label">ライブ変換</span><span class="ui-tg__sub">入力が止まって 500ms で変換する</span></span>
+                  <button class="ui-switch is-on" type="button" role="switch" aria-checked="true" aria-label="ライブ変換"><i></i></button>
+                </li>
+                <li class="ui-tg">
+                  <span class="ui-tg__text"><span class="ui-tg__label">カタカナ語を英単語に変換</span><span class="ui-tg__sub">候補に英単語を混ぜる</span></span>
+                  <button class="ui-switch" type="button" role="switch" aria-checked="false" aria-label="カタカナ語を英単語に変換"><i></i></button>
+                </li>
+                <li class="ui-tg">
+                  <span class="ui-tg__text"><span class="ui-tg__label">英字の上に数字行を出す</span><span class="ui-tg__sub">QWERTY のとき</span></span>
+                  <button class="ui-switch is-on" type="button" role="switch" aria-checked="true" aria-label="英字の上に数字行を出す"><i></i></button>
+                </li>
+                <li class="ui-tg">
+                  <span class="ui-tg__text"><span class="ui-tg__label">振動フィードバック</span><span class="ui-tg__sub">キーを押したとき</span></span>
+                  <button class="ui-switch is-on" type="button" role="switch" aria-checked="true" aria-label="振動フィードバック"><i></i></button>
+                </li>
+                <li class="ui-tg">
+                  <span class="ui-tg__text"><span class="ui-tg__label">フリックのヒント</span><span class="ui-tg__sub">キーの上に小さい文字を出す</span></span>
+                  <button class="ui-switch" type="button" role="switch" aria-checked="false" aria-label="フリックのヒント"><i></i></button>
+                </li>
+              </ul>
+            </div>
+          </div></div></div>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <!-- 4. HOW THE CONVERSION WORKS: the head on its own line, then the two facts and the card that shows
+       the same reading resolving two ways. -->
+  <section class="section" id="engine" aria-labelledby="engine-h">
+    <div class="wrap">
+      <div class="grid grid--top">
+        <div class="span-5 stack-5">
+          <div class="section-head">
+            <h2 id="engine-h">2 段構成の変換エンジン</h2>
+            <p class="t-lead">純 Rust のデコーダがゼロコピー mmap の辞書と意味ベクトルを走査し、双方向ビームで候補経路を生成。上位候補の差が小さい場合（発火率 55.95%）だけ、ModernBERT-ja-70M が前後の文脈と接続コストを統合して選び直します。</p>
+          </div>
+          <ul class="rows">
+            <li><span class="rows__name">Mozc 辞書（.nv2b）</span><span class="rows__value">115.5 万エントリ</span></li>
+            <li><span class="rows__name">意味ベクトル（ruri-v3）</span><span class="rows__value">128d Int8 / 36 万語</span></li>
+            <li><span class="rows__name">疎連鎖テーブル</span><span class="rows__value">94.1 万ペア</span></li>
+            <li><span class="rows__name">AJIMEE-200（CPU / 実機）</span><span class="rows__value">76.00% / 74.00%</span></li>
+            <li><span class="rows__name">E2E 中央値（CPU / Galaxy S24）</span><span class="rows__value">15.21 ms / 30.0 ms</span></li>
+          </ul>
+          <p><a class="link" href="https://github.com/mineral232323/nayuta/blob/master/docs/v2-hybrid-integration.md">構成と実測値を見る</a></p>
+        </div>
+        <div class="frame frame--split span-6 start-7">
+          <div class="ctx ui" role="img" aria-label="前段の境界・カタカナ予測モデル 494 KB、Stage 1 の Rust SIMD デコーダ単体中央値 5.23 ms、Stage 2 の ModernBERT-ja-70M は発火率 55.95%。">
+            <p class="ctx__h">Stage 1 と Stage 2 の役割</p>
+            <div class="ctx__row">
+              <span class="ctx__in">前段・境界/カタカナ予測</span>
+              <span class="ctx__out">494 KB</span>
+            </div>
+            <div class="ctx__row">
+              <span class="ctx__in">Stage 1・Rust SIMD デコーダ</span>
+              <span class="ctx__out">5.23 ms</span>
+            </div>
+            <div class="ctx__row">
+              <span class="ctx__in">Stage 2・ModernBERT-ja-70M</span>
+              <span class="ctx__out">発火率 55.95%</span>
+            </div>
+            <p class="ctx__foot">外部クレート依存なしの Rust デコーダは ARM64 NEON / AVX-512BW / AVX2 に対応。Android 向け ONNX Runtime は 42 op の最小ビルド（6.6 MB）を同梱しています。</p>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 5. THE BAND: what does not leave the device. The dealt statement moment (liquid-type) on the page's light band. -->
+  <section class="section ground-inverse" id="privacy" aria-labelledby="privacy-h">
+    <div class="wrap">
+      <div class="section-head" data-moment="liquid-type">
+        <h2 id="privacy-h" class="mo-lt__type">オフライン動作と権限</h2>
+        <p>変換とユーザー辞書の処理はすべて端末内で完結します。ネットワークを使うのは、GitHub Releases の更新確認（GET）だけです。</p>
+      </div>
+      <div class="grid">
+        <div class="span-6">
+          <ul class="rows">
+            <li><span class="rows__name">入力内容の外部送信</span><span class="rows__value">なし</span></li>
+            <li><span class="rows__name">Android の宣言権限</span><span class="rows__value">INTERNET / 通知のみ</span></li>
+            <li><span class="rows__name">.nv2b バンドル（最適化後）</span><span class="rows__value">87.6 MB（mmap）</span></li>
+            <li><span class="rows__name">ライセンス</span><span class="rows__value">Apache-2.0</span></li>
+          </ul>
+        </div>
+        <div class="span-6 start-7 stack-4">
+          <p>パスワード欄、シークレットモード（IME_FLAG_NO_PERSONALIZED_LEARNING）、NO_SUGGESTIONS、URL / メール欄ではユーザー辞書への書き込みを止めます。</p>
+          <p>リリースビルドは読みや変換結果のログを出力しません。辞書とモデルは配布物に同梱しているため、初回からオフラインで動きます。</p>
+          <p><a class="link" href="privacy.html">プライバシーの説明を読む</a></p>
+          <p><a class="link" href="https://github.com/mineral232323/nayuta/blob/master/NOTICE">ライセンスと帰属表示</a></p>
+
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 6. PLATFORMS AND INSTALL. The section reads the visitor's OS (html[data-os], set in the head) and shows
+       that platform's steps first; without script every block shows. -->
+  <section class="section" id="download" aria-labelledby="download-h">
+    <div class="wrap">
+      <div class="section-head">
+        <h2 id="download-h">対応環境と入れ方</h2>
+        <p>
+          <span class="osline" data-os="android">この端末は Android です。APK を入れて、画面キーボードに Nayuta を追加します。</span>
+          <span class="osline" data-os="linux">この端末は Linux です。1 行のスクリプトで ~/.local に入ります。</span>
+          <span class="osline" data-os="windows">この端末は Windows です。ベータ版のインストーラを使います。</span>
+          <span class="osline" data-os="macos">macOS 版は準備中です。Android 版と Linux 版は今すぐ使えます。</span>
+          <span class="osline" data-os="other">Android、Linux、Windows ベータ向けに配布しています。</span>
+        </p>
+      </div>
+      <div class="grid grid--top">
+        <div class="span-6">
+          <div class="rel ui" role="img" aria-label="Nayuta 0.3.4 の配布物。Android の app-release.apk、Linux の tar.gz と .deb、Windows のインストーラと zip、macOS は準備中。">
+            <div class="rel__head">
+              <img class="rel__mark" data-icon="github" src="/assets/icons/github.svg" alt="" width="256" height="250" loading="lazy">
+              <b>Nayuta 0.3.4</b>
+              <span class="rel__tag">最新</span>
+            </div>
+            <ul class="rel__list">
+              <li data-for="android"><img class="rel__ico" data-icon="android" src="/assets/icons/android.svg" alt="" width="256" height="150" loading="lazy"><span class="rel__os">Android</span><span class="rel__mine" data-for="android">この端末</span><span class="rel__file">app-release.apk</span></li>
+              <li data-for="linux"><img class="rel__ico" data-icon="linux-tux" src="/assets/icons/linux-tux.svg" alt="" width="246" height="291" loading="lazy"><span class="rel__os">Linux</span><span class="rel__mine" data-for="linux">この端末</span><span class="rel__file">nayuta-linux-x64.tar.gz / .deb</span></li>
+              <li data-for="windows"><img class="rel__ico" data-icon="windows" src="/assets/icons/windows.svg" alt="" width="256" height="256" loading="lazy"><span class="rel__os">Windows ベータ</span><span class="rel__mine" data-for="windows">この端末</span><span class="rel__file">NayutaSetup-x64.exe / zip</span></li>
+              <li data-for="macos"><span class="rel__os rel__soon">macOS</span><span class="rel__file">準備中</span></li>
+
+            </ul>
+            <p class="rel__foot">GitHub Releases で配布しています</p>
+          </div>
+          <p style="margin-top: var(--s-5)"><a class="link" href="https://github.com/mineral232323/nayuta/releases">配布物を見る</a></p>
+        </div>
+        <div class="span-6 start-7">
+          <div class="osblock" data-os="android">
+            <p class="t-label">Android は 3 手順</p>
+            <ul class="rows rows--spec">
+              <li><span class="rows__name">APK を開いて入れる</span><span class="rows__value">初回のみ許可</span></li>
+              <li><span class="rows__name">画面キーボードで Nayuta をオン</span><span class="rows__value">設定 → 言語と入力</span></li>
+              <li><span class="rows__name">入力欄の切替から選ぶ</span><span class="rows__value">右下のアイコン</span></li>
+            </ul>
+            <p class="t-small">更新は通知から GitHub Releases を開き、APK を上書きインストールします。</p>
+
+          </div>
+          <div class="osblock" data-os="linux">
+            <p class="t-label">Linux は 1 行で入ります</p>
+            <pre class="cmd"><code>curl -fsSL https://raw.githubusercontent.com/mineral232323/nayuta/master/packaging/linux/install.sh | bash</code></pre>
+            <p class="t-small">~/.local に入ります（sudo 不要）。fcitx5 は <span class="mono">fcitx5 -dr</span>、IBus は <span class="mono">ibus-daemon -drx</span> のあと、設定から Nayuta を追加してください。</p>
+            <p class="t-small">.deb を使う場合は <span class="mono">nayuta_&lt;version&gt;_amd64.deb</span> を入れてから、同じ手順で追加します。</p>
+
+          </div>
+          <div class="osblock" data-os="windows">
+            <p class="t-label">Windows（ベータ）は 2 手順</p>
+            <ul class="rows rows--spec">
+              <li><span class="rows__name">NayutaSetup-x64.exe を実行</span><span class="rows__value">TSF に自動登録</span></li>
+              <li><span class="rows__name">日本語キーボードに Nayuta を追加</span><span class="rows__value">設定 → 言語と地域</span></li>
+            </ul>
+            <p class="t-small">ベータ版です。既知の制約と検証手順はリポジトリの <span class="mono">frontends/windows/README.md</span> にあります。</p>
+
+          </div>
+          <div class="osblock" data-os="macos">
+            <p class="t-label">macOS は準備中です</p>
+            <p class="t-small">配布はまだありません。Android 版と Linux 版は今すぐ使えます。</p>
+
+          </div>
+          <div class="osblock" data-os="other">
+            <p class="t-label">配布物</p>
+            <p class="t-small">Android と Linux は安定版、Windows はベータ、macOS は準備中です。GitHub Releases から配布物を選んでください。</p>
+
+          </div>
+        </div>
+      </div>
+      <dl class="spec-band">
+        <div><dt>Android</dt><dd>8.0 以降（APK）</dd></div>
+        <div><dt>Linux</dt><dd>Ubuntu 24.04+ / Debian 13+（x86_64）</dd></div>
+        <div><dt>Windows ベータ</dt><dd>10 1903+ / 11 推奨</dd></div>
+      </dl>
+    </div>
+  </section>
+
+</main>
+
+<!-- THE CLOSE AND THE FOOTER (one screen). The close repeats the main action word for word. -->
+<footer class="footer closing ground-base" id="contact" aria-labelledby="close-h">
+  <div class="wrap">
+    <div class="closing__cta close--type">
+      <div class="section-head">
+        <h2 id="close-h">Nayuta をダウンロード</h2>
+        <p>Android と Linux は安定版、Windows はベータです。macOS は準備中です。</p>
+      </div>
+      <a data-main-action class="btn btn--primary btn--xl" href="#download">Nayuta をダウンロード</a>
+    </div>
+    <div class="closing__links">
+      <div class="grid">
+        <div class="span-4 stack-4">
+          <a class="nav__logo" href="#top">Nayuta</a>
+          <p class="footer__lede">Mozc 辞書・ruri-v3・ModernBERT-ja-70M による 2 段構成の日本語IME。</p>
+        </div>
+        <div class="span-2 footer__col"><h3>変換</h3><ul><li><a href="#convert">候補を選ぶ</a></li><li><a href="#engine">2 段構成のしくみ</a></li></ul></div>
+        <div class="span-2 footer__col"><h3>入力</h3><ul><li><a href="#features">四つの機能</a></li><li><a href="#privacy">オフライン動作と権限</a></li></ul></div>
+        <div class="span-2 footer__col"><h3>対応</h3><ul><li><a href="#download">対応環境と入れ方</a></li><li><a href="#contact">お問い合わせ</a></li></ul></div>
+        <div class="span-2 footer__col"><h3>プロジェクト</h3><ul><li><a href="https://github.com/mineral232323/nayuta">リポジトリ</a></li><li><a href="https://github.com/mineral232323/nayuta/releases">リリース</a></li><li><a href="https://github.com/mineral232323/nayuta/blob/master/docs/v2-hybrid-integration.md">統合メモ</a></li></ul></div>
+
+      </div>
+      <div class="footer__legal">
+        <span>© 2026 Nayuta &nbsp; <a href="privacy.html">プライバシー</a> &nbsp; <a href="terms.html">利用条件</a></span>
+        <div class="socials"></div>
+        <span class="credits">記載の製品名・ロゴは各所有者の商標です。</span>
+      </div>
+    </div>
+  </div>
+</footer>
+
+<script>
+(function(){var os=document.documentElement.dataset.os,
+m={"android":"Android 版をダウンロード","linux":"Linux 版を入れる","windows":"Windows 版をダウンロード（ベータ）"},l=m[os];
+if(l)document.querySelectorAll('[data-main-action]').forEach(function(a){a.textContent=l;});})();
+</script>
+<script type="module" src="/assets/system.js"></script>
+<script type="module" src="/assets/motion/motion.js"></script>
+<script type="module" src="/assets/layout/layout.js"></script>
+</body>
+</html>

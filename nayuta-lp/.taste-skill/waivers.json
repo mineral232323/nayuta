@@ -1,0 +1,22 @@
+[
+ {
+  "check": "one-section",
+  "target": "div.ui.app",
+  "reason": "the app window is the product itself (the app-frame recipe): one box across the wrap, not a band that holds a heading"
+ },
+ {
+  "check": "off-grid",
+  "target": "利用条件",
+  "reason": "an inline link inside the legal sentence follows the words before it, not a column edge"
+ },
+ {
+  "check": "hero-lines",
+  "target": "section.hero h1",
+  "reason": "maxChars counts Latin characters; the page's h1 is 13 Japanese characters and takes 3 lines at 1440 and 2 at 390, inside the hero"
+ },
+ {
+  "check": "split-pair",
+  "target": "section#engine > div.wrap > div.grid.grid--top",
+  "reason": "the left column is a list of two facts, the right one is a card whose own padding starts its text a little below the row line; both boxes start on the row top"
+ }
+]
