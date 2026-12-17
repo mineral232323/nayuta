@@ -203,7 +203,15 @@ internal class InMemoryBackend : NayutaRustBridge.RustBridgeBackend {
         return this.configJson
     }
 
-    override fun settingsCatalogJson(platform: String): String = EMPTY_ARRAY
+    /**
+     * 設定カタログ（6 カテゴリ）。
+     *
+     * Rust の `SettingsCatalog::categories` を呼べないので、同じ内容を持つ
+     * [SettingsCatalogFallback] を返す。設定画面はここを読んで描画するため、
+     * `.so` 無しの Robolectric 単体テストでもカタログ駆動の描画がそのまま通る。
+     */
+    override fun settingsCatalogJson(platform: String): String =
+        SettingsCatalogFallback.json(platform)
 
     override fun userDictListJson(handle: Long): String {
         val out = ArrayList<Map<String, String>>()

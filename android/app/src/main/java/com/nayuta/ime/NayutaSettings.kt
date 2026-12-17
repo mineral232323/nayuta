@@ -28,6 +28,8 @@ object NayutaSettings {
     const val KEY_ENGLISH = "english_convert"
     const val KEY_SURFACE_RERANK = "surface_rerank"
     const val KEY_AMBIGUOUS_FOCUS_BETA = "ambiguous_focus_beta"
+    const val KEY_LIVE_AMBIGUOUS_CANDIDATES = "live_ambiguous_candidates"
+    const val KEY_INCLUDE_PRERELEASES = "include_prereleases"
     const val KEY_ONLINE_LEARNING = "online_learning"
     const val KEY_KEY_HEIGHT = "key_height"
     const val KEY_VIBRATE = "vibrate"
@@ -59,6 +61,8 @@ object NayutaSettings {
     const val DEFAULT_ENGLISH = true
     const val DEFAULT_SURFACE_RERANK = true
     const val DEFAULT_AMBIGUOUS_FOCUS_BETA = true
+    const val DEFAULT_LIVE_AMBIGUOUS_CANDIDATES = false
+    const val DEFAULT_INCLUDE_PRERELEASES = true
     const val DEFAULT_ONLINE_LEARNING = false
     const val DEFAULT_KEY_HEIGHT = 2        // 0=小 / 1=中 / 2=大
     const val DEFAULT_VIBRATE = true
@@ -297,6 +301,27 @@ object NayutaSettings {
     var ambiguousFocusBetaEnabled: Boolean
         get() = bool("ambiguous_focus", DEFAULT_AMBIGUOUS_FOCUS_BETA)
         set(value) = update(KEY_AMBIGUOUS_FOCUS_BETA) { it.setTop("ambiguous_focus", value) }
+
+    /**
+     * ライブ変換の直後に、曖昧な文節の候補一覧を自動で開くか（既定はオフ）。
+     *
+     * 変換の実体は Rust のセッションなので、値は `config.toml` の
+     * `live_ambiguous_candidates` として保存するだけでよい
+     * （`crates/nayuta-session` が起動時に読む）。
+     */
+    var liveAmbiguousCandidatesEnabled: Boolean
+        get() = bool("live_ambiguous_candidates", DEFAULT_LIVE_AMBIGUOUS_CANDIDATES)
+        set(value) = update(KEY_LIVE_AMBIGUOUS_CANDIDATES) {
+            it.setTop("live_ambiguous_candidates", value)
+        }
+
+    /**
+     * アップデート確認でプレリリース（`v0.3.0-pre` など）も候補に含めるか。
+     * 既定はオン（このリポジトリは prerelease で配布している）。
+     */
+    var includePrereleasesEnabled: Boolean
+        get() = bool("include_prereleases", DEFAULT_INCLUDE_PRERELEASES)
+        set(value) = update(KEY_INCLUDE_PRERELEASES) { it.setTop("include_prereleases", value) }
 
     /**
      * 確定結果からの学習（`choice_learner.json`）を有効にするか（既定はオフ）。

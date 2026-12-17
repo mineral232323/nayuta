@@ -464,6 +464,163 @@ object NayutaRustBridge {
     }
 
     // ==================================================================
+    // 設定カタログ（`nayuta-proto` の `SettingsCatalog`）
+    // ==================================================================
+
+    /** 択一項目の 1 選択肢（Rust の `SettingChoice`）。 */
+    data class CatalogChoice(
+        /** 保存値（`config.toml` の正規文字列）。 */
+        val value: String,
+        /** 画面に出す日本語ラベル。 */
+        val label: String,
+    )
+
+    /** 項目の入力 UI 種別（Rust の `SettingControl`）。 */
+    sealed class CatalogControl {
+        /** ON / OFF スイッチ。 */
+        object Toggle : CatalogControl()
+
+        /** 択一（プルダウン / チップ）。 */
+        data class Choice(val options: List<CatalogChoice>) : CatalogControl()
+
+        /** 段階スライダー。 */
+        data class Slider(val min: Int, val max: Int, val step: Int) : CatalogControl()
+
+        /** 単一行テキスト。 */
+        object Text : CatalogControl()
+
+        /** 複数行テキスト（`en_words.txt` の編集など）。 */
+        object MultilineText : CatalogControl()
+
+        /** ボタン（「今すぐ確認」など）。 */
+        object Action : CatalogControl()
+
+        /** 表示のみ（バージョン・辞書語数など）。 */
+        object Info : CatalogControl()
+
+        /** 未知の種別（Rust 側に増えたとき）。表示のみとして扱う。 */
+        object Unknown : CatalogControl()
+    }
+
+    /** 1 項目のメタデータ（Rust の `SettingDescriptor`）。 */
+    data class CatalogItem(
+        /** 項目 ID（画面をまたいで一意）。 */
+        val id: String,
+        /** 日本語タイトル。 */
+        val title: String,
+        /** 説明文。 */
+        val description: String,
+        /** 入力 UI 種別と値域。 */
+        val control: CatalogControl,
+        /** 対象プラットフォーム（`common` / `android` / `desktop`）。 */
+        val scope: String,
+        /** 対応する `config.toml` のキー（表示専用の項目は null）。 */
+        val configKey: String?,
+    )
+
+    /** 1 カテゴリ（Rust の `SettingsCategory`）。 */
+    data class CatalogCategory(
+        /** カテゴリ ID（`conversion` など）。 */
+        val id: String,
+        /** 日本語タイトル。 */
+        val title: String,
+        /** 説明文。 */
+        val description: String,
+        /** このカテゴリの項目（プラットフォームで絞り込み済み）。 */
+        val items: List<CatalogItem>,
+    )
+
+    /** Android 設定画面のプラットフォーム名。 */
+    const val PLATFORM_ANDROID = "android"
+
+    /** Desktop 設定 GUI のプラットフォーム名。 */
+    const val PLATFORM_DESKTOP = "desktop"
+
+    /**
+     * 設定画面のカタログ（6 カテゴリ）を読む。
+     *
+     * 戻り値が空になることはない。ネイティブが無い環境（ホスト JVM / Robolectric）や
+     * JSON が壊れている場合は、`crates/nayuta-proto/src/catalog.rs` と同じ
+     * 6 カテゴリを返す同梱フォールバック（[SettingsCatalogFallback]）を使う。
+     */
+    fun settingsCatalog(platform: String = PLATFORM_ANDROID): List<CatalogCategory> {
+        val parsed = parseCatalog(backend().settingsCatalogJson(platform))
+        return parsed.ifEmpty { parseCatalog(SettingsCatalogFallback.json(platform)) }
+    }
+
+    /** カタログ JSON（`[{id, title, description, items}]`）を読む。 */
+    fun parseCatalog(json: String): List<CatalogCategory> =
+        MiniJson.parseArray(json).mapNotNull { raw ->
+            val category = MiniJson.asObject(raw)
+            val id = MiniJson.string(category["id"]) ?: return@mapNotNull null
+            CatalogCategory(
+                id = id,
+                title = MiniJson.string(category["title"]).orEmpty(),
+                description = MiniJson.string(category["description"]).orEmpty(),
+                items = MiniJson.asArray(category["items"]).mapNotNull { item -> parseCatalogItem(item) },
+            )
+        }
+
+    private fun parseCatalogItem(value: Any?): CatalogItem? {
+        val item = MiniJson.asObject(value)
+        val id = MiniJson.string(item["id"]) ?: return null
+        return CatalogItem(
+            id = id,
+            title = MiniJson.string(item["title"]).orEmpty(),
+            description = MiniJson.string(item["description"]).orEmpty(),
+            control = parseCatalogControl(item["control"]),
+            scope = MiniJson.string(item["scope"]) ?: "common",
+            configKey = MiniJson.string(item["config_key"]),
+        )
+    }
+
+    /**
+     * `control` を読む。
+     *
+     * データ無しの種別は文字列（`"Toggle"`）、データ付きは
+     * `{"Choice":{"options":[...]}}` / `{"Slider":{"min":0,...}}` の形になる
+     * （`nayuta-proto` の serde 既定表現）。
+     */
+    private fun parseCatalogControl(value: Any?): CatalogControl {
+        when (MiniJson.string(value)) {
+            "Toggle" -> return CatalogControl.Toggle
+            "Text" -> return CatalogControl.Text
+            "MultilineText" -> return CatalogControl.MultilineText
+            "Action" -> return CatalogControl.Action
+            "Info" -> return CatalogControl.Info
+            // データ付き（あるいは未知）は下で中身を見る。
+            "Choice", "Slider", null -> Unit
+            else -> return CatalogControl.Unknown
+        }
+        val wrapper = MiniJson.asObject(value)
+        val choice = MiniJson.asObject(wrapper["Choice"])
+        if (choice.isNotEmpty()) {
+            val options = MiniJson.asArray(choice["options"]).mapNotNull { raw ->
+                val option = MiniJson.asObject(raw)
+                val optionValue = MiniJson.string(option["value"]) ?: return@mapNotNull null
+                CatalogChoice(optionValue, MiniJson.string(option["label"]).orEmpty())
+            }
+            return CatalogControl.Choice(options)
+        }
+        val slider = MiniJson.asObject(wrapper["Slider"])
+        if (slider.isNotEmpty()) {
+            return CatalogControl.Slider(
+                min = MiniJson.int(slider["min"]) ?: 0,
+                max = MiniJson.int(slider["max"]) ?: 100,
+                step = MiniJson.int(slider["step"]) ?: 1,
+            )
+        }
+        return CatalogControl.Unknown
+    }
+
+    /** カスタム英単語リスト（`en_words.txt` 相当）。読めなければ空。 */
+    fun englishWords(handle: Long = runtimeHandle): String = backend().getEnglishWords(handle)
+
+    /** カスタム英単語リストを保存する（1 行 1 語）。 */
+    fun setEnglishWords(content: String, handle: Long = runtimeHandle): Boolean =
+        backend().setEnglishWords(handle, content)
+
+    // ==================================================================
     // セッション（Phase 4: 状態機械は Rust の `nayuta-session` が唯一の実装）
     // ==================================================================
 

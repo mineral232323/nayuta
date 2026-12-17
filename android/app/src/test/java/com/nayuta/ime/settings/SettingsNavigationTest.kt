@@ -5,8 +5,8 @@ import com.nayuta.ime.update.UpdateManager
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.File
 
 /**
  * 設定画面の階層（画面の対応表・タイトル・トップ画面のサマリ文）の単体テスト。
@@ -23,12 +23,53 @@ class SettingsNavigationTest {
     @Test
     fun everyScreenHasTitle() {
         assertEquals("Nayuta 設定", SettingsNavigation.titleOf(SettingsScreen.HOME))
-        assertEquals("変換・AI", SettingsNavigation.titleOf(SettingsScreen.CONVERSION))
-        assertEquals("キーボード・見た目", SettingsNavigation.titleOf(SettingsScreen.KEYBOARD))
-        assertEquals("英字入力", SettingsNavigation.titleOf(SettingsScreen.ALPHABET))
-        assertEquals("辞書・学習データ", SettingsNavigation.titleOf(SettingsScreen.DATA))
-        assertEquals("アップデート", SettingsNavigation.titleOf(SettingsScreen.UPDATE))
-        assertEquals("アプリ情報・ツール", SettingsNavigation.titleOf(SettingsScreen.ABOUT))
+        assertEquals("変換・学習", SettingsNavigation.titleOf(SettingsScreen.CONVERSION))
+        assertEquals("英字入力", SettingsNavigation.titleOf(SettingsScreen.ENGLISH))
+        assertEquals("キーボード・操作", SettingsNavigation.titleOf(SettingsScreen.KEYBOARD))
+        assertEquals("ユーザー辞書", SettingsNavigation.titleOf(SettingsScreen.USER_DICT))
+        assertEquals("試打スペース", SettingsNavigation.titleOf(SettingsScreen.PLAYGROUND))
+        assertEquals(
+            "ステータス・アップデート",
+            SettingsNavigation.titleOf(SettingsScreen.STATUS),
+        )
+    }
+
+    @Test
+    fun categoryIdsMatchTheRustCatalog() {
+        // `crates/nayuta-proto/src/catalog.rs` の `CATEGORY_*` と同じ ID。
+        assertEquals(null, SettingsNavigation.categoryIdOf(SettingsScreen.HOME))
+        assertEquals("conversion", SettingsNavigation.categoryIdOf(SettingsScreen.CONVERSION))
+        assertEquals("english", SettingsNavigation.categoryIdOf(SettingsScreen.ENGLISH))
+        assertEquals("keyboard", SettingsNavigation.categoryIdOf(SettingsScreen.KEYBOARD))
+        assertEquals("user_dict", SettingsNavigation.categoryIdOf(SettingsScreen.USER_DICT))
+        assertEquals("playground", SettingsNavigation.categoryIdOf(SettingsScreen.PLAYGROUND))
+        assertEquals("status", SettingsNavigation.categoryIdOf(SettingsScreen.STATUS))
+
+        assertEquals("conversion", SettingsNavigation.CATEGORY_CONVERSION)
+        assertEquals("english", SettingsNavigation.CATEGORY_ENGLISH)
+        assertEquals("keyboard", SettingsNavigation.CATEGORY_KEYBOARD)
+        assertEquals("user_dict", SettingsNavigation.CATEGORY_USER_DICT)
+        assertEquals("playground", SettingsNavigation.CATEGORY_PLAYGROUND)
+        assertEquals("status", SettingsNavigation.CATEGORY_STATUS)
+    }
+
+    @Test
+    fun homeHasSixCategoriesInCatalogOrder() {
+        assertEquals(
+            listOf(
+                SettingsScreen.CONVERSION,
+                SettingsScreen.ENGLISH,
+                SettingsScreen.KEYBOARD,
+                SettingsScreen.USER_DICT,
+                SettingsScreen.PLAYGROUND,
+                SettingsScreen.STATUS,
+            ),
+            SettingsNavigation.CATEGORY_SCREENS,
+        )
+        assertEquals(
+            SettingsScreen.entries.size,
+            SettingsNavigation.CATEGORY_SCREENS.size + 1,
+        )
     }
 
     @Test
@@ -68,10 +109,10 @@ class SettingsNavigationTest {
     @Test
     fun initialScreenRestoresSavedScreen() {
         assertEquals(
-            SettingsScreen.DATA,
+            SettingsScreen.USER_DICT,
             SettingsNavigation.initialScreen(
                 openUpdateIntent = false,
-                savedScreenName = SettingsScreen.DATA.name,
+                savedScreenName = SettingsScreen.USER_DICT.name,
             ),
         )
     }
@@ -79,14 +120,14 @@ class SettingsNavigationTest {
     @Test
     fun updateNotificationWinsOverRestore() {
         assertEquals(
-            SettingsScreen.UPDATE,
+            SettingsScreen.STATUS,
             SettingsNavigation.initialScreen(
                 openUpdateIntent = true,
                 savedScreenName = SettingsScreen.HOME.name,
             ),
         )
         assertEquals(
-            SettingsScreen.UPDATE,
+            SettingsScreen.STATUS,
             SettingsNavigation.initialScreen(openUpdateIntent = true, savedScreenName = null),
         )
     }
@@ -120,6 +161,35 @@ class SettingsNavigationTest {
     }
 
     @Test
+    fun liveDelayLabelMatchesTheSummary() {
+        assertEquals("オフ", SettingsNavigation.liveDelayLabel(0))
+        assertEquals("300ms", SettingsNavigation.liveDelayLabel(300))
+        assertEquals("800ms", SettingsNavigation.liveDelayLabel(800))
+        assertEquals("1秒", SettingsNavigation.liveDelayLabel(1000))
+    }
+
+    @Test
+    fun englishSummaryShowsLayoutAndPrediction() {
+        assertEquals(
+            "QWERTY ・ 予測候補オン",
+            SettingsNavigation.englishSummary(alphabetLayoutMode = 0, englishPrediction = true),
+        )
+        assertEquals(
+            "12キー ・ 予測候補オフ",
+            SettingsNavigation.englishSummary(alphabetLayoutMode = 1, englishPrediction = false),
+        )
+        assertEquals(
+            "Dvorak ・ 予測候補オン",
+            SettingsNavigation.englishSummary(alphabetLayoutMode = 2, englishPrediction = true),
+        )
+        // 範囲外は端に丸める（保存値が壊れていても落ちない）
+        assertEquals(
+            "Dvorak ・ 予測候補オン",
+            SettingsNavigation.englishSummary(alphabetLayoutMode = 9, englishPrediction = true),
+        )
+    }
+
+    @Test
     fun keyboardSummaryShowsHeightSensitivityAndTheme() {
         assertEquals(
             "高さ 大 ・ 感度 標準 ・ システム",
@@ -148,43 +218,51 @@ class SettingsNavigationTest {
     }
 
     @Test
-    fun alphabetSummaryShowsLayoutAndPrediction() {
-        assertEquals(
-            "QWERTY ・ 予測候補オン",
-            SettingsNavigation.alphabetSummary(alphabetLayoutMode = 0, englishPrediction = true),
-        )
-        assertEquals(
-            "12キー ・ 予測候補オフ",
-            SettingsNavigation.alphabetSummary(alphabetLayoutMode = 1, englishPrediction = false),
-        )
-        assertEquals(
-            "Dvorak ・ 予測候補オン",
-            SettingsNavigation.alphabetSummary(alphabetLayoutMode = 2, englishPrediction = true),
-        )
-        // 範囲外は端に丸める（保存値が壊れていても落ちない）
-        assertEquals(
-            "Dvorak ・ 予測候補オン",
-            SettingsNavigation.alphabetSummary(alphabetLayoutMode = 9, englishPrediction = true),
-        )
+    fun userDictSummaryShowsDictionarySize() {
+        assertEquals("ユーザー辞書 12 語 ・ 品詞つき", SettingsNavigation.userDictSummary(12))
+        assertEquals("ユーザー辞書 0 語 ・ 品詞つき", SettingsNavigation.userDictSummary(0))
     }
 
     @Test
-    fun dataSummaryShowsDictionarySizeAndLearnerUpdates() {
-        assertEquals(
-            "ユーザー辞書 12 語 ・ 学習 34 回",
-            SettingsNavigation.dataSummary(userDictSize = 12, learnerUpdates = 34),
+    fun playgroundSummaryMentionsBothTools() {
+        assertEquals("その場で試打 ・ チュートリアル", SettingsNavigation.playgroundSummary())
+    }
+
+    // ------------------------------------------------------------------
+    // ステータス画面（エンジンの状態）
+    // ------------------------------------------------------------------
+
+    @Test
+    fun engineStatusLabelMatchesRustNames() {
+        assertTrue(
+            SettingsNavigation.engineStatusLabel("ready").startsWith("Ready"),
         )
-        assertEquals(
-            "ユーザー辞書 0 語 ・ 学習 0 回",
-            SettingsNavigation.dataSummary(userDictSize = 0, learnerUpdates = 0),
+        assertTrue(
+            SettingsNavigation.engineStatusLabel("degraded").startsWith("Degraded"),
         )
+        assertTrue(
+            SettingsNavigation.engineStatusLabel("loading").startsWith("Loading"),
+        )
+        assertTrue(
+            SettingsNavigation.engineStatusLabel("failed").startsWith("Failed"),
+        )
+        // ネイティブ未読込（メモリ内実装）
+        assertTrue(
+            SettingsNavigation.engineStatusLabel("unavailable").startsWith("利用できません"),
+        )
+        // 未知の値でも落ちない
+        assertTrue(SettingsNavigation.engineStatusLabel("bogus").isNotEmpty())
     }
 
     @Test
-    fun aboutSummaryShowsToolsAndVersion() {
+    fun loadedModelsLabelShowsBothModels() {
         assertEquals(
-            "テスト入力 ・ チュートリアル ・ v0.2.18",
-            SettingsNavigation.aboutSummary("0.2.18"),
+            "境界モデル あり ・ 表記補正 あり",
+            SettingsNavigation.loadedModelsLabel(hasScorer = true, hasRefiner = true),
+        )
+        assertEquals(
+            "境界モデル なし ・ 表記補正 なし",
+            SettingsNavigation.loadedModelsLabel(hasScorer = false, hasRefiner = false),
         )
     }
 
@@ -193,37 +271,37 @@ class SettingsNavigationTest {
     // ------------------------------------------------------------------
 
     @Test
-    fun updateSummaryMatchesEachState() {
+    fun statusSummaryMatchesEachState() {
         val version = "0.2.18"
 
         assertEquals(
             "v0.2.18 ・ 未確認",
-            SettingsNavigation.updateSummary(
+            SettingsNavigation.statusSummary(
                 version,
                 UpdateManager.UpdateState.Idle(lastCheckedMs = 0L),
             ),
         )
         assertEquals(
             "v0.2.18 ・ 確認中…",
-            SettingsNavigation.updateSummary(version, UpdateManager.UpdateState.Checking),
+            SettingsNavigation.statusSummary(version, UpdateManager.UpdateState.Checking),
         )
         assertEquals(
             "v0.2.18 ・ 最新です",
-            SettingsNavigation.updateSummary(
+            SettingsNavigation.statusSummary(
                 version,
                 UpdateManager.UpdateState.UpToDate(currentVersion = version),
             ),
         )
         assertEquals(
             "v0.2.19 が利用可能",
-            SettingsNavigation.updateSummary(
+            SettingsNavigation.statusSummary(
                 version,
                 UpdateManager.UpdateState.Available(release),
             ),
         )
         assertEquals(
             "v0.2.18 ・ 更新確認に失敗",
-            SettingsNavigation.updateSummary(
+            SettingsNavigation.statusSummary(
                 version,
                 UpdateManager.UpdateState.Error("HTTP 403"),
             ),
