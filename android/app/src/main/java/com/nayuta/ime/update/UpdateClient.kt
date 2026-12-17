@@ -67,6 +67,7 @@ class UpdateClient {
     fun fetchLatestRelease(
         currentVersionName: String,
         currentApkSha256: String? = null,
+        includePrereleases: Boolean = com.nayuta.ime.NayutaSettings.includePrereleasesEnabled,
     ): ReleaseInfo? {
         val conn = openConnection(RELEASES_API_URL)
         try {
@@ -83,7 +84,7 @@ class UpdateClient {
                 throw UpdateException(message)
             }
             val body = conn.inputStream.use { readLimited(it, MAX_RELEASE_JSON_BYTES) }
-            return evaluate(body, currentVersionName, currentApkSha256)
+            return evaluate(body, currentVersionName, currentApkSha256, includePrereleases)
         } catch (e: UpdateException) {
             throw e
         } catch (e: Exception) {
@@ -103,6 +104,7 @@ class UpdateClient {
         releasesJson: String,
         currentVersionName: String,
         currentApkSha256: String? = null,
+        includePrereleases: Boolean = com.nayuta.ime.NayutaSettings.includePrereleasesEnabled,
     ): ReleaseInfo? {
         val handle = NayutaRustBridge.handle()
         val json = if (handle == NayutaRustBridge.INVALID_HANDLE) {
@@ -112,7 +114,7 @@ class UpdateClient {
                 releasesJson,
                 currentVersionName,
                 currentApkSha256,
-                INCLUDE_PRERELEASES,
+                includePrereleases,
             )
         }
         val result = MiniJson.parseObject(json)

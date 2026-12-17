@@ -221,12 +221,17 @@ internal class FakeRustBridge(
         }
     }
 
+    var lastIncludePrereleases: Boolean? = null
+
     override fun evaluateReleaseUpdateJson(
         releasesJson: String,
         currentVersion: String,
         currentApkSha256: String?,
         includePrereleases: Boolean,
-    ): String = releaseEvaluationJson
+    ): String {
+        lastIncludePrereleases = includePrereleases
+        return releaseEvaluationJson
+    }
 
     override fun shouldCheckUpdates(lastCheckedMs: Long, nowMs: Long): Boolean = shouldCheck
 

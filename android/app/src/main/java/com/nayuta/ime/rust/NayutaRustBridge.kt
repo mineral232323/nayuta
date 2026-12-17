@@ -1036,8 +1036,34 @@ object NayutaRustBridge {
 
     /** ランタイムを作る。アセットは開けなければ「無い」として `fd = -1` を渡す。 */
     private fun createRuntime(context: Context): Long {
-        val assets = context.assets
+        val currentBackend = backend()
         val filesDir = context.filesDir
+        val dataDir = filesDir.absolutePath
+        val configPath = File(filesDir, CONFIG_FILE_NAME).absolutePath
+        val assetsDir = File(filesDir, "assets").absolutePath
+        // JVM / Robolectric など非ネイティブバックエンドは fd やバイト列を読まないため、
+        // 巨大アセットの openFd によるヒープ圧迫を避ける。
+        if (currentBackend !== NativeBackend) {
+            return currentBackend.createRuntime(
+                dataDir = dataDir,
+                configPath = configPath,
+                assetsDir = assetsDir,
+                ortLibPath = null,
+                bundleFd = -1,
+                bundleOffset = 0L,
+                bundleLength = 0L,
+                boundaryFd = -1,
+                boundaryOffset = 0L,
+                boundaryLength = 0L,
+                refinerFd = -1,
+                refinerOffset = 0L,
+                refinerLength = 0L,
+                unigramBytes = null,
+                englishBytes = null,
+            )
+        }
+
+        val assets = context.assets
         val bundle = BUNDLE_ASSETS.firstNotNullOfOrNull { openFdOrNull(assets, it) }
         val unigram = readAssetBytes(assets, UNIGRAM_ASSET)
         val english = readAssetBytes(assets, ENGLISH_ASSET)
@@ -1048,10 +1074,10 @@ object NayutaRustBridge {
         return useFd(bundle) { b ->
             useFd(openFdOrNull(assets, BOUNDARY_ASSET)) { boundary ->
                 useFd(openFdOrNull(assets, REFINER_ASSET)) { refiner ->
-                    backend().createRuntime(
-                        dataDir = filesDir.absolutePath,
-                        configPath = File(filesDir, CONFIG_FILE_NAME).absolutePath,
-                        assetsDir = File(filesDir, "assets").absolutePath,
+                    currentBackend.createRuntime(
+                        dataDir = dataDir,
+                        configPath = configPath,
+                        assetsDir = assetsDir,
                         ortLibPath = ortLib,
                         bundleFd = b.fdOrUnused,
                         bundleOffset = b.offsetOrZero,

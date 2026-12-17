@@ -187,4 +187,16 @@ class UpdateClientTest {
         assertEquals("v0.3.5", NayutaSettings.lastNotifiedTag)
         assertFalse(UpdateNotifier.notifyIfNeeded(context, release))
     }
+
+    @Test
+    fun `include_prereleases の設定値が判定コアへ渡る`() {
+        bridge.releaseEvaluationJson = """{"available":false,"tag_name":""}"""
+        NayutaSettings.includePrereleasesEnabled = false
+        UpdateClient().evaluate("[]", "0.3.4")
+        assertEquals(false, bridge.lastIncludePrereleases)
+
+        NayutaSettings.includePrereleasesEnabled = true
+        UpdateClient().evaluate("[]", "0.3.4")
+        assertEquals(true, bridge.lastIncludePrereleases)
+    }
 }
