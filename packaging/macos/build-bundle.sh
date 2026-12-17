@@ -106,9 +106,11 @@ if [ "$SKIP_BUILD" = 0 ]; then
       --manifest-path apps/nayuta-settings/Cargo.toml
   fi
 
+  # nayuta-client-ffi は staticlib/cdylib の両方を同じ target ディレクトリへ出すため、
+  # `-L... -lnayuta_client_ffi` だと macOS の ld64 が .dylib を優先してしまう。.a を直接渡す。
   log "building the Swift IMKit frontend"
   swift build --package-path "$SWIFT_PACKAGE" -c release --arch arm64 \
-    -Xlinker -L"$RELEASE_DIR" -Xlinker -lnayuta_client_ffi
+    -Xlinker "$RELEASE_DIR/libnayuta_client_ffi.a"
 fi
 
 [ -f "$RELEASE_DIR/nayuta-daemon" ] || die "missing $RELEASE_DIR/nayuta-daemon"
@@ -118,7 +120,7 @@ fi
 
 # SwiftPM は --arch 付きだと .build/<triple>/release に吐くので、パスは推測せずに問い合わせる。
 SWIFT_BIN_DIR="$(swift build --package-path "$SWIFT_PACKAGE" -c release --arch arm64 \
-  -Xlinker -L"$RELEASE_DIR" -Xlinker -lnayuta_client_ffi --show-bin-path)"
+  -Xlinker "$RELEASE_DIR/libnayuta_client_ffi.a" --show-bin-path)"
 # 実行ファイル名は Package.swift の executable product 名 (`NayutaIM`) になる。バンドル内では
 # Info.plist の CFBundleExecutable (`Nayuta`) に合わせてリネームして配置する (§2.3)。
 # 名前がずれると IMKit が実行ファイルを見つけられず、入力ソースが無言で起動しない。

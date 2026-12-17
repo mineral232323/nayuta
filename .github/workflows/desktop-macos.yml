@@ -91,11 +91,11 @@ jobs:
       - name: Swift unit tests (NayutaCore)
         # 静的ライブラリの位置は絶対パスで渡す (SwiftPM はパッケージディレクトリを cwd にして
         # リンカを起動するため、リポジトリルートからの相対パスでは届かない)。
+        # `-L... -l...` だと同ディレクトリの .dylib を ld64 が優先するため .a を直接指定する。
         run: >
           swift test
           --package-path frontends/macos
-          -Xlinker -L"$PWD/target/aarch64-apple-darwin/release"
-          -Xlinker -lnayuta_client_ffi
+          -Xlinker "$PWD/target/aarch64-apple-darwin/release/libnayuta_client_ffi.a"
 
       - name: Set up Python
         uses: actions/setup-python@v5

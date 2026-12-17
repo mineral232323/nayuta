@@ -387,7 +387,7 @@ NAYUTA_LOG=debug "$HOME/Library/Input Methods/Nayuta.app/Contents/MacOS/nayuta-d
    cargo clippy --workspace --exclude nayuta-ibus --exclude nayuta-tsf --all-targets -- -D warnings
    cargo build --release --target aarch64-apple-darwin -p nayuta-client-ffi
    swift test --package-path frontends/macos \
-     -Xlinker -L"$PWD/target/aarch64-apple-darwin/release" -Xlinker -lnayuta_client_ffi
+     -Xlinker "$PWD/target/aarch64-apple-darwin/release/libnayuta_client_ffi.a"
    bash packaging/macos/build-bundle.sh
    ```
 3. 実機で再検証（該当チェックリスト項目を再実行）。
