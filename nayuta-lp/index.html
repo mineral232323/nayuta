@@ -129,8 +129,10 @@ document.documentElement.dataset.os=os;})();
   #features .panel { --p-h: 312px; }
   @media (max-width: 639px) { #features .panel { --p-h: 196px; } }
   #features .panel > .frame__img { object-position: 50% 42%; }
+  /* 「文節を選び直す」の絵は、変換された語（日本）が写る上端から見せる。キーの列だけでは何の話か伝わらない */
+  #features .wrap > .grid > .card:first-child .panel > .frame__img { object-position: 50% 4%; }
 
-  /* the context card in the engine section: two readings, two answers (the frame is the card) */
+  /* the card in the engine section: the copy's stage list (前段 / Stage 1 / Stage 2), the frame is the card */
   #engine .frame--split { padding: 0; border: 0; background: none; }
   @media (min-width: 1024px) { #engine .frame--split { min-height: 420px; } }
   @media (max-width: 1023px) { #engine .frame--split { min-height: 360px; margin-top: var(--s-6); } }
@@ -147,12 +149,15 @@ document.documentElement.dataset.os=os;})();
   main :is(p, li, dd, dt) { overflow-wrap: anywhere; }
   /* the engine section carries the client's own numbers: one screen at 1440 */
   @media (min-width: 1024px) { #engine .frame--split { min-height: 380px; } #engine .rows > li { padding-block: var(--s-3); } }
-  /* on a phone it keeps one screen too: three numbers and the stage card stay, the rest rests */
+  /* on a phone the section keeps its height by shortening the reading rows and stacking the card's
+     name over its cost (--out shrinks), never by dropping a number or the card's foot: those are the
+     copy's, not the layout's. Kept under 1.5 screens so one phone screen still holds one section. */
   @media (max-width: 639px) {
-    #engine .rows > li:nth-child(n+4) { display: none; }
-    #engine .frame--split { min-height: 0; margin-top: var(--s-5); }
-    #engine .ctx__foot { display: none; }
-    #engine .ctx__row { padding: var(--s-4) 0; }
+    #engine .frame--split { min-height: 0; margin-top: var(--s-4); }
+    #engine .rows > li { padding-block: var(--s-2); }
+    #engine .ctx__row { display: grid; gap: 2px; padding: var(--s-2) 0; }
+    #engine .ctx__out { margin-left: 0; font-size: 24px; }
+    #engine .ctx__foot { margin-top: var(--s-3); }
   }
   /* the versions this page runs on, under the two columns */
   .spec-band { display: grid; grid-template-columns: repeat(3, 1fr); gap: var(--s-6); margin: var(--s-10) 0 0; }
@@ -188,9 +193,19 @@ document.documentElement.dataset.os=os;})();
   .rel__file { margin-left: auto; font: 400 13px/1 var(--font-mono); color: var(--u-muted); }
   .rel__soon { color: var(--u-muted); padding-left: 30px; }
   .rel__foot { margin: 0; padding: var(--s-3) var(--s-5); font: 400 13px/1.4 var(--font-text); color: var(--u-muted); }
+  /* the mega menu's preview card: a candidate list and, under it, the live-conversion delay the
+     card's heading names (「設定は 500ms から」), so the picture says what the caption says */
+  .nav .menu-card .panel { --p-h: 232px; }
+  .nav .menu-card .panel > .stage { padding: var(--s-3); }
+  .nav .menu-card .pc { width: 100%; box-sizing: border-box; }
   /* the settings fragment on a light panel, like every other panel on the page */
   #features .panel--ui { background: #f2f5fa; border-color: color-mix(in oklab, #0d1219 12%, transparent); }
   #features .panel--ui .stage { --fx-bg: #f2f5fa; --fx-surface: #e6eaf1; --fx-ink: #0d1219; --fx-muted: #4a5464; --fx-accent: #2b74c4; --fx-accent-ink: #ffffff; --action: #2b74c4; }
+  /* the one row of the settings panel that is a choice, not a switch: the key height the copy names */
+  #features .ui-tg--pick { cursor: default; }
+  #features .ui-tg--pick .tg-pick { display: inline-flex; align-items: center; gap: 6px; flex: none;
+    font: 400 13px/1 var(--font-text); color: var(--u-muted); }
+  #features .ui-tg--pick .tg-pick svg { width: 12px; height: 12px; }
   /* the install command */
   .cmd { margin: 0; padding: var(--s-5) var(--s-5); border: 1px solid var(--line); border-radius: var(--r-md); background: var(--surface);
     font: 400 13px/1.8 var(--font-mono); color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -222,7 +237,7 @@ document.documentElement.dataset.os=os;})();
             <div class="menu-col span-3">
               <p class="t-label">変換</p>
               <a href="#convert">文脈で候補を選ぶ<span>意味ベクトルと ModernBERT で再評価</span></a>
-              <a href="#features">よく使う語を残す<span>ユーザー辞書へ端末内で登録</span></a>
+              <a href="#privacy">よく使う語を残す<span>ユーザー辞書へ端末内で登録</span></a>
 
             </div>
             <div class="menu-col span-3">
@@ -238,6 +253,10 @@ document.documentElement.dataset.os=os;})();
                   <span style="background:#dbe8f6;border-radius:6px;padding:6px 8px;font-size:16px">橋</span>
                   <span style="padding:6px 8px;font-size:16px">箸</span>
                   <span style="padding:6px 8px;font-size:16px">端</span>
+                  <span style="display:flex;align-items:center;gap:8px;margin-top:2px;padding-top:8px;border-top:1px solid #d3d9e4;color:#566072">
+                    <span style="flex:1">ライブ変換</span>
+                    <span style="font-family:var(--font-mono);color:#0d1219">500 ms</span>
+                  </span>
                 </div></div>
               </div>
               <span class="t-card">設定は 500ms から</span>
@@ -320,7 +339,7 @@ document.documentElement.dataset.os=os;})();
             <p>よやくは 前の日までに。</p>
             <p>あとで したがきを なおします。</p>
           </div>
-          <div class="note__bar"><b>Nayuta</b><span>かな</span><span>オフライン</span></div>
+          <div class="note__bar"><b>Nayuta</b><span>オフライン</span></div>
         </div>
       </div>
     </div>
@@ -364,6 +383,10 @@ document.documentElement.dataset.os=os;})();
                 <div class="ui-meta" data-tg-count>3 / 5 オン</div>
               </div>
               <ul class="ui-toggles__list">
+                <li class="ui-tg ui-tg--pick">
+                  <span class="ui-tg__text"><span class="ui-tg__label">キーの高さ</span></span>
+                  <span class="tg-pick">大<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M3 4.5l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+                </li>
                 <li class="ui-tg">
                   <span class="ui-tg__text"><span class="ui-tg__label">ライブ変換</span><span class="ui-tg__sub">入力が止まって 500ms で変換する</span></span>
                   <button class="ui-switch is-on" type="button" role="switch" aria-checked="true" aria-label="ライブ変換"><i></i></button>
@@ -392,8 +415,8 @@ document.documentElement.dataset.os=os;})();
     </div>
   </section>
 
-  <!-- 4. HOW THE CONVERSION WORKS: the head on its own line, then the two facts and the card that shows
-       the same reading resolving two ways. -->
+  <!-- 4. HOW THE CONVERSION WORKS: the head and the copy's five measurements on the left, the card that
+       names each stage and its cost on the right. -->
   <section class="section" id="engine" aria-labelledby="engine-h">
     <div class="wrap">
       <div class="grid grid--top">
@@ -560,7 +583,7 @@ document.documentElement.dataset.os=os;})();
         </div>
         <div class="span-2 footer__col"><h3>変換</h3><ul><li><a href="#convert">候補を選ぶ</a></li><li><a href="#engine">2 段構成のしくみ</a></li></ul></div>
         <div class="span-2 footer__col"><h3>入力</h3><ul><li><a href="#features">四つの機能</a></li><li><a href="#privacy">オフライン動作と権限</a></li></ul></div>
-        <div class="span-2 footer__col"><h3>対応</h3><ul><li><a href="#download">対応環境と入れ方</a></li><li><a href="#contact">お問い合わせ</a></li></ul></div>
+        <div class="span-2 footer__col"><h3>対応</h3><ul><li><a href="#download">対応環境と入れ方</a></li><li><a href="https://github.com/mineral232323/nayuta/issues">お問い合わせ</a></li></ul></div>
         <div class="span-2 footer__col"><h3>プロジェクト</h3><ul><li><a href="https://github.com/mineral232323/nayuta">リポジトリ</a></li><li><a href="https://github.com/mineral232323/nayuta/releases">リリース</a></li><li><a href="https://github.com/mineral232323/nayuta/blob/master/docs/v2-hybrid-integration.md">統合メモ</a></li></ul></div>
 
       </div>

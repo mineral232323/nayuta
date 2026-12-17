@@ -18,5 +18,10 @@
   "check": "split-pair",
   "target": "section#engine > div.wrap > div.grid.grid--top",
   "reason": "the left column is a list of two facts, the right one is a card whose own padding starts its text a little below the row line; both boxes start on the row top"
+ },
+ {
+  "check": "copy-headline",
+  "target": "h1#hero-h",
+  "reason": "クライアントの h1 は「日本語入力のための、新しい変換エンジン。」で、何を売るかは言っている。略語 IME を入れないのは本人の文面なので、こちらでは書き換えない"
  }
 ]

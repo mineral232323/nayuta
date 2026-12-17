@@ -30,5 +30,7 @@ dist-ssr
 .taste-skill/*.json
 !.taste-skill/waivers.json
 shots
+# ただしページが読み込むアプリの画面写真は配布物の一部（スキルの撮影画像だけを残さない）
+!public/assets/shots/
 
 # 生成物。index.html / privacy.html / terms.html は中身をレビューできるよう追跡する（dist は追わない）

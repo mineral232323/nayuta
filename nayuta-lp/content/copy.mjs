@@ -16,6 +16,7 @@ const version = "0.3.4";
 const toggles = [
   { label: "ライブ変換", sub: "入力が止まって 500ms で変換する", on: true },
   { label: "カタカナ語を英単語に変換", sub: "候補に英単語を混ぜる", on: false },
+  // 英字カードの QWERTY 画面には数字行が出ている。見本のスイッチも同じ状態にしておく
   { label: "英字の上に数字行を出す", sub: "QWERTY のとき", on: true },
   { label: "振動フィードバック", sub: "キーを押したとき", on: true },
   { label: "フリックのヒント", sub: "キーの上に小さい文字を出す", on: false },
@@ -75,9 +76,10 @@ export const copy = {
         href: "#convert",
       },
       {
+        // ユーザー辞書の話は「端末内」の節（privacy.notes）にある
         title: "よく使う語を残す",
         sub: "ユーザー辞書へ端末内で登録",
-        href: "#features",
+        href: "#privacy",
       },
     ],
     engineLabel: "しくみ",
@@ -98,6 +100,9 @@ export const copy = {
       words: ["橋", "箸", "端"],
       title: "設定は 500ms から",
       sub: "ライブ変換の待ち時間を選べます",
+      // 見本のパネルに出す「設定」の 1 行（見出しの 500ms を絵でも示す）
+      delayLabel: toggles[0].label,
+      delay: "500 ms",
     },
     features: "機能",
     engine: "しくみ",
@@ -174,6 +179,8 @@ export const copy = {
         text: "キーの高さ、フリックのヒント、振動、ライブ変換の待ち時間。",
         toggles: {
           title: "キーボードと変換",
+          // 本文が名指しする「キーの高さ」は、切替ではなく選択の 1 行（アプリの設定画面と同じ並び）
+          height: { label: "キーの高さ", value: "大" },
           count: `${toggles.filter((t) => t.on).length} / ${toggles.length} オン`,
           rows: toggles,
         },
@@ -361,7 +368,11 @@ export const copy = {
         title: "対応",
         links: [
           { label: "対応環境と入れ方", href: "#download" },
-          { label: "お問い合わせ", href: "#contact" },
+          {
+            // フッターに窓口は無いので、質問はリポジトリの Issues へ送る
+            label: "お問い合わせ",
+            href: "https://github.com/mineral232323/nayuta/issues",
+          },
         ],
       },
       {
