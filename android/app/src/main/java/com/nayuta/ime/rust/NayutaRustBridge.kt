@@ -14,7 +14,7 @@ import java.io.File
  * Kotlin 側に残るのは「JNI の宣言」「アセットの fd 渡し」「旧データの一度きりの
  * マイグレーション」だけ。
  *
- * ## 36 本の JNI エントリポイント
+ * ## 38 本の JNI エントリポイント
  *
  * [RustBridgeBackend] が全 API の契約で、[NativeBackend] が下の `@JvmStatic external fun`
  * をそのまま呼ぶ。ホスト JVM / Robolectric では `System.loadLibrary("nayuta_android")` が
@@ -105,6 +105,17 @@ object NayutaRustBridge {
         fun resetSessionJson(handle: Long, sessionId: Long): String
 
         fun setInputModeJson(handle: Long, sessionId: Long, modeJson: String): String
+
+        /** セッション内部状態のデバッグスナップショット（[SessionSnapshot] の JSON）。 */
+        fun sessionSnapshotJson(handle: Long, sessionId: Long): String
+
+        /**
+         * かな 1 文字を `kind` で変換する（`"cycle"` / `"small"` / `"dakuten"` / `"handakuten"`）。
+         *
+         * セッションを通さず確定済みテキストを書き換えるときだけ使う純粋関数。
+         * 変換できない（変化しない）場合は空文字列が返る。
+         */
+        fun transformKanaChar(ch: String, kind: String): String
 
         // ---- 変換 ----
         fun convertJson(handle: Long, reading: String, leftContext: String, rightContext: String): String
@@ -231,6 +242,12 @@ object NayutaRustBridge {
 
     @JvmStatic
     external fun nativeSetInputModeJson(handle: Long, sessionId: Long, modeJson: String): String
+
+    @JvmStatic
+    external fun nativeSessionSnapshotJson(handle: Long, sessionId: Long): String
+
+    @JvmStatic
+    external fun nativeTransformKanaChar(ch: String, kind: String): String
 
     @JvmStatic
     external fun nativeConvertJson(
@@ -447,6 +464,409 @@ object NayutaRustBridge {
     }
 
     // ==================================================================
+    // セッション（Phase 4: 状態機械は Rust の `nayuta-session` が唯一の実装）
+    // ==================================================================
+
+    /** 未確定テキスト 1 区間の見た目（Rust の `PreeditStyle`）。 */
+    enum class PreeditStyle {
+        /** 装飾なし。 */
+        PLAIN,
+
+        /** 通常の下線。 */
+        UNDERLINE,
+
+        /** 注目文節（ハイライト + 下線）。 */
+        SELECTED,
+
+        /** 誤変換の可能性がある文節（薄いハイライト）。 */
+        AMBIGUOUS,
+    }
+
+    /** 未確定テキストの 1 区間。 */
+    data class PreeditSpan(val text: String, val style: PreeditStyle = PreeditStyle.UNDERLINE)
+
+    /** 候補 1 件。 */
+    data class CandidateItem(val surface: String, val annotation: String? = null)
+
+    /** 候補ウィンドウの中身（`CandidateList`）。 */
+    data class CandidateList(
+        val items: List<CandidateItem> = emptyList(),
+        val cursor: Int = 0,
+        val pageSize: Int = 9,
+    ) {
+        /** 表記だけの並び。 */
+        val surfaces: List<String> get() = items.map { it.surface }
+    }
+
+    /** セッションがキーを日本語入力として扱うか（Rust の `InputMode`）。 */
+    enum class InputMode {
+        /** かな入力（キーを未確定読みにする）。 */
+        HIRAGANA,
+
+        /** 英数入力（キーをすべてアプリへ素通しする）。 */
+        ALPHANUMERIC,
+        ;
+
+        /** 日本語入力中か。 */
+        val isComposing: Boolean get() = this == HIRAGANA
+
+        /** 切り替え先。 */
+        fun toggled(): InputMode = if (this == HIRAGANA) ALPHANUMERIC else HIRAGANA
+
+        /** JSON に書く値（`nayuta-proto` の `snake_case` 表現）。 */
+        val json: String get() = if (this == HIRAGANA) "hiragana" else "alphanumeric"
+    }
+
+    /** セッションの状態（Rust の `SessionState`）。 */
+    enum class SessionState {
+        /** 何も入力していない。 */
+        IDLE,
+
+        /** 読み（かな）を入力中。 */
+        COMPOSING,
+
+        /** Shift + 英字による一時的な英字入力中。 */
+        LATIN_COMPOSING,
+
+        /** ライブ変換の結果を表示中（候補ウィンドウなし）。 */
+        LIVE_CONVERTED,
+
+        /** 文節ごとの変換中（候補ウィンドウあり）。 */
+        SEGMENT_CONVERTING,
+    }
+
+    /** 確定済み 1 文字の変換種別（`nativeTransformKanaChar` の `kind`）。 */
+    enum class KanaTransform(val kind: String) {
+        /** 小文字 → 濁点 → 半濁点 → 元 と巡回する。 */
+        CYCLE("cycle"),
+
+        /** 小書きにする。 */
+        SMALL("small"),
+
+        /** 濁点を付ける。 */
+        DAKUTEN("dakuten"),
+
+        /** 半濁点を付ける。 */
+        HANDAKUTEN("handakuten"),
+    }
+
+    /**
+     * 1 アクション分の描画指示（Rust の `UiUpdate`）。
+     *
+     * フロントはこれだけを見て `InputConnection` / 候補バー / タイマーを更新する。
+     */
+    data class UiUpdate(
+        val handled: Boolean = false,
+        val commitText: String? = null,
+        val preedit: List<PreeditSpan> = emptyList(),
+        val preeditCursor: Int? = null,
+        val auxText: String? = null,
+        val candidates: CandidateList? = null,
+        val liveConvertAfterMs: Int? = null,
+        val mode: InputMode? = null,
+    ) {
+        /** 未確定テキストを連結したもの。 */
+        val preeditText: String get() = preedit.joinToString("") { it.text }
+    }
+
+    /**
+     * セッション内部状態のデバッグスナップショット（`nativeSessionSnapshotJson`）。
+     *
+     * デバッグブリッジ（`docs/debug-bridge.md`）とテストが参照する。
+     */
+    data class SessionSnapshot(
+        val state: SessionState = SessionState.IDLE,
+        val reading: String = "",
+        val cursor: Int = 0,
+        val mode: InputMode = InputMode.HIRAGANA,
+        val livePreview: String? = null,
+        val segmentBounds: List<Pair<Int, Int>> = emptyList(),
+        val segmentSurfaces: List<String> = emptyList(),
+        val segmentCandidates: List<List<String>> = emptyList(),
+        val segmentSelected: List<Int> = emptyList(),
+        val segmentTouched: List<Boolean> = emptyList(),
+        val segmentAmbiguous: List<Boolean> = emptyList(),
+        val segmentAmbiguityScores: List<Float> = emptyList(),
+        val focusedSegment: Int = 0,
+        val ambiguousFocus: Boolean = true,
+    ) {
+        /** 未確定入力を持っているか（`Idle` 以外）。 */
+        val isComposing: Boolean get() = state != SessionState.IDLE
+
+        /** 文節ごとの変換中か。 */
+        val isSegmentConverting: Boolean get() = state == SessionState.SEGMENT_CONVERTING
+
+        /** ライブ変換のプレビュー中か。 */
+        val isLiveConverted: Boolean get() = state == SessionState.LIVE_CONVERTED
+
+        /** 注目文節の候補（無ければ空）。 */
+        val focusedCandidates: List<String>
+            get() = segmentCandidates.getOrNull(focusedSegment).orEmpty()
+
+        /** 注目文節の選択中候補インデックス。 */
+        val focusedSelected: Int get() = segmentSelected.getOrNull(focusedSegment) ?: 0
+    }
+
+    // ---- セッションのライフサイクル（すべてワーカースレッドから呼ぶ） ----
+
+    /** セッションを 1 本作る（失敗は [INVALID_HANDLE]）。 */
+    fun createSession(handle: Long = runtimeHandle): Long = backend().createSession(handle)
+
+    /** セッションを破棄する。 */
+    fun destroySession(sessionId: Long, handle: Long = runtimeHandle) {
+        if (sessionId == INVALID_HANDLE) return
+        backend().destroySession(handle, sessionId)
+    }
+
+    /** 論理アクションを 1 つ流し、描画指示を受け取る。 */
+    fun processAction(
+        sessionId: Long,
+        actionJson: String,
+        leftContext: String? = null,
+        rightContext: String? = null,
+        handle: Long = runtimeHandle,
+    ): UiUpdate = parseUiUpdate(
+        backend().processActionJson(handle, sessionId, actionJson, leftContext, rightContext),
+    )
+
+    /** ライブ変換タイマー発火時の更新。 */
+    fun triggerLiveConvert(
+        sessionId: Long,
+        leftContext: String? = null,
+        rightContext: String? = null,
+        handle: Long = runtimeHandle,
+    ): UiUpdate = parseUiUpdate(
+        backend().triggerLiveConvertJson(handle, sessionId, leftContext, rightContext),
+    )
+
+    /** フォーカスを外したときの更新（未確定を確定する）。 */
+    fun focusOut(sessionId: Long, handle: Long = runtimeHandle): UiUpdate =
+        parseUiUpdate(backend().focusOutJson(handle, sessionId))
+
+    /** セッションを初期状態へ戻す。 */
+    fun resetSession(sessionId: Long, handle: Long = runtimeHandle): UiUpdate =
+        parseUiUpdate(backend().resetSessionJson(handle, sessionId))
+
+    /** 入力モードを切り替える（未確定は確定される）。 */
+    fun setInputMode(
+        sessionId: Long,
+        mode: InputMode,
+        handle: Long = runtimeHandle,
+    ): UiUpdate = parseUiUpdate(backend().setInputModeJson(handle, sessionId, mode.json))
+
+    /** セッション内部状態を読む（デバッグ・テスト用）。 */
+    fun sessionSnapshot(sessionId: Long, handle: Long = runtimeHandle): SessionSnapshot =
+        parseSessionSnapshot(backend().sessionSnapshotJson(handle, sessionId))
+
+    /** 確定済み 1 文字を [kind] で変換する（変化しなければ空文字列）。 */
+    fun transformKanaChar(ch: String, kind: KanaTransform): String =
+        backend().transformKanaChar(ch, kind.kind)
+
+    // ---- JSON のパース ----
+
+    /** `UiUpdate` の JSON を読む（壊れていても安全側の既定値になる）。 */
+    fun parseUiUpdate(json: String): UiUpdate {
+        val obj = MiniJson.parseObject(json)
+        return UiUpdate(
+            handled = MiniJson.bool(obj["handled"]) ?: false,
+            commitText = MiniJson.string(obj["commit_text"]),
+            preedit = parsePreedit(obj["preedit"]),
+            preeditCursor = MiniJson.int(obj["preedit_cursor"]),
+            auxText = MiniJson.string(obj["aux_text"]),
+            candidates = parseCandidateList(obj["candidates"]),
+            liveConvertAfterMs = MiniJson.int(obj["live_convert_after_ms"]),
+            mode = when (MiniJson.string(obj["mode"])) {
+                "hiragana" -> InputMode.HIRAGANA
+                "alphanumeric" -> InputMode.ALPHANUMERIC
+                else -> null
+            },
+        )
+    }
+
+    /** `SessionDebugSnapshot` の JSON を読む。 */
+    fun parseSessionSnapshot(json: String): SessionSnapshot {
+        val obj = MiniJson.parseObject(json)
+        return SessionSnapshot(
+            state = when (MiniJson.string(obj["state"])) {
+                "Composing" -> SessionState.COMPOSING
+                "LatinComposing" -> SessionState.LATIN_COMPOSING
+                "LiveConverted" -> SessionState.LIVE_CONVERTED
+                "SegmentConverting" -> SessionState.SEGMENT_CONVERTING
+                else -> SessionState.IDLE
+            },
+            reading = MiniJson.string(obj["reading"]).orEmpty(),
+            cursor = MiniJson.int(obj["cursor"]) ?: 0,
+            mode = when (MiniJson.string(obj["mode"])) {
+                "alphanumeric" -> InputMode.ALPHANUMERIC
+                else -> InputMode.HIRAGANA
+            },
+            livePreview = MiniJson.string(obj["live_preview"]),
+            segmentBounds = MiniJson.asArray(obj["segment_bounds"]).mapNotNull { raw ->
+                val pair = MiniJson.asArray(raw)
+                val start = MiniJson.int(pair.getOrNull(0)) ?: return@mapNotNull null
+                val end = MiniJson.int(pair.getOrNull(1)) ?: return@mapNotNull null
+                start to end
+            },
+            segmentSurfaces = strings(obj["segment_surfaces"]),
+            segmentCandidates = MiniJson.asArray(obj["segment_candidates"]).map { strings(it) },
+            segmentSelected = MiniJson.asArray(obj["segment_selected"]).map {
+                MiniJson.int(it) ?: 0
+            },
+            segmentTouched = MiniJson.asArray(obj["segment_touched"]).map {
+                MiniJson.bool(it) ?: false
+            },
+            segmentAmbiguous = MiniJson.asArray(obj["segment_ambiguous"]).map {
+                MiniJson.bool(it) ?: false
+            },
+            // f32 の `-Infinity` は serde_json が `null` にするので既定値へ落とす
+            segmentAmbiguityScores = MiniJson.asArray(obj["segment_ambiguity_scores"]).map {
+                MiniJson.double(it)?.toFloat() ?: Float.NEGATIVE_INFINITY
+            },
+            focusedSegment = MiniJson.int(obj["focused_segment"]) ?: 0,
+            ambiguousFocus = MiniJson.bool(obj["ambiguous_focus"]) ?: true,
+        )
+    }
+
+    private fun parsePreedit(value: Any?): List<PreeditSpan> =
+        MiniJson.asArray(value).mapNotNull { raw ->
+            val span = MiniJson.asObject(raw)
+            val text = MiniJson.string(span["text"]) ?: return@mapNotNull null
+            PreeditSpan(
+                text = text,
+                style = when (MiniJson.string(span["style"])) {
+                    "Plain" -> PreeditStyle.PLAIN
+                    "Selected" -> PreeditStyle.SELECTED
+                    "Ambiguous" -> PreeditStyle.AMBIGUOUS
+                    else -> PreeditStyle.UNDERLINE
+                },
+            )
+        }
+
+    private fun parseCandidateList(value: Any?): CandidateList? {
+        if (value !is Map<*, *>) return null
+        val obj = MiniJson.asObject(value)
+        val items = MiniJson.asArray(obj["items"]).mapNotNull { raw ->
+            val item = MiniJson.asObject(raw)
+            val surface = MiniJson.string(item["surface"]) ?: return@mapNotNull null
+            CandidateItem(surface, MiniJson.string(item["annotation"]))
+        }
+        return CandidateList(
+            items = items,
+            cursor = MiniJson.int(obj["cursor"]) ?: 0,
+            pageSize = MiniJson.int(obj["page_size"]) ?: 9,
+        )
+    }
+
+    private fun strings(value: Any?): List<String> =
+        MiniJson.asArray(value).mapNotNull { MiniJson.string(it) }
+
+    /**
+     * `InputAction` の JSON 生成。
+     *
+     * `nayuta-proto` の serde 既定表現（外部タグ）に合わせる。データ無しの
+     * バリアントは文字列（`"Commit"`）、データ付きは
+     * `{"InsertKana":"か"}` / `{"SelectCandidate":0}` の形になる。
+     */
+    object InputActions {
+
+        private fun unit(name: String): String = MiniJson.write(name)
+
+        private fun variant(name: String, value: Any?): String =
+            MiniJson.write(mapOf(name to value))
+
+        private fun modifiers(
+            shift: Boolean,
+            ctrl: Boolean,
+            alt: Boolean,
+            superKey: Boolean,
+        ): Map<String, Any?> = mapOf(
+            "shift" to shift,
+            "ctrl" to ctrl,
+            "alt" to alt,
+            "super_key" to superKey,
+        )
+
+        /** 物理キー（修飾なし）。 */
+        fun key(
+            code: String,
+            shift: Boolean = false,
+            ctrl: Boolean = false,
+            alt: Boolean = false,
+            superKey: Boolean = false,
+        ): String = variant(
+            "Key",
+            mapOf(
+                "code" to code,
+                "modifiers" to modifiers(shift, ctrl, alt, superKey),
+            ),
+        )
+
+        /** 文字キー（`KeyCode::Char`）。 */
+        fun keyChar(
+            ch: Char,
+            shift: Boolean = false,
+            ctrl: Boolean = false,
+            alt: Boolean = false,
+            superKey: Boolean = false,
+        ): String = variant(
+            "Key",
+            mapOf(
+                "code" to mapOf("Char" to ch.toString()),
+                "modifiers" to modifiers(shift, ctrl, alt, superKey),
+            ),
+        )
+
+        /** かな直接挿入。 */
+        fun insertKana(text: String): String = variant("InsertKana", text)
+
+        /** 「゛゜小」の巡回変換。 */
+        val cycleKanaMark: String get() = unit("CycleKanaMark")
+
+        /** カーソル直前 1 文字の強制小書き。 */
+        val applySmall: String get() = unit("ApplySmall")
+
+        /** 読みの中のカーソル移動（文字単位）。 */
+        fun moveComposingCursor(delta: Int): String = variant("MoveComposingCursor", delta)
+
+        /** 未確定テキストのタップ位置から文節を選ぶ。 */
+        fun selectSegmentAtSurfaceOffset(
+            offset: Int,
+            includeTrailingEnd: Boolean = true,
+        ): String = variant(
+            "SelectSegmentAtSurfaceOffset",
+            mapOf(
+                "offset" to offset,
+                "include_trailing_end" to includeTrailingEnd,
+            ),
+        )
+
+        /** 変換開始 / 次候補。 */
+        val convert: String get() = unit("Convert")
+
+        /** 注目文節の区切り伸縮。 */
+        fun resizeSegment(delta: Int): String = variant("ResizeSegment", delta)
+
+        /** 注目文節の移動。 */
+        fun focusSegment(delta: Int): String = variant("FocusSegment", delta)
+
+        /** 候補インデックス指定の選択。 */
+        fun selectCandidate(index: Int): String = variant("SelectCandidate", index)
+
+        /** 未確定の確定。 */
+        val commit: String get() = unit("Commit")
+
+        /** 1 文字削除。 */
+        val backspace: String get() = unit("Backspace")
+
+        /** 英単語予測クエリ。 */
+        fun suggestEnglish(prefix: String, limit: Int = 5): String =
+            variant("SuggestEnglish", mapOf("prefix" to prefix, "limit" to limit))
+
+        /** 英単語予測候補の採用記録。 */
+        fun recordAcceptedEnglish(word: String): String = variant("RecordAcceptedEnglish", word)
+    }
+
+    // ==================================================================
     // APK 内アセット
     // ==================================================================
 
@@ -610,6 +1030,12 @@ object NayutaRustBridge {
 
         override fun setInputModeJson(handle: Long, sessionId: Long, modeJson: String): String =
             nativeSetInputModeJson(handle, sessionId, modeJson)
+
+        override fun sessionSnapshotJson(handle: Long, sessionId: Long): String =
+            nativeSessionSnapshotJson(handle, sessionId)
+
+        override fun transformKanaChar(ch: String, kind: String): String =
+            nativeTransformKanaChar(ch, kind)
 
         override fun convertJson(
             handle: Long,

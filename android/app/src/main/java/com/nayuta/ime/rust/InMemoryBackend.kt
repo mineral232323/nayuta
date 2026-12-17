@@ -82,7 +82,7 @@ internal class InMemoryBackend : NayutaRustBridge.RustBridgeBackend {
         ),
     )
 
-    override fun createSession(handle: Long): Long = 0L
+    override fun createSession(handle: Long): Long = SESSION_ID
 
     override fun destroySession(handle: Long, sessionId: Long) = Unit
 
@@ -92,21 +92,62 @@ internal class InMemoryBackend : NayutaRustBridge.RustBridgeBackend {
         actionJson: String,
         leftContext: String?,
         rightContext: String?,
-    ): String = UNSUPPORTED
+    ): String = PASSTHROUGH
 
     override fun triggerLiveConvertJson(
         handle: Long,
         sessionId: Long,
         leftContext: String?,
         rightContext: String?,
-    ): String = UNSUPPORTED
+    ): String = PASSTHROUGH
 
-    override fun focusOutJson(handle: Long, sessionId: Long): String = UNSUPPORTED
+    override fun focusOutJson(handle: Long, sessionId: Long): String = PASSTHROUGH
 
-    override fun resetSessionJson(handle: Long, sessionId: Long): String = UNSUPPORTED
+    override fun resetSessionJson(handle: Long, sessionId: Long): String = PASSTHROUGH
 
-    override fun setInputModeJson(handle: Long, sessionId: Long, modeJson: String): String =
-        UNSUPPORTED
+    override fun setInputModeJson(handle: Long, sessionId: Long, modeJson: String): String {
+        val mode = if (modeJson.contains("alphanumeric")) "alphanumeric" else "hiragana"
+        return MiniJson.write(
+            mapOf(
+                "handled" to true,
+                "commit_text" to null,
+                "preedit" to emptyList<Any?>(),
+                "preedit_cursor" to null,
+                "aux_text" to null,
+                "candidates" to null,
+                "live_convert_after_ms" to null,
+                "mode" to mode,
+            ),
+        )
+    }
+
+    /**
+     * 状態機械を持たないので「Idle の空スナップショット」を返す。
+     *
+     * **Rust の状態遷移をここへ複製しないこと。** テスト用の振る舞いは
+     * `FakeRustBridge`（`app/src/test`）側で組み立てる。
+     */
+    override fun sessionSnapshotJson(handle: Long, sessionId: Long): String = MiniJson.write(
+        mapOf(
+            "state" to "Idle",
+            "reading" to "",
+            "cursor" to 0,
+            "mode" to "hiragana",
+            "live_preview" to null,
+            "segment_bounds" to emptyList<Any?>(),
+            "segment_surfaces" to emptyList<Any?>(),
+            "segment_candidates" to emptyList<Any?>(),
+            "segment_selected" to emptyList<Any?>(),
+            "segment_touched" to emptyList<Any?>(),
+            "segment_ambiguous" to emptyList<Any?>(),
+            "segment_ambiguity_scores" to emptyList<Any?>(),
+            "focused_segment" to 0,
+            "ambiguous_focus" to true,
+        ),
+    )
+
+    /** かな種の変換表は Rust 側にしかないので、ここでは「変化しない」を返す。 */
+    override fun transformKanaChar(ch: String, kind: String): String = ""
 
     override fun convertJson(
         handle: Long,
@@ -285,10 +326,14 @@ internal class InMemoryBackend : NayutaRustBridge.RustBridgeBackend {
         const val DEFAULT_POS = "noun"
         const val EMPTY_ARRAY = "[]"
 
-        /** 監視 API は「未対応」を `UiUpdate` の形で返す（Kotlin 側は理由として表示するだけ）。 */
-        const val UNSUPPORTED =
-            "{\"handled\":false,\"preedit\":\"\",\"candidates\":[]," +
-                "\"aux_text\":\"native runtime unavailable\"}"
+        /** この実装が返すセッション ID（`0` は Rust 側の無効ハンドルなので使わない）。 */
+        const val SESSION_ID = 1L
+
+        /** 状態機械が無いので「何もしない」を表す `UiUpdate`（確定も未確定も作らない）。 */
+        const val PASSTHROUGH =
+            "{\"handled\":false,\"commit_text\":null,\"preedit\":[],\"preedit_cursor\":null," +
+                "\"aux_text\":\"native runtime unavailable\",\"candidates\":null," +
+                "\"live_convert_after_ms\":null,\"mode\":null}"
 
         /** リリース判定の形（全キーあり）を保った「更新なし」。 */
         const val NO_UPDATE_JSON =
