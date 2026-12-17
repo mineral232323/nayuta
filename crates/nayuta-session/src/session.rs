@@ -566,6 +566,12 @@ impl Session {
                 surrounding_context_after,
                 converter,
             ),
+            InputAction::ReplaceSegmentCandidate(index) => self.replace_segment_candidate(
+                *index,
+                surrounding_context,
+                surrounding_context_after,
+                converter,
+            ),
             InputAction::Commit => self.action_commit(surrounding_context, converter),
             InputAction::Backspace => {
                 self.action_backspace(surrounding_context, converter, engine_status)
@@ -1985,6 +1991,46 @@ impl Session {
             let text = self.commit_segments(context(surrounding_context), converter);
             self.commit_ui(text, true)
         }
+    }
+
+    /// 注目文節の表記だけを候補から差し替え、全文確定もフォーカス移動もしない（タッチ UI 向け）。
+    fn replace_segment_candidate(
+        &mut self,
+        index: usize,
+        surrounding_context: Option<&str>,
+        surrounding_context_after: Option<&str>,
+        converter: &dyn Converter,
+    ) -> UiUpdate {
+        self.set_right_context(surrounding_context_after);
+        match self.state {
+            SessionState::SegmentConverting => {}
+            SessionState::LiveConverted if self.has_live_candidates() => {
+                self.state = SessionState::SegmentConverting;
+            }
+            _ => {
+                return self.select_candidate(
+                    index,
+                    surrounding_context,
+                    surrounding_context_after,
+                    converter,
+                );
+            }
+        }
+        let Some(segment) = self.segments.get(self.focused) else {
+            return self.segment_ui(false);
+        };
+        if index >= segment.candidates.len() {
+            return self.segment_ui(true);
+        }
+        self.selected[self.focused] = index;
+        if let Some(slot) = self.touched.get_mut(self.focused) {
+            *slot = true;
+        }
+        if let Some(seg) = self.segments.get_mut(self.focused) {
+            seg.ambiguous = false;
+            seg.ambiguity_score = f32::NEG_INFINITY;
+        }
+        self.segment_ui(true)
     }
 
     /// Joins the selected surfaces, learns every segment and returns to `Idle`.

@@ -2090,3 +2090,41 @@ fn kana_actions_pass_through_in_alphanumeric_mode() {
     let update = send_action(&mut session, InputAction::Commit, &converter);
     assert!(!update.handled);
 }
+
+#[test]
+fn replace_segment_candidate_edits_without_committing_even_when_confident() {
+    let converter = MockConverter::with_segments(
+        "あしたのてんき",
+        vec![
+            (3, vec!["明日".to_string(), "あした".to_string()], false),
+            (1, vec!["の".to_string()], false),
+            (3, vec!["天気".to_string(), "てんき".to_string()], false),
+        ],
+    );
+    let mut session = session();
+    session.set_ambiguous_focus(true);
+    send_action(&mut session, InputAction::InsertKana("あしたのてんき".to_string()), &converter);
+    session.trigger_live_convert(Some(""), None, &converter, READY);
+
+    // 文節 0 をタップ選択して ReplaceSegmentCandidate しても、勝手に全文確定されない。
+    send_action(
+        &mut session,
+        InputAction::SelectSegmentAtSurfaceOffset {
+            offset: 0,
+            include_trailing_end: true,
+        },
+        &converter,
+    );
+    let updated = send_action(&mut session, InputAction::ReplaceSegmentCandidate(1), &converter);
+    assert_eq!(session.state(), SessionState::SegmentConverting);
+    assert_eq!(session.focused_segment(), 0);
+    assert_eq!(span_texts(&updated), vec!["あした", "の", "天気"]);
+
+    // 続けて別文節を選んで差し替え、明示的な Commit で全体を確定できる。
+    send_action(&mut session, InputAction::FocusSegment(2), &converter);
+    send_action(&mut session, InputAction::ReplaceSegmentCandidate(1), &converter);
+    assert_eq!(session.state(), SessionState::SegmentConverting);
+    let committed = send_action(&mut session, InputAction::Commit, &converter);
+    assert_eq!(session.state(), SessionState::Idle);
+    assert_eq!(committed.commit_text.as_deref(), Some("あしたのてんき"));
+}

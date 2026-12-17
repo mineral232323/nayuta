@@ -1035,7 +1035,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
             return
         }
         // 日本語: Rust が注目文節の表記を差し替える（勝手に全文確定はしない）
-        submitSessionAction(InputActions.selectCandidate(candidatePageStart + index))
+        submitSessionAction(InputActions.replaceSegmentCandidate(candidatePageStart + index))
     }
 
     // ------------------------------------------------------------------

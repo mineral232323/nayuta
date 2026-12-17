@@ -128,8 +128,8 @@ cargo run -p nayuta-cli -- convert --text きょうはいいてんき
   語彙を剪定する。どれも再学習なしで変換結果はビット一致（FP16 化のみ数値誤差あり）。
   手で assets を差し替えたときは同じスクリプトを通すこと。`NAYUTA_SLIM_ASSETS=0` で省略できる
   （CI の release では使わない）
-- **ONNX Runtime は最小ビルドを追跡している**。`jniLibs/arm64-v8a/libonnxruntime.so`
-  （6.6 MB、同梱 ONNX の 42 op だけ）は `scripts/android/build-ort.sh` の成果物。
+- **ONNX Runtime は 42 op 限定ビルドを追跡している**。`jniLibs/arm64-v8a/libonnxruntime.so`
+  （約 11.6 MB、`.onnx` 形式対応のまま同梱 ONNX の 42 op だけに絞ったもの）は `scripts/android/build-ort.sh` の成果物。
   Java 版 AAR（`libs/onnxruntime-android-slim.aar` / `prepare_ort_aar.sh` /
   `libonnxruntime4j_jni.so`）は廃止し、Rust の `ort` クレートが
   `nativeLibraryDir/libonnxruntime.so` を `ort::init_from` で直接ロードする（Java JNI の

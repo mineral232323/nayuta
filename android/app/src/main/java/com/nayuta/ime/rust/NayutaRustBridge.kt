@@ -1009,6 +1009,9 @@ object NayutaRustBridge {
         /** 候補インデックス指定の選択。 */
         fun selectCandidate(index: Int): String = variant("SelectCandidate", index)
 
+        /** 注目文節の候補だけを差し替える（全文確定せず文節編集に留める）。 */
+        fun replaceSegmentCandidate(index: Int): String = variant("ReplaceSegmentCandidate", index)
+
         /** 未確定の確定。 */
         val commit: String get() = unit("Commit")
 
@@ -1070,6 +1073,7 @@ object NayutaRustBridge {
         val ortLib = File(context.applicationInfo.nativeLibraryDir, "libonnxruntime.so")
             .takeIf { it.isFile }
             ?.absolutePath
+        Log.i(TAG, "createRuntime ortLib=$ortLib bundle=${bundle != null}")
 
         return useFd(bundle) { b ->
             useFd(openFdOrNull(assets, BOUNDARY_ASSET)) { boundary ->

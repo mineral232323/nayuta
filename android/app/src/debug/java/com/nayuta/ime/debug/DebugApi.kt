@@ -128,6 +128,9 @@ class DebugApi(private val context: Context) {
     /** 現在の状態。`ime` と `keyboard` の 2 ブロック。 */
     fun stateJson(): Json.Obj {
         val service = DebugHooks.service
+        // 先にセッションワーカーを捌き、uiHandler.post(applyResult) をメインループへ
+        // 積ませておくと、下の MainThread.run が必ず InputConnection 更新後の状態を読める。
+        service?.awaitWorkerForTest()
         val keyboard = DebugHooks.keyboard
         val snapshot = MainThread.run {
             val ime = service?.debugSnapshot()

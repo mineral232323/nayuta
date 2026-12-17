@@ -5,7 +5,7 @@
 # 既定の `onnxruntime-android` AAR は画像・音声・学習系まで含む全 op 版で、
 # arm64 の `libonnxruntime.so` が約 34 MB ある。Nayuta が実際に使うのは
 # `assets/model` の ONNX 2 本に現れる 42 op だけなので、その設定で
-# minimal build すると約 6.6 MB になる（APK で -27.6 MB）。
+# op 削減ビルド（`--include_ops_by_config`、`.onnx` 形式対応）にすると約 11.6 MB になる（-22.6 MB）。
 #
 #   bash scripts/android/build-ort.sh                 # ビルドして jniLibs へコピー
 #   bash scripts/android/build-ort.sh --no-copy       # ビルドだけ
@@ -67,7 +67,9 @@ fi
 OP_CONFIG="$CACHE_DIR/ops-$ORT_VERSION.config"
 "$PY" "$ORT_SRC/tools/python/create_reduced_build_config.py" -f ONNX "$MODEL_DIR" "$OP_CONFIG"
 
-# Java ラッパを含めないので NNAPI 実行プロバイダは要らない（最小ビルドのまま）。
+# Java ラッパを含めないので NNAPI 実行プロバイダは要らない。
+# 同梱モデルは通常の `.onnx` 形式のため `--minimal_build` は付けず、
+# `--include_ops_by_config` で使用する 42 op だけを残してサイズを絞る。
 rm -rf "$BUILD_DIR"
 cd "$ORT_SRC"
 "$PY" tools/ci_build/build.py \
@@ -76,9 +78,10 @@ cd "$ORT_SRC"
     --android --android_abi arm64-v8a --android_api 26 \
     --android_sdk_path "$REPO_ROOT/.android-sdk" \
     --android_ndk_path "$ndk" \
-    --minimal_build extended \
     --include_ops_by_config "$OP_CONFIG" \
     --disable_contrib_ops --disable_ml_ops \
+    --cmake_extra_defines onnxruntime_BUILD_UNIT_TESTS=OFF \
+    --target onnxruntime \
     --skip_tests --build_shared_lib \
     --parallel "$(nproc)" \
     --update --build

@@ -87,6 +87,14 @@ android {
         noCompress += listOf("nv2b", "onnx")
     }
 
+    packaging {
+        jniLibs {
+            // Rust の ort クレートが nativeLibraryDir/libonnxruntime.so を絶対パスで開くため、
+            // インストール時に .so を展開する（docs/rust-unification.md §6.2）。
+            useLegacyPackaging = true
+        }
+    }
+
     buildTypes {
         release {
             // 配布 APK を小さく保つため R8 とリソース縮小を有効にする。

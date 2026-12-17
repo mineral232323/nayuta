@@ -80,6 +80,8 @@
 
 #![deny(missing_debug_implementations)]
 
+#[cfg(target_os = "android")]
+mod android_log;
 pub mod bridge;
 pub mod release;
 

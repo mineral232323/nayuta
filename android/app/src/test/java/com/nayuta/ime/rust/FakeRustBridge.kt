@@ -438,6 +438,7 @@ internal class FakeRustBridge(
             }
 
             "SelectCandidate" -> selectCandidate(session, MiniJson.int(entry.value) ?: 0)
+            "ReplaceSegmentCandidate" -> replaceSegmentCandidate(session, MiniJson.int(entry.value) ?: 0)
             "SelectSegmentAtSurfaceOffset" -> selectSegmentAtOffset(
                 session,
                 MiniJson.int(MiniJson.asObject(entry.value)["offset"]) ?: 0,
@@ -601,6 +602,20 @@ internal class FakeRustBridge(
             val text = session.surfaces().joinToString("")
             session.reset()
             return uiUpdate(handled = true, commit = text)
+        }
+        return segmentUi(session, withCandidates = true)
+    }
+
+    private fun replaceSegmentCandidate(session: FakeSession, index: Int): String {
+        if (session.state != "LiveConverted" && session.state != "SegmentConverting") {
+            return currentUi(session)
+        }
+        if (session.state == "LiveConverted") session.state = "SegmentConverting"
+        if (session.candidates.isEmpty()) return segmentUi(session, withCandidates = true)
+        val i = session.focused.coerceIn(0, session.candidates.size - 1)
+        if (index < session.candidates[i].size) {
+            session.selected[i] = index
+            session.touched[i] = true
         }
         return segmentUi(session, withCandidates = true)
     }

@@ -180,6 +180,8 @@ fn dup_asset_fds(assets: &mut EngineAssetOverrides) -> Vec<std::os::fd::OwnedFd>
 /// 返るハンドルは [`destroy_runtime`] で破棄する。 エンジンの読み込み完了は
 /// [`await_engine_ready`] で待てる（待たずに [`status_json`] を叩いてもよい）。
 pub fn create_runtime(mut params: CreateRuntimeParams) -> u64 {
+    #[cfg(target_os = "android")]
+    crate::android_log::init_once();
     let intra_threads = params.intra_threads.unwrap_or(DEFAULT_INTRA_THREADS);
     let runtime_config = RuntimeConfig {
         assets: params.assets_dir,

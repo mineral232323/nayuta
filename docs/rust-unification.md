@@ -286,6 +286,8 @@ pub enum InputAction {
     RecordAcceptedEnglish(String),
     /// カーソル直前 1 文字の強制小書き変換（Android「小゛」上フリック等、つ→っ・あ→ぁ）
     ApplySmall,
+    /// 注目文節の表記だけを候補から差し替える（文節変換中は全文確定せず留まる、タッチ UI 用）
+    ReplaceSegmentCandidate(usize),
 }
 ```
 
@@ -299,7 +301,7 @@ pub enum InputAction {
 
 設計時の記述から実装で具体化した点を、実コードで確認できた範囲で記す。
 
-- **`InputAction` は 14 バリアント**。Phase 4 で末尾に `ApplySmall`（強制小書き）を追加した。`nayuta-session` は `CycleKanaMark` と同じ `action_transform_kana_mark` 経路で、かな 1 文字変換（`kana::apply_small` / つ→っ・あ→ぁ）を適用する。`Idle` / `LatinComposing` では `handled = false` を返してエディタへ委譲する。
+- **`InputAction` は 15 バリアント**。Phase 4 で末尾に `ApplySmall`（強制小書き）、実機検証時に `ReplaceSegmentCandidate`（全文確定しない候補差し替え）を追加した。`nayuta-session` は `ApplySmall` を `CycleKanaMark` と同じ `action_transform_kana_mark` 経路で適用し、`Idle` / `LatinComposing` では `handled = false` を返してエディタへ委譲する。`ReplaceSegmentCandidate` は `SegmentConverting` / ライブ候補あり状態で注目文節の表記と `touched` だけを更新し、`Commit` まで全文確定しない。
 - **`NayutaRustBridge` の JNI は 38 本**（`crates/nayuta-android-jni/src/jni_api.rs` の `extern "system"` 38 本と、`android/.../rust/NayutaRustBridge.kt` の `external fun` 38 本が 1 対 1 で対応する）。`nativeCreateRuntime` / `nativeAwaitEngineReady` / `nativeProcessActionJson` / `nativeUserDict*` / `nativeEvaluateReleaseUpdateJson` などに加え、Phase 4 で `nativeSessionSnapshotJson`（`SessionDebugSnapshot` の JSON）と `nativeTransformKanaChar(ch, kind)`（`cycle` / `small` / `dakuten` / `handakuten`）を追加した。
 - **APK 内の fd は同期 `dup(2)` で保護する**。`create_runtime` は Kotlin へ戻る前にアセット 3 本（`.nv2b` / `boundary_katakana.onnx` / `surface_refiner.onnx`）の fd を `try_clone_to_owned`（`F_DUPFD_CLOEXEC`）で複製し、バックグラウンド読み込みスレッドが終わるまで保持する。呼び出し側の `AssetFileDescriptor.use {}` が復帰直後に元 fd を閉じても、`mmap` した領域は読み続けられる。
 - **設定の正は `filesDir/config.toml`**。`NayutaSettings.kt` は `getConfigJson` / `setConfigJson` への薄いファサード（メモリキャッシュ + 書き込み時に Rust へ保存）で、`SettingsActivity.kt`（`settings/SettingsUiFactory.kt` / `settings/SettingsNavigation.kt`）はこの `NayutaSettings` を読み書きする。`SettingsCatalog` を画面生成に使うのは Phase 5。Phase 4 完了時点の `NayutaImeService.kt` は 1,636 行（設計時の目標は 700 行以下）。

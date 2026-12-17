@@ -140,7 +140,7 @@ class TestInputActivity : AppCompatActivity() {
                     log(
                         "engine",
                         "status=${status.engineStatus} loaded=${status.engineLoaded} " +
-                            "refiner=${status.hasRefiner} dict=${status.userDictEntries}",
+                            "scorer=${status.hasScorer} refiner=${status.hasRefiner} dict=${status.userDictEntries}",
                     )
                 } catch (e: Throwable) {
                     Log.d("NayutaMem", "engine skipped: ${e.message}")

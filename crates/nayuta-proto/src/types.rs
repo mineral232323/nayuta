@@ -307,6 +307,8 @@ pub enum InputAction {
     RecordAcceptedEnglish(String),
     /// カーソル直前 1 文字の強制小書き変換（Android「小゛」上フリック等、つ→っ・あ→ぁ）。
     ApplySmall,
+    /// 注目文節の表記だけを候補から差し替える（文節変換中は全文確定せず留まる、タッチ UI 用）。
+    ReplaceSegmentCandidate(usize),
 }
 
 /// セッションへ流す 1 つの論理アクションと、その時点の周辺テキスト。
@@ -731,9 +733,10 @@ mod tests {
             },
             InputAction::RecordAcceptedEnglish("hello".to_string()),
             InputAction::ApplySmall,
+            InputAction::ReplaceSegmentCandidate(2),
         ];
-        assert_eq!(actions.len(), 15);
-        // 設計書 §5.3 の 14 バリアント + `Key` の別表現 1 つ。
+        assert_eq!(actions.len(), 16);
+        // 15 バリアント + `Key` の別表現 1 つ。
         for action in actions {
             postcard_round_trip(action);
         }
