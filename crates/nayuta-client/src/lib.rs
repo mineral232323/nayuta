@@ -622,6 +622,27 @@ fn daemon_search_dirs() -> Vec<PathBuf> {
     }
     #[cfg(not(windows))]
     {
+        // macOS: the IME bundle and the settings app nested inside it do not sit in the same
+        // directory, so the daemon is looked up at the bundle's `Contents/MacOS` too.
+        #[cfg(target_os = "macos")]
+        {
+            // `Contents/Helpers/Nayuta Settings.app/Contents/MacOS/` -> `Contents/MacOS/`.
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(dir) = exe.parent() {
+                    dirs.push(dir.join("../../../MacOS"));
+                }
+            }
+            if let Some(home) = std::env::var_os("HOME") {
+                if !home.is_empty() {
+                    dirs.push(
+                        PathBuf::from(home).join("Library/Input Methods/Nayuta.app/Contents/MacOS"),
+                    );
+                }
+            }
+            dirs.push(PathBuf::from(
+                "/Library/Input Methods/Nayuta.app/Contents/MacOS",
+            ));
+        }
         if let Some(home) = std::env::var_os("HOME") {
             if !home.is_empty() {
                 dirs.push(PathBuf::from(home).join(".local").join("bin"));

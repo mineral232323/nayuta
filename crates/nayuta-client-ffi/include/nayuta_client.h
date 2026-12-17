@@ -60,6 +60,10 @@ typedef enum {
   NAYUTA_KEY_HENKAN,
   NAYUTA_KEY_HIRAGANA_KATAKANA,
   NAYUTA_KEY_EISU,
+  /*
+   macOS JIS かな: a mode key (opens Japanese input), never a typed character.
+   */
+  NAYUTA_KEY_KANA,
 } NayutaKeyCode;
 
 /*
