@@ -133,11 +133,23 @@ export const copy = {
     },
     shot: "/assets/shots/word.png",
     shotAlt: "",
+    // ヒーローの窓の動き。実機（Android, 1080x2340）で「にほんごのためのあたらしいへんかんえんじん」
+    // を打って変換するところを録画し、入力欄＋キーボードだけに切り出したもの。
+    // 実機で撮り直したら src と seconds を差し替えるだけでいい。
+    // スマホと reduced motion では動かさず、shot（静止画）のまま止めておく。
+    video: {
+      src: "/assets/shots/hero.mp4",
+      width: 600,
+      height: 532,
+      seconds: 4.5,
+      pause: "デモを止める",
+      play: "デモを再生する",
+    },
   },
 
   convert: {
     h2: "候補の文脈選択",
-    lead: "読みだけでは漢字は決まりません。Stage 1 で意味ベクトルと連鎖テーブルから経路を作り、迷った文だけ ModernBERT-ja-70M で最大 4 経路を比較します。",
+    lead: "読みだけでは決められない漢字をStage 1 で意味ベクトルと連鎖テーブルから経路を作り、迷った文だけ ModernBERT-ja-70M で最大 4 経路を比較します。",
     link: "統合メモを読む",
     linkHref:
       "https://github.com/mineral232323/nayuta/blob/master/docs/v2-hybrid-integration.md",

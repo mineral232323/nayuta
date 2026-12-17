@@ -112,8 +112,15 @@ document.documentElement.dataset.os=os;})();
   .kb__bar b { font-weight: 500; color: #eef0f2; }
   .kb__sp { flex: 1; }
   .kb__off { color: #7fd0a8; }
-  .kb__shot { min-height: 0; overflow: hidden; }
+  .kb__shot { position: relative; min-height: 0; overflow: hidden; }
   .kb__shot img { display: block; width: 100%; height: 100%; object-fit: cover; object-position: 50% 0; }
+  /* the demo clip over the still: the still is the poster, so the window shows the product even
+     before (or instead of) the clip — on a phone and under reduced motion the still stands alone */
+  .kb__video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; object-position: 50% 0;
+    opacity: 0; }
+  .kb__video.is-live { opacity: 1; }
+  .kb__pause { right: var(--s-4); bottom: var(--s-4); }
+  .kb__pause[hidden] { display: none; }
 
   /* the platforms, under the hero's two actions (the strip the recipe puts above the window) */
   .hero__plats { justify-self: stretch; margin: var(--s-5) 0 0; font: 400 13px/1.9 var(--font-text); color: var(--muted); text-wrap: balance; }
@@ -128,9 +135,24 @@ document.documentElement.dataset.os=os;})();
   /* the feature panels */
   #features .panel { --p-h: 312px; }
   @media (max-width: 639px) { #features .panel { --p-h: 196px; } }
-  #features .panel > .frame__img { object-position: 50% 42%; }
-  /* 「文節を選び直す」の絵は、変換された語（日本）が写る上端から見せる。キーの列だけでは何の話か伝わらない */
-  #features .wrap > .grid > .card:first-child .panel > .frame__img { object-position: 50% 4%; }
+  /* 機能カードの絵は実機のスクリーンショット（600×441: 入力欄の 1 行 + キーボード 4 段）。
+     パネルを絵と同じ比率に固定する。cover は幅だけで拡大縮小され、どの幅でもキーが
+     切れない（--p-h は設定カードのパネル = 中身の高さで決まる方に残す）。 */
+  #features .panel:has(> .frame__img) { flex: none; aspect-ratio: 600 / 441; }
+  /* 「文節を選び直す」は設定カードと同じ段に並ぶので、その段の高さに合わせた縦長の絵にする
+     （入力欄の白はカードの白と同じなので、余白は余白として見える）。スマホは 1 列で
+     段が分かれないため、横長の絵に戻す */
+  #features .panel--tall:has(> .frame__img) { aspect-ratio: 600 / 594; }
+  #features .shot-wide { display: none; }
+  @media (min-width: 640px) {
+    #features .shot-wide { display: block; }
+    #features .shot-narrow { display: none; }
+  }
+  /* 1 列のスマホは、絵と同じ比率を保ったまま幅を詰める（キーを切らずに段を 1 画面へ収める） */
+  @media (max-width: 639px) {
+    #features .panel--tall:has(> .frame__img) { aspect-ratio: 600 / 441; }
+    #features .panel:has(> .frame__img) { width: calc(100% - 28px); margin-inline: 14px; }
+  }
 
   /* the card in the engine section: the copy's stage list (前段 / Stage 1 / Stage 2), the frame is the card */
   #engine .frame--split { padding: 0; border: 0; background: none; }
@@ -198,14 +220,67 @@ document.documentElement.dataset.os=os;})();
   .nav .menu-card .panel { --p-h: 232px; }
   .nav .menu-card .panel > .stage { padding: var(--s-3); }
   .nav .menu-card .pc { width: 100%; box-sizing: border-box; }
-  /* the settings fragment on a light panel, like every other panel on the page */
-  #features .panel--ui { background: #f2f5fa; border-color: color-mix(in oklab, #0d1219 12%, transparent); }
-  #features .panel--ui .stage { --fx-bg: #f2f5fa; --fx-surface: #e6eaf1; --fx-ink: #0d1219; --fx-muted: #4a5464; --fx-accent: #2b74c4; --fx-accent-ink: #ffffff; --action: #2b74c4; }
-  /* the one row of the settings panel that is a choice, not a switch: the key height the copy names */
-  #features .ui-tg--pick { cursor: default; }
-  #features .ui-tg--pick .tg-pick { display: inline-flex; align-items: center; gap: 6px; flex: none;
-    font: 400 13px/1 var(--font-text); color: var(--u-muted); }
-  #features .ui-tg--pick .tg-pick svg { width: 12px; height: 12px; }
+  /* 設定カードは実機の設定画面の絵。地を白に近い灰色、青い節ラベルの下に白いカードを置き、
+     行は「ラベル＋説明」とスイッチ、選択行は「値 + ⌄ + 下線」（アプリの並びと同じ）。
+     パネルの幅は常に「パネル − 左右のインセット」にして、狭い画面でも文字を切らない。 */
+  #features .panel--ui { background: #f4f6f9; border-color: color-mix(in oklab, #0d1219 10%, transparent); }
+  #features .panel--ui .stage { --fx-bg: #f4f6f9; --fx-ink: #14181d; --fx-muted: #5f6b7a; --fx-accent: #0b57d0;
+    -webkit-mask: none; mask: none; }
+  #features .panel--ui .stage > .at-right { width: calc(100% - 2 * var(--ax, 26px)); }
+  #features .sett { display: grid; align-content: start; gap: 10px; width: 100%; }
+  #features .sett__label { margin: 0; font-size: 12.5px; font-weight: 500; line-height: 1.2; letter-spacing: .01em; color: #0b57d0; }
+  #features .sett__card { background: #ffffff; border: 1px solid #e2e6ec; border-radius: 14px; overflow: hidden;
+    box-shadow: 0 1px 2px rgb(16 24 40 / .04), 0 10px 22px -14px rgb(16 24 40 / .22); }
+  #features .sett__meta { padding: 13px 16px 10px; font-size: 12px; line-height: 1.35; color: #5f6b7a; }
+  #features .sett__pick { display: grid; gap: 11px; padding: 11px 16px 16px; box-shadow: inset 0 1px 0 #e9edf2; }
+  #features .sett__picklabel { font-size: 12px; line-height: 1.2; color: #5f6b7a; }
+  #features .sett__pickval { display: flex; align-items: center; gap: 8px; padding: 0 0 6px; border-bottom: 1px solid #aab3bf;
+    font-size: 17px; line-height: 1.25; color: #14181d; }
+  #features .sett__pickval svg { width: 13px; height: 13px; margin-left: auto; color: #4b5563; }
+  #features .sett .ui-tg { gap: 14px; min-height: 0; padding: 15px 16px 16px; background: none; }
+  #features .sett .ui-tg + .ui-tg { box-shadow: inset 0 1px 0 #eaedf2; }
+  /* 語の途中で折り返さない（狭い 2 列でも「…英単語に / 変換」と割らない） */
+  #features .sett .ui-tg__label { font-size: 14.5px; font-weight: 500; line-height: 1.4; color: #14181d;
+    word-break: auto-phrase; text-wrap: pretty; }
+  #features .sett .ui-tg__sub { font-size: 11.5px; line-height: 1.45; color: #69737f; white-space: normal;
+    word-break: auto-phrase; text-wrap: pretty; }
+  /* スイッチはアプリと同じ形（44×26、摘み 22、オンは青） */
+  #features .sett .ui-switch { width: 44px; height: 26px; background: #e3e7ec; box-shadow: inset 0 0 0 1px #d6dbe2; }
+  #features .sett .ui-switch i { top: 2px; left: 2px; width: 22px; height: 22px; background: #ffffff;
+    box-shadow: 0 1px 2px rgb(0 0 0 / .22), 0 0 0 .5px rgb(0 0 0 / .06); }
+  #features .sett .ui-switch.is-on { background: #0b57d0; box-shadow: none; }
+  #features .sett .ui-switch.is-on i { transform: translateX(18px); background: #ffffff; }
+  #features .sett .ui-tg.is-active { background: #eef3fd; }
+  /* 2 列のままパネルが狭くなる幅では、行のあきを詰めて 1 段の高さを画像のカードに合わせる */
+  @media (max-width: 1023px) {
+    /* 狭い 2 列では、設定の続きはパネルの下端で地の色に溶かして切る
+       （白いカードが直線で切れて見えないように） */
+    #features .panel--ui .stage { -webkit-mask: linear-gradient(to bottom, #000 calc(100% - 46px), transparent calc(100% - 2px));
+      mask: linear-gradient(to bottom, #000 calc(100% - 46px), transparent calc(100% - 2px)); }
+    #features .sett { gap: 8px; }
+    #features .sett__meta { padding: 10px 14px 8px; }
+    #features .sett__pick { gap: 9px; padding: 9px 14px 12px; }
+    #features .sett .ui-tg { gap: 10px; padding: 11px 14px 12px; }
+    /* パネルが狭いので、行の文字とスイッチをひとまわり小さくして 1 行に収める */
+    #features .sett .ui-tg__label { font-size: 13px; }
+    #features .sett .ui-tg__sub { font-size: 11px; }
+    #features .sett__pickval { font-size: 16px; }
+    #features .sett .ui-switch { width: 40px; height: 24px; }
+    #features .sett .ui-switch i { width: 20px; height: 20px; }
+    #features .sett .ui-switch.is-on i { transform: translateX(16px); }
+  }
+  /* 2 列のまま画面が低い幅（768〜1080）は、段の間のあき 192px のままだと 1 段が 2 画面に
+     収まらない。あきを詰めて収める（この幅では min-height が 2 画面を下回らない） */
+  @media (min-width: 768px) and (max-width: 1079px) {
+    #features .wrap { row-gap: 152px; }
+  }
+  @media (max-width: 639px) {
+    #features .panel--ui { --p-h: 220px; }
+    #features .sett { gap: 8px; }
+    #features .sett .ui-tg { gap: 10px; padding: 13px 14px 14px; }
+    #features .sett__pick { padding: 10px 14px 14px; }
+    #features .sett__meta { padding: 12px 14px 9px; }
+  }
   /* the install command */
   .cmd { margin: 0; padding: var(--s-5) var(--s-5); border: 1px solid var(--line); border-radius: var(--r-md); background: var(--surface);
     font: 400 13px/1.8 var(--font-mono); color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -297,7 +372,7 @@ document.documentElement.dataset.os=os;})();
       <div class="hero__window" role="img" aria-label="Nayuta の入力画面。入力欄の「にほん」に、にほん・ニホン・日本の候補が並び、下に12キーのキーボードが出ている。">
         <div class="ly-piece kb" aria-hidden="true">
           <div class="kb__bar"><span class="kb__dots"><i></i><i></i><i></i></span><b>Nayuta</b><span>メモ</span><span class="kb__sp"></span><span>かな</span><span class="kb__off">オフライン</span></div>
-          <div class="kb__shot"><img src="/assets/shots/word.png" alt="" width="600" height="547"></div>
+          <div class="kb__shot"><img src="/assets/shots/word.png" alt="" width="600" height="532"><video class="kb__video" width="600" height="532" muted loop playsinline preload="none" aria-hidden="true" tabindex="-1" data-hero-media data-src="/assets/shots/hero.mp4"></video><button class="loop-pause kb__pause" type="button" hidden aria-pressed="false" data-hero-pause data-label-pause="デモを止める" data-label-play="デモを再生する"></button></div>
         </div>
       </div>
     </div></div>
@@ -309,7 +384,7 @@ document.documentElement.dataset.os=os;})();
       <div class="grid">
         <div class="span-6"><h2 id="convert-h">候補の文脈選択</h2></div>
         <div class="span-6 start-7">
-          <p class="t-lead">読みだけでは漢字は決まりません。Stage 1 で意味ベクトルと連鎖テーブルから経路を作り、迷った文だけ ModernBERT-ja-70M で最大 4 経路を比較します。</p>
+          <p class="t-lead">読みだけでは決められない漢字をStage 1 で意味ベクトルと連鎖テーブルから経路を作り、迷った文だけ ModernBERT-ja-70M で最大 4 経路を比較します。</p>
           <p style="margin-top: var(--s-4)"><a class="link" href="https://github.com/mineral232323/nayuta/blob/master/docs/v2-hybrid-integration.md">統合メモを読む</a></p>
         </div>
       </div>
@@ -356,12 +431,12 @@ document.documentElement.dataset.os=os;})();
           <article class="card card--row span-6">
             <h3>12キーで続けて打つ</h3>
             <p>連続フリックと、キーの上をなぞるカーソル移動。指を離さずに打ち続けられます。</p>
-            <div class="panel"><img class="frame__img" src="/assets/shots/kana.png" alt="Nayuta の日本語12キー配列。あ・か・さ・た・な・は・ま・や・ら・わ の各列と、変換・削除のキー。" loading="lazy" width="600" height="547"></div>
+            <div class="panel"><img class="frame__img" src="/assets/shots/kana.png" alt="Nayuta の日本語12キー配列。あ・か・さ・た・な・は・ま・や・ら・わ の各列と、変換・削除のキー。" loading="lazy" width="600" height="441"></div>
           </article>
           <article class="card card--row span-6">
             <h3>英字は予測で打つ</h3>
             <p>英単語の予測変換に、Shift と CapsLock、ダブルスペースでピリオド。</p>
-            <div class="panel"><img class="frame__img" src="/assets/shots/qwerty.png" alt="Nayuta の QWERTY 配列。数字の行と英字の行、空白・記号・確定のキー。" loading="lazy" width="600" height="547"></div>
+            <div class="panel"><img class="frame__img" src="/assets/shots/qwerty.png" alt="Nayuta の QWERTY 配列。数字の行と英字の行、空白・記号・確定のキー。" loading="lazy" width="600" height="441"></div>
           </article>
         </div>
       </div>
@@ -369,41 +444,39 @@ document.documentElement.dataset.os=os;})();
         <article class="card card--row span-6">
           <h3>文節を選び直す</h3>
           <p>変換した文節を、その場で伸ばしたり縮めたりできます。</p>
-          <div class="panel"><img class="frame__img" src="/assets/shots/convert.png" alt="変換中の「日本」と、ひらがなのキーボード。" loading="lazy" width="600" height="547"></div>
+          <div class="panel panel--tall"><img class="frame__img shot-wide" src="/assets/shots/convert-tall.png" alt="変換中の「日本」と、ひらがなのキーボード。" loading="lazy" width="600" height="594"><img class="frame__img shot-narrow" src="/assets/shots/convert.png" alt="" loading="lazy" width="600" height="441"></div>
         </article>
         <article class="card card--row span-6">
           <h3>設定を細かく決める</h3>
           <p>キーの高さ、フリックのヒント、振動、ライブ変換の待ち時間。</p>
-          <div class="panel panel--ui"><div class="stage stage--fade-b"><div class="at-right to-edge" style="--ax:32px;--ay:56px" data-ui-loop>
-            <div class="ui ui-panel ui-toggles" data-ui="toggles">
-              <div class="ui-head">
-                <svg class="ui-icon ui-toggles__ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.8 13 4v3.6c0 3-2.1 5.4-5 6.6-2.9-1.2-5-3.6-5-6.6V4z"/><path d="m5.8 8 1.6 1.6 3-3.2"/></svg>
-                <div class="ui-title">キーボードと変換</div>
-                <span class="ui-spacer"></span>
-                <div class="ui-meta" data-tg-count>3 / 5 オン</div>
-              </div>
-              <ul class="ui-toggles__list">
-                <li class="ui-tg ui-tg--pick">
-                  <span class="ui-tg__text"><span class="ui-tg__label">キーの高さ</span></span>
-                  <span class="tg-pick">大<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M3 4.5l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+          <!-- 設定カードはアプリの設定画面（設定 → 各画面）と同じ組み方で描く。青い節ラベル、白いカード、
+               ラベル＋説明の行とスイッチ、選択行は「値 + ⌄ + 下線」。行の文言は content/copy.mjs。 -->
+          <div class="panel panel--ui"><div class="stage stage--fade-b"><div class="at-right to-edge" style="--ax:26px;--ay:40px;--ay-sm:20px" data-ui-loop>
+            <div class="ui sett" data-ui="toggles">
+              <p class="sett__label">キーボードと変換</p>
+              <ul class="sett__card">
+                <li class="sett__meta" data-tg-count>3 / 5 オン</li>
+                <li class="sett__pick">
+                  <span class="sett__picklabel">キーの高さ</span>
+                  <span class="sett__pickval">大<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M3 4.5l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
                 </li>
-                <li class="ui-tg">
+                <li class="ui-tg sett__row">
                   <span class="ui-tg__text"><span class="ui-tg__label">ライブ変換</span><span class="ui-tg__sub">入力が止まって 500ms で変換する</span></span>
                   <button class="ui-switch is-on" type="button" role="switch" aria-checked="true" aria-label="ライブ変換"><i></i></button>
                 </li>
-                <li class="ui-tg">
+                <li class="ui-tg sett__row">
                   <span class="ui-tg__text"><span class="ui-tg__label">カタカナ語を英単語に変換</span><span class="ui-tg__sub">候補に英単語を混ぜる</span></span>
                   <button class="ui-switch" type="button" role="switch" aria-checked="false" aria-label="カタカナ語を英単語に変換"><i></i></button>
                 </li>
-                <li class="ui-tg">
+                <li class="ui-tg sett__row">
                   <span class="ui-tg__text"><span class="ui-tg__label">英字の上に数字行を出す</span><span class="ui-tg__sub">QWERTY のとき</span></span>
                   <button class="ui-switch is-on" type="button" role="switch" aria-checked="true" aria-label="英字の上に数字行を出す"><i></i></button>
                 </li>
-                <li class="ui-tg">
+                <li class="ui-tg sett__row">
                   <span class="ui-tg__text"><span class="ui-tg__label">振動フィードバック</span><span class="ui-tg__sub">キーを押したとき</span></span>
                   <button class="ui-switch is-on" type="button" role="switch" aria-checked="true" aria-label="振動フィードバック"><i></i></button>
                 </li>
-                <li class="ui-tg">
+                <li class="ui-tg sett__row">
                   <span class="ui-tg__text"><span class="ui-tg__label">フリックのヒント</span><span class="ui-tg__sub">キーの上に小さい文字を出す</span></span>
                   <button class="ui-switch" type="button" role="switch" aria-checked="false" aria-label="フリックのヒント"><i></i></button>
                 </li>
@@ -600,6 +673,31 @@ document.documentElement.dataset.os=os;})();
 (function(){var os=document.documentElement.dataset.os,
 m={"android":"Android 版をダウンロード","linux":"Linux 版を入れる","windows":"Windows 版をダウンロード（ベータ）"},l=m[os];
 if(l)document.querySelectorAll('[data-main-action]').forEach(function(a){a.textContent=l;});})();
+</script>
+<script>
+/* the hero's demo clip: muted, looped, its still (the screenshot under it) is the poster. It starts
+   only where it may — a wide screen without a reduced-motion preference — and keeps one pause disc
+   while it runs (WCAG 2.2.2). Long labels come from the page's own copy (data-label-*). */
+(function(){
+var v=document.querySelector('[data-hero-media]'),b=document.querySelector('[data-hero-pause]');
+if(!v||!b)return;
+var PAUSE='<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="4.6" y="3.4" width="2.4" height="9.2" rx="1" fill="currentColor"/><rect x="9" y="3.4" width="2.4" height="9.2" rx="1" fill="currentColor"/></svg>',
+PLAY='<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5.6 3.4l7 4.6-7 4.6z" fill="currentColor"/></svg>';
+var wide=window.matchMedia('(min-width: 640px)'),still=window.matchMedia('(prefers-reduced-motion: reduce)');
+function label(){var p=b.classList.contains('is-paused');b.innerHTML=p?PLAY:PAUSE;b.setAttribute('aria-pressed',p?'true':'false');b.setAttribute('aria-label',p?b.dataset.labelPlay:b.dataset.labelPause);}
+function show(){b.hidden=false;label();}
+function start(){
+  if(!wide.matches||still.matches||v.dataset.started)return;
+  v.dataset.started='1';v.src=v.dataset.src;
+  var r=v.play();if(r&&r.catch)r.catch(function(){});
+}
+b.addEventListener('click',function(){
+  var p=!b.classList.contains('is-paused');b.classList.toggle('is-paused',p);
+  if(p){v.pause();}else{v.play().catch(function(){});}label();
+});
+v.addEventListener('playing',function(){v.classList.add('is-live');show();});
+start();wide.addEventListener('change',start);
+})();
 </script>
 <script type="module" src="/assets/system.js"></script>
 <script type="module" src="/assets/motion/motion.js"></script>
