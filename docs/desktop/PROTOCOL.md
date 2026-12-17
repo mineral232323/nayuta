@@ -151,6 +151,8 @@ pub enum InputAction {
     },
     /// 英単語予測候補の採用を記録する（セッション内ブースト）。
     RecordAcceptedEnglish(String),
+    /// カーソル直前 1 文字の強制小書き変換（Android「小゛」上フリック等、つ→っ・あ→ぁ）。
+    ApplySmall,
 }
 
 pub struct SessionAction {
@@ -165,6 +167,8 @@ pub struct SessionAction {
 
 `SessionAction::new(session_id, action)` は周辺テキスト無しで包み、`with_context(before, after)` が付与する。
 
+`InputAction` は全 14 バリアント。`postcard` は宣言順の添字で符号化するので、**末尾への追加は互換**（既存バリアントの添字は変わらない）だが、途中への挿入・並べ替えは破壊的変更になる。Phase 4 で末尾に `ApplySmall` を追加した。
+
 `nayuta-session` 側の対応（`Session::process_action`）:
 
 | `InputAction` | セッションでの扱い |
@@ -172,6 +176,7 @@ pub struct SessionAction {
 | `Key` | `Session::process_key` へ委譲（既存のキー処理と完全に同一） |
 | `InsertKana` | 変換中なら確定してから `Composing` のカーソル位置へ差し込む。単独の `゛` / `゜` は直前 1 文字を濁音 / 半濁音へ置換 |
 | `CycleKanaMark` | カーソル直前 1 文字を清音 → 濁音 → 半濁音 → 小書き の循環で置き換える |
+| `ApplySmall` | 同じ経路で `kana::apply_small` を適用し、カーソル直前 1 文字を小書きへ強制する（つ→っ、あ→ぁ。既に小書き・対象外の文字では読みを変えない）。`Idle` / `LatinComposing` では `handled = false` |
 | `MoveComposingCursor` / `SelectSegmentAtSurfaceOffset` / `ResizeSegment` / `FocusSegment` | 読みカーソル移動、文節タップ選択、区切り伸縮、文節フォーカス移動 |
 | `Convert` / `SelectCandidate` / `Commit` / `Backspace` | 変換開始（Space 相当）、候補選択、確定、削除 |
 | `SuggestEnglish` | 変換状態を変えずに `Converter::suggest_english_words(prefix, limit)` の候補を返す |
