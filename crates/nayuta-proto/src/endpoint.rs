@@ -64,10 +64,11 @@ fn macos_socket_path(tmp: Option<&std::ffi::OsStr>, uid: u32) -> String {
     if tmp.is_empty() {
         return fallback;
     }
-    let mut path = std::path::PathBuf::from(tmp);
-    path.push(format!("nayuta-{uid}"));
-    path.push("daemon.sock");
-    let candidate = path.to_string_lossy().into_owned();
+    // Always join with `/` rather than `PathBuf::push` so this macOS path helper and its unit
+    // tests behave identically even when the test suite runs on Windows.
+    let base = tmp.to_string_lossy();
+    let trimmed = base.trim_end_matches('/');
+    let candidate = format!("{trimmed}/nayuta-{uid}/daemon.sock");
     if candidate.len() < MACOS_SOCKET_PATH_MAX {
         candidate
     } else {

@@ -332,7 +332,8 @@ fn generated_header_compiles_as_c_and_cpp() {
     );
 
     // C++20 consumers (frontends/fcitx5, frontends/windows): the header must carry the
-    // `extern "C"` guard so the Rust symbols are not mangled.
+    // `extern "C"` guard so the Rust symbols are not mangled. `-x c++` avoids Apple clang++
+    // rejecting a `.c` input under `-Werror,-Wdeprecated`.
     let cpp = std::process::Command::new("c++")
         .arg("-fsyntax-only")
         .arg("-std=c++20")
@@ -341,6 +342,7 @@ fn generated_header_compiles_as_c_and_cpp() {
         .arg("-Werror")
         .arg("-I")
         .arg(&header_dir)
+        .args(["-x", "c++"])
         .arg(&smoke)
         .output()
         .expect("c++ should be available for the C++ ABI smoke test");
@@ -372,11 +374,14 @@ fn generated_header_compiles_as_c_and_cpp() {
                 ("c++", "-std=c++20", "nayuta_cpp_smoke"),
             ] {
                 let binary = std::env::temp_dir().join(binary_name);
-                let link = std::process::Command::new(compiler)
-                    .arg(std_flag)
-                    .arg("-I")
-                    .arg(&header_dir)
-                    .arg(&smoke)
+                let mut cmd = std::process::Command::new(compiler);
+                cmd.arg(std_flag).arg("-I").arg(&header_dir);
+                if compiler == "c++" {
+                    cmd.args(["-x", "c++"]).arg(&smoke).args(["-x", "none"]);
+                } else {
+                    cmd.arg(&smoke);
+                }
+                let link = cmd
                     .arg(&static_lib)
                     .arg("-o")
                     .arg(&binary)
