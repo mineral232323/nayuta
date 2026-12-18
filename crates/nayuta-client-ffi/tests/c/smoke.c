@@ -79,6 +79,12 @@ int main(void) {
     NayutaKeyEvent enter = make_key(NAYUTA_KEY_ENTER, 0);
     consume_update(nayuta_session_process_key(client, session, enter, NULL, NULL));
 
+    /* macOS JIS かな: a mode key, resolved against the keymap and never composed. A NULL keymap
+     * is allowed and means "not a mode key". */
+    NayutaKeyEvent named_kana = make_key(NAYUTA_KEY_KANA, 0);
+    (void)nayuta_keymap_resolve(NULL, &named_kana, true, false);
+    consume_update(nayuta_session_process_key(client, session, named_kana, NULL, NULL));
+
     consume_update(nayuta_session_trigger_live_convert(client, session, NULL, NULL));
     consume_update(nayuta_session_select_candidate(client, session, 0, NULL, NULL));
     consume_update(nayuta_session_focus_out(client, session));
@@ -96,6 +102,8 @@ int main(void) {
     consume_update(nayuta_session_select_candidate(NULL, 0, 0, NULL, NULL));
     consume_update(nayuta_session_focus_out(NULL, 0));
     consume_update(nayuta_session_reset(NULL, 0));
+    (void)nayuta_keymap_resolve(NULL, &named_kana, false, false);
+    consume_update(nayuta_session_process_key(NULL, 0, named_kana, NULL, NULL));
     nayuta_ui_update_free(NULL);
     return 0;
 }

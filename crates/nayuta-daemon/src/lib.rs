@@ -848,6 +848,12 @@ fn start_engine_load(
 }
 
 fn serve_connection(shared: Arc<Shared>, mut stream: LocalSocketStream) {
+    // macOS / BSD では accept() したソケットがリスナーの O_NONBLOCK を継承し、
+    // interprocess の ListenerNonblockingMode::Accept が false を戻さないため、ここで明示的に解除する。
+    if let Err(error) = stream.set_nonblocking(false) {
+        tracing::debug!("failed to clear nonblocking mode on accepted stream: {error}");
+        return;
+    }
     loop {
         let request = match read_frame::<_, Request>(&mut stream) {
             Ok(Some(request)) => request,

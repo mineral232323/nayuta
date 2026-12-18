@@ -294,6 +294,7 @@ pub fn score_candidates_i8_batch(
 
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
+#[allow(clippy::too_many_arguments)]
 unsafe fn score_batch_neon(
     query_i8: &[i8],
     query_scale: f32,

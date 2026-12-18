@@ -110,7 +110,7 @@ class DebugApi(private val context: Context) {
         "segments" -> engineSegments(args)
         "settings" -> settings(args)
         "wait" -> wait(args)
-        "open_editor" -> openEditor()
+        "open_editor" -> openEditor(args)
         "screenshot" -> throw DebugToolException(
             "screenshot は GET /v1/screenshot.png で取得してください",
             code = "bad_request",
@@ -601,12 +601,25 @@ class DebugApi(private val context: Context) {
         )
     }
 
-    private fun openEditor(): Json.Obj {
+    /**
+     * テスト入力画面を開く。
+     *
+     * `hero` を付けると、入力欄をキーボードの直前へ寄せた撮影用のレイアウトになる
+     * （LP の画面録画で、入力中の文字とキーボードを 1 枚に収めるため）。
+     */
+    private fun openEditor(args: Json.Obj): Json.Obj {
+        // すでに開いているときは新しいレイアウトを反映できないので、作り直す
+        val layoutChanged = args.fields.containsKey("hero") || args.fields.containsKey("field_lines")
         val intent = Intent(context, TestInputActivity::class.java).addFlags(
             Intent.FLAG_ACTIVITY_NEW_TASK or
                 Intent.FLAG_ACTIVITY_SINGLE_TOP or
                 Intent.FLAG_ACTIVITY_REORDER_TO_FRONT,
         )
+        if (layoutChanged) {
+            intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            args.bool("hero")?.let { intent.putExtra("hero", it) }
+            args.int("field_lines")?.let { intent.putExtra("field_lines", it) }
+        }
         context.startActivity(intent)
         val ready = try {
             KeyboardDriver.waitForView(6000)
@@ -616,6 +629,7 @@ class DebugApi(private val context: Context) {
         }
         return json(
             "opened" to true,
+            "hero" to args.bool("hero"),
             "keyboard_ready" to ready,
             "state" to stateJson(),
         )

@@ -69,6 +69,7 @@ sudo apt install "./nayuta_${ver}_amd64.deb"
 - [Linux インストールガイド](INSTALL_LINUX.md)
 - [Windows 実機検証の引き継ぎ](HANDOFF_WINDOWS.md)
 - [Windows フロントエンド](../../frontends/windows/README.md)
+- [macOS 版 実装・検証計画](MACOS_PLAN.md)
 
 ## ビルド
 

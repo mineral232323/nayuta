@@ -1,0 +1,13 @@
+/*
+  入力ソース一覧（システム設定 → キーボード → 入力ソース）に出す日本語表示名。
+
+  Info.plist のキー名がそのままキーになる点に注意。モード名は
+  ComponentInputModeDict → tsInputModeListKey のモード ID と完全一致させること
+  （ずれるとメニューバーが英語のモード ID をそのまま表示してしまう）。
+*/
+
+"CFBundleName" = "Nayuta";
+"NSHumanReadableCopyright" = "Copyright 2026 Nayuta contributors";
+
+"dev.nayuta.inputmethod.Nayuta.Japanese" = "ひらがな";
+"dev.nayuta.inputmethod.Nayuta.Roman" = "英数";

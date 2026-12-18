@@ -31,6 +31,8 @@ docs/images/
 /target/
 **/build/
 **/build-*/
+/frontends/macos/.build/
+/frontends/macos/.swiftpm/
 
 # C++ / ネイティブ依存のビルド生成物
 /.deps/

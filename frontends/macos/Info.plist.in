@@ -1,0 +1,113 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Nayuta.app（macOS 版 InputMethodKit フロントエンド）のバンドル定義テンプレート。
+
+  packaging/macos/build-bundle.sh が CFBundleShortVersionString / CFBundleVersion の
+  バージョンプレースホルダを `git describe` の結果で置換して Nayuta.app/Contents/Info.plist を
+  生成する（生成物を直接置かないこと）。
+
+  IMKit はこのファイルの 3 つのキーだけを見て常駐サーバを起動する:
+    - InputMethodConnectionName        … mach サービスの接続名
+    - InputMethodServerControllerClass … IMKServer が生成するコントローラクラス名
+    - ComponentInputModeDict           … メニューバーに出る入力モード（あ / A）
+  コントローラクラス名は Swift のモジュール名を付けずに `NayutaInputController` と書く。
+  ソース側も `@objc(NayutaInputController)` で Objective-C ランタイム名を固定しているため、
+  Swift のモジュール名（NayutaIM）がクラス名に混ざって解決に失敗する事故を避けられる。
+-->
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>ja</string>
+	<key>CFBundleExecutable</key>
+	<string>Nayuta</string>
+	<key>CFBundleIdentifier</key>
+	<string>dev.nayuta.inputmethod.Nayuta</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>Nayuta</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>@VERSION@</string>
+	<key>CFBundleVersion</key>
+	<string>@VERSION@</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>13.0</string>
+	<key>NSHumanReadableCopyright</key>
+	<string>Copyright 2026 Nayuta contributors</string>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
+
+	<!-- Dock には出さず、常駐 IME としてだけ動かす（候補パネルとメニューは表示できる）。 -->
+	<key>LSUIElement</key>
+	<true/>
+
+	<!-- Mint 系では CapsLock を「英数」として扱う。US 配列でも JIS と同じ操作感になる。 -->
+	<key>TICapsLockLanguageSwitchCapable</key>
+	<true/>
+
+	<!-- 外部ディスプレイへウィンドウを出しても GPU を切り替えられるようにする（候補パネル用）。 -->
+	<key>NSSupportsAutomaticGraphicsSwitching</key>
+	<true/>
+
+	<!-- TISRegisterInputSource で入力ソース DB を再走査させるときの識別子。 -->
+	<key>TISInputSourceID</key>
+	<string>dev.nayuta.inputmethod.Nayuta</string>
+	<key>TISIntendedLanguage</key>
+	<string>ja</string>
+
+	<!-- IMKServer が待ち受ける mach サービス名。main.swift が同じ値を読む。 -->
+	<key>InputMethodConnectionName</key>
+	<string>dev.nayuta.inputmethod.Nayuta_Connection</string>
+	<key>InputMethodServerControllerClass</key>
+	<string>NayutaInputController</string>
+
+	<!--
+	  入力モード（システム設定の入力ソース一覧・メニューバーの「あ / A」）。
+	  - Japanese: かな入力。既定モードなので tsInputModeDefaultKey を立てる。
+	  - Roman:    直接入力。メニューからは選べるがスクリプトの主言語ではないので
+	              tsInputModePrimaryInScriptKey は立てない。
+	  アイコンは Contents/Resources/ 直下のテンプレート PDF を指す（拡張子まで書く）。
+	-->
+	<key>ComponentInputModeDict</key>
+	<dict>
+		<key>tsInputModeListKey</key>
+		<dict>
+			<key>dev.nayuta.inputmethod.Nayuta.Japanese</key>
+			<dict>
+				<key>TISIntendedLanguage</key>
+				<string>ja</string>
+				<key>tsInputModeCharacterRepertoireKey</key>
+				<array>
+					<string>Jpan</string>
+				</array>
+				<key>tsInputModeDefaultKey</key>
+				<true/>
+				<key>tsInputModeIsVisibleKey</key>
+				<true/>
+				<key>tsInputModeMenuIconFileKey</key>
+				<string>menu_hiragana.pdf</string>
+				<key>tsInputModePrimaryInScriptKey</key>
+				<true/>
+			</dict>
+			<key>dev.nayuta.inputmethod.Nayuta.Roman</key>
+			<dict>
+				<key>TISIntendedLanguage</key>
+				<string>en</string>
+				<key>tsInputModeIsVisibleKey</key>
+				<true/>
+				<key>tsInputModeMenuIconFileKey</key>
+				<string>menu_alphanumeric.pdf</string>
+			</dict>
+		</dict>
+		<!-- メニューバーのアイコンを切り替えるときの並び順。先頭が既定の表示順になる。 -->
+		<key>tsVisibleInputModeOrderedArrayKey</key>
+		<array>
+			<string>dev.nayuta.inputmethod.Nayuta.Japanese</string>
+			<string>dev.nayuta.inputmethod.Nayuta.Roman</string>
+		</array>
+	</dict>
+</dict>
+</plist>
