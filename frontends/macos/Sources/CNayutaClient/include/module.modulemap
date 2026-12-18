@@ -1,0 +1,4 @@
+module CNayutaClient {
+    header "nayuta_client_bridge.h"
+    export *
+}

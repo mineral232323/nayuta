@@ -334,7 +334,8 @@ fn generated_header_compiles_as_c_and_cpp() {
     );
 
     // C++20 consumers (frontends/fcitx5, frontends/windows): the header must carry the
-    // `extern "C"` guard so the Rust symbols are not mangled.
+    // `extern "C"` guard so the Rust symbols are not mangled. `-x c++` avoids Apple clang++
+    // rejecting a `.c` input under `-Werror,-Wdeprecated`.
     let cpp = std::process::Command::new("c++")
         .arg("-fsyntax-only")
         .arg("-std=c++20")
@@ -343,6 +344,7 @@ fn generated_header_compiles_as_c_and_cpp() {
         .arg("-Werror")
         .arg("-I")
         .arg(&header_dir)
+        .args(["-x", "c++"])
         .arg(&smoke)
         .output()
         .expect("c++ should be available for the C++ ABI smoke test");
@@ -374,11 +376,14 @@ fn generated_header_compiles_as_c_and_cpp() {
                 ("c++", "-std=c++20", "nayuta_cpp_smoke"),
             ] {
                 let binary = std::env::temp_dir().join(binary_name);
-                let link = std::process::Command::new(compiler)
-                    .arg(std_flag)
-                    .arg("-I")
-                    .arg(&header_dir)
-                    .arg(&smoke)
+                let mut cmd = std::process::Command::new(compiler);
+                cmd.arg(std_flag).arg("-I").arg(&header_dir);
+                if compiler == "c++" {
+                    cmd.args(["-x", "c++"]).arg(&smoke).args(["-x", "none"]);
+                } else {
+                    cmd.arg(&smoke);
+                }
+                let link = cmd
                     .arg(&static_lib)
                     .arg("-o")
                     .arg(&binary)
@@ -420,6 +425,8 @@ fn generated_header_compiles_as_c_and_cpp() {
         "nayuta_session_reset",
         "nayuta_ui_update_free",
         "NAYUTA_KEY_CHAR",
+        // macOS JIS かな: the Swift IMKit frontend resolves it through this header.
+        "NAYUTA_KEY_KANA",
         "NAYUTA_PREEDIT_AMBIGUOUS",
     ] {
         assert!(header.contains(symbol), "header is missing {symbol}");
@@ -470,6 +477,18 @@ fn keymap_and_input_mode_reach_a_cpp_frontend() {
         nayuta_keymap_resolve(keymap, &eisu, true, false),
         NayutaModeAction::NayutaModeAlphanumeric
     );
+    // macOS JIS かな opens Japanese input and keeps it open (no toggling), whether the frontend
+    // currently reports Japanese input as on or off.
+    let named_kana = code_key(NayutaKeyCode::NayutaKeyKana);
+    assert_eq!(
+        nayuta_keymap_resolve(keymap, &named_kana, false, false),
+        NayutaModeAction::NayutaModeHiragana
+    );
+    assert_eq!(
+        nayuta_keymap_resolve(keymap, &named_kana, true, false),
+        NayutaModeAction::NayutaModeHiragana,
+        "かな must not flip to 英数 when Japanese input is already on"
+    );
     let kana = code_key(NayutaKeyCode::NayutaKeyMuhenkan);
     assert_eq!(
         nayuta_keymap_resolve(keymap, &kana, true, false),
@@ -504,7 +523,20 @@ fn keymap_and_input_mode_reach_a_cpp_frontend() {
     // switch commits whatever was being composed.
     let session = nayuta_session_create(client);
     assert_ne!(session, 0);
+
+    // `NAYUTA_KEY_KANA` is a mode key, never a typed character: if it reaches the session anyway
+    // the daemon must pass it through instead of composing it.
     let mut update = take_update(nayuta_session_process_key(
+        client,
+        session,
+        code_key(NayutaKeyCode::NayutaKeyKana),
+        ptr::null(),
+        ptr::null(),
+    ));
+    assert!(!update.handled, "かな is a mode key, not typing input");
+    assert!(update.preedit.is_empty());
+
+    update = take_update(nayuta_session_process_key(
         client,
         session,
         char_key('k'),
