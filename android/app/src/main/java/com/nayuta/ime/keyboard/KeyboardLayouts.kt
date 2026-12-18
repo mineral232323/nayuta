@@ -841,15 +841,17 @@ object KeyboardLayouts {
                         longPressPopup = listOf("_", "~", "—"),
                     ),
                     symbolKey("+"),
+                    // 括弧の長押しは全角・ASCII の対応をまとめて出す（#53）。先頭は
+                    // 従来どおり ASCII のまま（長押しだけして指を離したときの出力を変えない）。
                     FlickKey(
                         label = "(",
                         center = "(",
-                        longPressPopup = listOf("[", "{", "<"),
+                        longPressPopup = listOf("[", "{", "<", "「", "『", "【", "《", "〔"),
                     ),
                     FlickKey(
                         label = ")",
                         center = ")",
-                        longPressPopup = listOf("]", "}", ">"),
+                        longPressPopup = listOf("]", "}", ">", "」", "』", "】", "》", "〕"),
                     ),
                     symbolKey("/"),
                 ),
@@ -892,12 +894,13 @@ object KeyboardLayouts {
 
     /**
      * 記号 2 ページ目。1 ページ目で出せない記号・通貨・数学記号をまとめ、
-     * 2 ページで印刷可能 ASCII 記号 32 種をすべて網羅する。
+     * 2 ページで印刷可能 ASCII 記号 32 種をすべて網羅する。日本語の括弧
+     * （『』【】〈〉《》〔〕）もここにまとめる。
      *
      * ```
      *  ~ ` | • √ π ÷ × § Δ
      *  £ ¢ € ¥ ^ ° = { } \
-     *  123 % © ® ™ ✓ [ ] ⌫
+     *  123 % © ® ™ 「」 ✓ [ ] ⌫
      *  ABC あa < 空白 > ⏎
      * ```
      */
@@ -907,15 +910,24 @@ object KeyboardLayouts {
             KeyboardRow("£¢€¥^°={}\\".map { symbolKey(it.toString()) }),
             KeyboardRow(
                 listOf(
-                    symbolToggleKey(1.5f),
+                    symbolToggleKey(1f),
                     symbolKey("%"),
                     symbolKey("©"),
                     symbolKey("®"),
                     symbolKey("™"),
+                    // 日本語の括弧。1 ページ目の ( ) の長押しにも全角の括弧が並ぶが、
+                    // よく使う「はここから 1 タップで、」『』【】〈〉は長押しポップアップで出す。
+                    // 記号ページは QWERTY 入力方式でフリック方向を扱わないため、
+                    // 代替の括弧はフリックではなく長押しポップアップに載せる（#53）。
+                    FlickKey(
+                        label = "「」",
+                        center = "「",
+                        longPressPopup = listOf("」", "『", "』", "【", "】", "〈", "〉"),
+                    ),
                     symbolKey("✓"),
                     symbolKey("["),
                     symbolKey("]"),
-                    deleteKey(1.5f),
+                    deleteKey(1f),
                 ),
             ),
             KeyboardRow(

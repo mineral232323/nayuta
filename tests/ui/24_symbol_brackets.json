@@ -1,0 +1,27 @@
+{
+  "name": "記号ページから日本語の括弧を出せる",
+  "description": "issue #53。記号 2 ページ目の 「」 キーはタップで 「、長押しで 」 を出す。1 ページ目の ( の長押しの先頭は従来どおり ASCII の [ のまま。",
+  "steps": [
+    {"set": {"live_delay_ms": 0, "alphabet_layout": 0, "auto_capitalize": false}},
+    {"clear": true},
+    {"clear_editor": true},
+    {"press": "ALPHABET_TOGGLE"},
+    {"expect": {"mode": "ALPHABET"}},
+    {"tap": "123"},
+    {"expect": {"mode": "SYMBOL"}},
+    {"tap": "=\\<"},
+    {"expect": {"mode": "SYMBOL_2"}},
+    {"tap": "「」"},
+    {"expect": {"editor_contains": "「"}},
+    {"long_press": "「」", "hold_ms": 800},
+    {"expect": {"editor_contains": "「」"}},
+    {"tap": "123"},
+    {"expect": {"mode": "SYMBOL"}},
+    {"tap": "("},
+    {"expect": {"editor_contains": "「」("}},
+    {"long_press": "(", "hold_ms": 800},
+    {"expect": {"editor_contains": "「」(["}},
+    {"tap": "ABC"},
+    {"expect": {"mode": "ALPHABET"}}
+  ]
+}
