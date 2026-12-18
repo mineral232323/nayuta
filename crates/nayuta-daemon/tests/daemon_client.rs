@@ -27,17 +27,20 @@ struct Fixture {
     _dir: tempfile::TempDir,
     socket: PathBuf,
     data: PathBuf,
+    config_path: PathBuf,
 }
 
 fn fixture(name: &str) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join(format!("{name}.sock"));
     let data = dir.path().join("data");
+    let config_path = dir.path().join("config.toml");
     std::fs::create_dir_all(&data).unwrap();
     Fixture {
         _dir: dir,
         socket,
         data,
+        config_path,
     }
 }
 
@@ -46,6 +49,7 @@ fn start(fixture: &Fixture) -> DaemonHandle {
         socket: fixture.socket.to_string_lossy().into_owned(),
         assets: assets_dir(),
         data: Some(fixture.data.clone()),
+        config_path: fixture.config_path.clone(),
         live_ms: 500,
         intra_threads: Some(2),
         ..DaemonConfig::default()
@@ -219,6 +223,7 @@ fn a_second_daemon_on_the_same_socket_refuses_to_bind() {
         socket: fixture.socket.to_string_lossy().into_owned(),
         assets: None,
         data: Some(fixture.data.clone()),
+        config_path: fixture.config_path.clone(),
         live_ms: 500,
         intra_threads: None,
         ..DaemonConfig::default()
@@ -326,8 +331,32 @@ fn concurrent_clients_are_served_on_their_own_sessions() {
 
 #[test]
 fn client_auto_spawns_the_daemon_binary() {
+    struct EnvRestore {
+        config: Option<std::ffi::OsString>,
+        data: Option<std::ffi::OsString>,
+    }
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            match &self.config {
+                Some(v) => std::env::set_var(nayuta_proto::CONFIG_PATH_ENV, v),
+                None => std::env::remove_var(nayuta_proto::CONFIG_PATH_ENV),
+            }
+            match &self.data {
+                Some(v) => std::env::set_var(nayuta_engine::DATA_ENV, v),
+                None => std::env::remove_var(nayuta_engine::DATA_ENV),
+            }
+        }
+    }
+
     let fixture = fixture("auto-spawn");
     let binary = PathBuf::from(env!("CARGO_BIN_EXE_nayuta-daemon"));
+    let _restore = EnvRestore {
+        config: std::env::var_os(nayuta_proto::CONFIG_PATH_ENV),
+        data: std::env::var_os(nayuta_engine::DATA_ENV),
+    };
+    // 子プロセスがユーザーの本物の config.toml / data_dir を触らないよう隔離する。
+    std::env::set_var(nayuta_proto::CONFIG_PATH_ENV, &fixture.config_path);
+    std::env::set_var(nayuta_engine::DATA_ENV, &fixture.data);
 
     let mut client = NayutaClient::connect_or_spawn(ClientConfig {
         endpoint: fixture.socket.to_string_lossy().into_owned(),
@@ -384,6 +413,7 @@ fn socket_inside_a_preexisting_directory_keeps_its_permissions() {
         socket: socket.to_string_lossy().into_owned(),
         assets: None,
         data: Some(data),
+        config_path: dir.path().join("config.toml"),
         live_ms: 500,
         intra_threads: None,
         ..DaemonConfig::default()
@@ -419,6 +449,7 @@ fn socket_directly_in_the_system_temp_dir_binds() {
         socket: socket.to_string_lossy().into_owned(),
         assets: None,
         data: Some(data.path().to_path_buf()),
+        config_path: data.path().join("config.toml"),
         live_ms: 500,
         intra_threads: None,
         ..DaemonConfig::default()

@@ -142,6 +142,7 @@ fn c_abi_round_trip_and_clean_free() {
         socket: socket.to_string_lossy().into_owned(),
         assets: Some(assets),
         data: Some(data),
+        config_path: dir.path().join("config.toml"),
         live_ms: 500,
         intra_threads: Some(1),
         ..DaemonConfig::default()
@@ -444,6 +445,7 @@ fn keymap_and_input_mode_reach_a_cpp_frontend() {
         socket: socket.to_string_lossy().into_owned(),
         assets: Some(assets),
         data: Some(data),
+        config_path: dir.path().join("config.toml"),
         intra_threads: Some(1),
         ..DaemonConfig::default()
     })
