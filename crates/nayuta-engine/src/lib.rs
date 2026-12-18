@@ -9,7 +9,7 @@
 //! 2. [`BoundaryKatakanaModel`]（`model/boundary_katakana.onnx`）で境界・カタカナ確率を予測。
 //! 3. Stage 1 の n-best（最大 4 本）を取り、カスケード条件を満たしたときだけ
 //!    [`SurfaceRefiner`] の Phase C 経路比較を走らせる。
-//! 4. 文節候補は [品詞付きユーザー辞書](UserDictionary) → 英語 → Stage 1 候補 →
+//! 4. 文節候補は [品詞付きユーザー辞書](UserDictionary) → 英語 → Stage 1 候補 → 括弧の別表記 →
 //!    カタカナ → 複合数詞 → ひらがな読み、の順に組み立て、末尾の予約枠を必ず確保する。
 //! 5. 手動選択は [`ChoiceLearner`]（`choice_learner.json`）へ記録し、次回の候補順へ
 //!    有界ボーナスとして反映する。
@@ -22,6 +22,7 @@
 mod asset_fd;
 mod assets;
 mod bert;
+pub mod brackets;
 mod engine;
 mod english;
 mod english_words;

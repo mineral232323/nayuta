@@ -1051,6 +1051,13 @@ impl Converter for NayutaEngine {
             }
             push(&path.text, &mut out);
         }
+        // 括弧だけの読みは、同じ種類の別表記を候補に並べる（（ → 「 『 【 …、#53）。
+        for variant in crate::brackets::variants(reading) {
+            if out.len() >= MAX_SUGGESTIONS {
+                break;
+            }
+            push(&variant, &mut out);
+        }
         for surface in &contextual {
             if out.len() >= MAX_SUGGESTIONS {
                 break;
@@ -1181,6 +1188,10 @@ impl Converter for NayutaEngine {
         }
         for surface in &contextual {
             push(surface, &mut out);
+        }
+        // 括弧だけの読みは、同じ種類の別表記を候補に並べる（#53）。
+        for variant in crate::brackets::variants(reading) {
+            push(&variant, &mut out);
         }
         push(&hira2kata(reading), &mut out);
         if let Some(numeral) = crate::numeral::parse_compound(reading) {

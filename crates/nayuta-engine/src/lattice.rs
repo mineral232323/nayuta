@@ -205,7 +205,8 @@ impl fmt::Debug for SegmentCandidateInput<'_> {
 ///
 /// 並びは
 /// `[0] 採用表記 → ユーザー辞書（先頭固定） → 英語 → Stage 1 スパン候補
-/// → ユーザー辞書（文脈優先） → カタカナ → 複合数詞 → ひらがな読み`
+/// → ユーザー辞書（文脈優先） → 括弧の別表記（[crate::brackets]） → カタカナ → 複合数詞
+/// → ひらがな読み`
 /// で、**末尾 3 枠は辞書候補が上限を埋めても必ず確保する**（設計書 §5.1 / #55）。
 pub fn build_segment_candidates(input: &SegmentCandidateInput<'_>) -> Vec<String> {
     let limit = input.limit.max(1);
@@ -235,6 +236,11 @@ pub fn build_segment_candidates(input: &SegmentCandidateInput<'_>) -> Vec<String
     }
     for surface in input.user_contextual {
         push_unique(&mut head, surface);
+    }
+
+    // 括弧だけの読みは、同じ種類の別表記を候補に並べる（（ → 「 『 【 …、#53）。
+    for variant in crate::brackets::variants(input.reading) {
+        push_unique(&mut head, &variant);
     }
 
     // 予約枠（カタカナ・複合数詞・ひらがな読み）。head に既にあるものは詰める。
@@ -490,6 +496,39 @@ mod tests {
         // 辞書候補で埋まってもカタカナとひらがな読みは末尾に必ず残る。
         assert!(out.contains(&"キョウ".to_string()), "got {out:?}");
         assert!(out.contains(&"きょう".to_string()), "got {out:?}");
+    }
+
+    #[test]
+    fn segment_candidates_offer_the_other_brackets() {
+        // 括弧だけの読みは、辞書候補が無くても別表記が候補に並ぶ（#53）。
+        let out = build_segment_candidates(&SegmentCandidateInput {
+            chosen: "（",
+            reading: "（",
+            user_leading: &[],
+            user_contextual: &[],
+            english: None,
+            span_candidates: &[],
+            bonus: None,
+            limit: MAX_CANDIDATES,
+        });
+        assert_eq!(out[0], "（");
+        assert!(out.contains(&"「".to_string()), "got {out:?}");
+        assert!(out.contains(&"【".to_string()), "got {out:?}");
+        assert!(out.contains(&"(".to_string()), "got {out:?}");
+        assert!(out.len() <= MAX_CANDIDATES, "got {out:?}");
+
+        // 括弧でない読みには混ざらない。
+        let plain = build_segment_candidates(&SegmentCandidateInput {
+            chosen: "カッコ",
+            reading: "かっこ",
+            user_leading: &[],
+            user_contextual: &[],
+            english: None,
+            span_candidates: &[],
+            bonus: None,
+            limit: MAX_CANDIDATES,
+        });
+        assert!(!plain.contains(&"「".to_string()), "got {plain:?}");
     }
 
     #[test]

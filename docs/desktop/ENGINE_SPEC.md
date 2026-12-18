@@ -6,6 +6,7 @@
 - `crates/nayuta-engine/src/assets.rs` — アセット / データディレクトリ探索
 - `crates/nayuta-engine/src/engine.rs` — `NayutaEngine`（パイプライン・候補組み立て）
 - `crates/nayuta-engine/src/lattice.rs` — 動作点の定数・経路融合・曖昧語判定
+- `crates/nayuta-engine/src/brackets.rs` — 括弧の別表記（`（` を変換すると `「` `『` `【` … が候補に出る）
 - `crates/nayuta-engine/src/user_dict.rs` — 品詞付き `UserDictionary`
 - `crates/nayuta-engine/src/english_words.rs` — 英単語予測・スペル補完
 - `crates/nayuta-engine/src/bert/{boundary.rs,refiner.rs,learner.rs}` — 境界モデル・Stage 2 Refiner・`ChoiceLearner`
@@ -198,6 +199,8 @@ ONNX custom metadata（未設定時の既定値）:
 | `MAX_CANDIDATES` | `8` | 1 文節に返す候補の上限（`BERT_MAX_CANDIDATES` と同値） |
 | `RESERVED_TAIL_SLOTS` | `3` | 文節候補の末尾に必ず確保する枠（カタカナ・複合数詞・ひらがな読み） |
 | `MAX_SUGGESTIONS` | `9` | `convert` が返す候補文の最大件数 |
+
+括弧だけの読み（`（` `）` `（）` `(` `()` など）は、[`brackets::variants`] が同じ種類（開き / 閉じ / 組）の別表記を最大 8 件返し、文節候補と `convert` の両方に並ぶ（#53）。全角を先、半角（`(` `[` `{`）を末尾に置く。
 
 ### 3.2 カスケード判定
 
