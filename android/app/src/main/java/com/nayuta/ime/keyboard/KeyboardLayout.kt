@@ -259,6 +259,8 @@ data class KeyboardLayout(
     val shiftState: ShiftState = ShiftState.OFF,
     /** 現在の Enter アクション種別（描画・テスト参照用）。 */
     val enterAction: EnterActionType = EnterActionType.DONE,
+    /** このレイアウトが属する入力モード（「あa」インジケータの判定に使用）。 */
+    val mode: KeyboardMode = KeyboardMode.KANA,
 )
 
 /** かな入力と英数入力のモード。 */

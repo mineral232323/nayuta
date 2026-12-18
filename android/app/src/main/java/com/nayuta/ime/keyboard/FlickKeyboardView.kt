@@ -415,18 +415,30 @@ class FlickKeyboardView @JvmOverloads constructor(
         isPressedKey: Boolean,
     ) {
         functionLabelPaint.textSize = sp(13.5f)
-        functionLabelPaint.color = when (key.visualStyle) {
+        val textColor = when (key.visualStyle) {
             KeyVisualStyle.ACCENT -> KeyboardColors.accentKeyText
             KeyVisualStyle.ACTIVE -> KeyboardColors.activeKeyText
             KeyVisualStyle.LOCKED -> KeyboardColors.lockedKeyText
             KeyVisualStyle.NORMAL, KeyVisualStyle.FUNCTION -> KeyboardColors.keyText
         }
-        canvas.drawText(
-            key.label,
-            rect.centerX(),
-            baselineFor(functionLabelPaint, rect.centerY()),
-            functionLabelPaint,
-        )
+        if (isModeToggleKey(key)) {
+            drawModeToggleLabel(
+                canvas = canvas,
+                rect = rect,
+                paint = functionLabelPaint,
+                mode = layout.mode,
+                defaultColor = textColor,
+                minSizePx = dp(7f),
+            )
+        } else {
+            functionLabelPaint.color = textColor
+            canvas.drawText(
+                key.label,
+                rect.centerX(),
+                baselineFor(functionLabelPaint, rect.centerY()),
+                functionLabelPaint,
+            )
+        }
         if (key.flickLabels.isNotEmpty()) {
             drawSubLabels(canvas, rect, isPressedKey, key.flickLabels.toList())
         }

@@ -762,6 +762,7 @@ object KeyboardLayouts {
             inputBehavior = InputBehavior.FLICK,
             shiftState = shiftState,
             enterAction = editorContext.enterAction,
+            mode = KeyboardMode.ALPHABET,
         )
     }
 
@@ -787,6 +788,7 @@ object KeyboardLayouts {
             alphabet12Key(shiftState, editorContext)
 
         else -> alphabetQwerty(shiftState, numberRow, editorContext, arrangement)
+            .copy(mode = KeyboardMode.ALPHABET)
     }
 
     /** 既存互換オーバーロード。 */
@@ -889,6 +891,7 @@ object KeyboardLayouts {
             heightScale = ALPHA_HEIGHT_SCALE,
             inputBehavior = InputBehavior.QWERTY,
             enterAction = editorContext.enterAction,
+            mode = KeyboardMode.SYMBOL,
         )
     }
 
@@ -947,6 +950,7 @@ object KeyboardLayouts {
             heightScale = ALPHA_HEIGHT_SCALE,
             inputBehavior = InputBehavior.QWERTY,
             enterAction = editorContext.enterAction,
+            mode = KeyboardMode.SYMBOL_2,
         )
     }
 
@@ -993,10 +997,10 @@ object KeyboardLayouts {
             arrangement = arrangement,
         )
 
-        KeyboardMode.NUMBER -> KeyboardLayout(numberRows)
+        KeyboardMode.NUMBER -> KeyboardLayout(numberRows, mode = KeyboardMode.NUMBER)
         KeyboardMode.SYMBOL -> symbolPage1(editorContext)
         KeyboardMode.SYMBOL_2 -> symbolPage2(editorContext)
-    }
+    }.copy(mode = mode)
 
     /** 既存互換オーバーロード。 */
     fun forMode(mode: KeyboardMode): KeyboardLayout =

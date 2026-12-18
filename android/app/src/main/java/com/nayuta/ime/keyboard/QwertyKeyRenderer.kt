@@ -82,7 +82,7 @@ class QwertyKeyRenderer(
                     touchState.pressedCol == columnIndex
                 // 数字行（5 行構成の先頭行）だけラベルを小さくする。
                 val isNumberRow = rowIndex == 0 && layout.rows.size >= 5
-                drawKey(canvas, rect, key, pressed, metrics, isNumberRow, touchState)
+                drawKey(canvas, rect, key, pressed, metrics, isNumberRow, touchState, layout.mode)
             }
         }
 
@@ -113,6 +113,7 @@ class QwertyKeyRenderer(
         metrics: KeyboardMetrics,
         isNumberRow: Boolean,
         touchState: QwertyTouchState,
+        mode: KeyboardMode,
     ) {
         val radius = metrics.cornerRadiusDp * density
         drawKeySurface(canvas, rect, key, pressed, radius, metrics)
@@ -120,7 +121,7 @@ class QwertyKeyRenderer(
         when (key) {
             is FlickKey -> drawFlickKeyLabel(canvas, rect, key, metrics, isNumberRow)
             is FunctionKey ->
-                drawFunctionKeyLabel(canvas, rect, key, metrics, touchState)
+                drawFunctionKeyLabel(canvas, rect, key, metrics, touchState, mode)
 
             is SpacerKey -> Unit
         }
@@ -230,12 +231,23 @@ class QwertyKeyRenderer(
         key: FunctionKey,
         metrics: KeyboardMetrics,
         touchState: QwertyTouchState,
+        mode: KeyboardMode,
     ) {
         val textColor = textColorOf(key)
         // Enter の改行アイコン「↵」は端末フォント依存で極端に小さく見えるため、
         // ベクターパスで視認性の高い折れ矢印を描く。
         if (key.action == KeyAction.ENTER && key.label == "↵") {
             drawReturnIcon(canvas, rect, textColor)
+        } else if (isModeToggleKey(key)) {
+            functionLabelPaint.textSize = sp(metrics.functionLabelSp)
+            drawModeToggleLabel(
+                canvas = canvas,
+                rect = rect,
+                paint = functionLabelPaint,
+                mode = mode,
+                defaultColor = textColor,
+                minSizePx = dp(7f),
+            )
         } else {
             functionLabelPaint.color = textColor
             val isSingleSymbol = key.label.length == 1
