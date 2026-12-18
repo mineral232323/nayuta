@@ -6,36 +6,40 @@ import com.nayuta.ime.update.UpdateManager
  * 設定画面の階層。
  *
  * トップ（[HOME]）に 6 つのカテゴリを並べ、それぞれの詳細画面へ進む 2 階層構成。
- * 画面そのものの組み立ては [com.nayuta.ime.SettingsActivity] が行い、ここは
- * 「どの画面がどれで、タイトルは何か」という純粋な対応表だけを持つ。
+ * 6 カテゴリは Rust の `SettingsCatalog::categories(Platform::Android)` と 1:1 で対応する
+ * （`docs/rust-unification.md` §5.4）。画面そのものの組み立ては
+ * [com.nayuta.ime.SettingsActivity] が行い、ここは「どの画面がどれで、タイトルは何か」
+ * という純粋な対応表だけを持つ。
+ *
+ * ここは Android の API を触らないので、Robolectric 無しの JVM 単体テストで検証できる。
+ * カタログの ID・日本語タイトルとの一致は `SettingsCatalogTest`（Robolectric）が見る。
  */
 enum class SettingsScreen {
     /** トップ画面（戻る矢印なし）。 */
     HOME,
 
-    /** 変換・AI。 */
+    /** 変換・学習（カタログ `conversion`）。 */
     CONVERSION,
 
-    /** キーボード・見た目。 */
+    /** 英字入力（カタログ `english`）。 */
+    ENGLISH,
+
+    /** キーボード・操作（カタログ `keyboard`）。 */
     KEYBOARD,
 
-    /** 英字入力。 */
-    ALPHABET,
+    /** ユーザー辞書（カタログ `user_dict`）。 */
+    USER_DICT,
 
-    /** 辞書・学習データ。 */
-    DATA,
+    /** 試打スペース（カタログ `playground`）。 */
+    PLAYGROUND,
 
-    /** アップデート。 */
-    UPDATE,
-
-    /** アプリ情報・ツール。 */
-    ABOUT,
+    /** ステータス・アップデート（カタログ `status`）。 */
+    STATUS,
 }
 
 /**
  * 画面遷移・タイトル・トップ画面のサマリ文を組み立てる純関数群。
  *
- * Android の API を触らないので、Robolectric 無しの JVM 単体テストで検証できる。
  * （[UpdateManager.UpdateState] は値クラスとしてのみ参照する）
  */
 object SettingsNavigation {
@@ -46,16 +50,61 @@ object SettingsNavigation {
     /** トップ画面のタイトル。 */
     private const val HOME_TITLE = "Nayuta 設定"
 
+    // ---- Rust カタログのカテゴリ ID（`catalog.rs` の `CATEGORY_*`） ----
+
+    /** 変換・学習。 */
+    const val CATEGORY_CONVERSION = "conversion"
+
+    /** 英字入力。 */
+    const val CATEGORY_ENGLISH = "english"
+
+    /** キーボード・操作。 */
+    const val CATEGORY_KEYBOARD = "keyboard"
+
+    /** ユーザー辞書。 */
+    const val CATEGORY_USER_DICT = "user_dict"
+
+    /** 試打スペース。 */
+    const val CATEGORY_PLAYGROUND = "playground"
+
+    /** ステータス・アップデート。 */
+    const val CATEGORY_STATUS = "status"
+
     /** 画面のツールバータイトル。 */
     fun titleOf(screen: SettingsScreen): String = when (screen) {
         SettingsScreen.HOME -> HOME_TITLE
-        SettingsScreen.CONVERSION -> "変換・AI"
-        SettingsScreen.KEYBOARD -> "キーボード・見た目"
-        SettingsScreen.ALPHABET -> "英字入力"
-        SettingsScreen.DATA -> "辞書・学習データ"
-        SettingsScreen.UPDATE -> "アップデート"
-        SettingsScreen.ABOUT -> "アプリ情報・ツール"
+        SettingsScreen.CONVERSION -> "変換・学習"
+        SettingsScreen.ENGLISH -> "英字入力"
+        SettingsScreen.KEYBOARD -> "キーボード・操作"
+        SettingsScreen.USER_DICT -> "ユーザー辞書"
+        SettingsScreen.PLAYGROUND -> "試打スペース"
+        SettingsScreen.STATUS -> "ステータス・アップデート"
     }
+
+    /**
+     * Rust カタログのカテゴリ ID（トップ画面は null）。
+     *
+     * 各画面はこの ID でカタログを引き、項目のタイトル・説明・選択肢を描く。
+     */
+    fun categoryIdOf(screen: SettingsScreen): String? = when (screen) {
+        SettingsScreen.HOME -> null
+        SettingsScreen.CONVERSION -> CATEGORY_CONVERSION
+        SettingsScreen.ENGLISH -> CATEGORY_ENGLISH
+        SettingsScreen.KEYBOARD -> CATEGORY_KEYBOARD
+        SettingsScreen.USER_DICT -> CATEGORY_USER_DICT
+        SettingsScreen.PLAYGROUND -> CATEGORY_PLAYGROUND
+        SettingsScreen.STATUS -> CATEGORY_STATUS
+    }
+
+    /** トップ画面に並べる 6 カテゴリ（表示順）。 */
+    val CATEGORY_SCREENS = listOf(
+        SettingsScreen.CONVERSION,
+        SettingsScreen.ENGLISH,
+        SettingsScreen.KEYBOARD,
+        SettingsScreen.USER_DICT,
+        SettingsScreen.PLAYGROUND,
+        SettingsScreen.STATUS,
+    )
 
     /** 戻る矢印で戻る先。トップ画面は戻り先を持たない。 */
     fun parentOf(screen: SettingsScreen): SettingsScreen? =
@@ -68,11 +117,11 @@ object SettingsNavigation {
     /**
      * 起動直後に表示する画面を決める。
      *
-     * アップデート通知からの起動は、回転復元より優先してアップデート詳細を開く
+     * アップデート通知からの起動は、回転復元より優先してステータス画面を開く
      * （通知タップの意図は「更新内容を見せたい」なので）。
      */
     fun initialScreen(openUpdateIntent: Boolean, savedScreenName: String?): SettingsScreen = when {
-        openUpdateIntent -> SettingsScreen.UPDATE
+        openUpdateIntent -> SettingsScreen.STATUS
         else -> screenAt(savedScreenName)
     }
 
@@ -83,6 +132,13 @@ object SettingsNavigation {
     /** 例: 「ライブ変換 500ms ・ AI補正オン」 */
     fun conversionSummary(liveDelayMs: Int, surfaceRerank: Boolean): String =
         "ライブ変換 ${liveDelayLabel(liveDelayMs)} ・ AI補正${onOff(surfaceRerank)}"
+
+    /** 例: 「QWERTY ・ 予測候補オン」 */
+    fun englishSummary(alphabetLayoutMode: Int, englishPrediction: Boolean): String =
+        "${ALPHABET_LAYOUT_LABELS[alphabetLayoutMode.coerceIn(
+            0,
+            ALPHABET_LAYOUT_LABELS.size - 1,
+        )]} ・ 予測候補${onOff(englishPrediction)}"
 
     /** 例: 「高さ 大 ・ 感度 標準 ・ システム」 */
     fun keyboardSummary(
@@ -100,19 +156,14 @@ object SettingsNavigation {
         return "高さ $height ・ 感度 $sensitivity ・ $theme"
     }
 
-    /** 例: 「QWERTY ・ 予測候補オン」 */
-    fun alphabetSummary(alphabetLayoutMode: Int, englishPrediction: Boolean): String =
-        "${ALPHABET_LAYOUT_LABELS[alphabetLayoutMode.coerceIn(
-            0,
-            ALPHABET_LAYOUT_LABELS.size - 1,
-        )]} ・ 予測候補${onOff(englishPrediction)}"
+    /** 例: 「ユーザー辞書 12 語 ・ 品詞つき」 */
+    fun userDictSummary(userDictSize: Int): String = "ユーザー辞書 $userDictSize 語 ・ 品詞つき"
 
-    /** 例: 「ユーザー辞書 12 語 ・ 学習 34 回」 */
-    fun dataSummary(userDictSize: Int, learnerUpdates: Int): String =
-        "ユーザー辞書 $userDictSize 語 ・ 学習 $learnerUpdates 回"
+    /** 例: 「その場で試打 ・ チュートリアル」 */
+    fun playgroundSummary(): String = "その場で試打 ・ チュートリアル"
 
-    /** 例: 「v0.2.18 ・ 最新です」「v0.2.19 が利用可能」 */
-    fun updateSummary(versionName: String, state: UpdateManager.UpdateState): String {
+    /** 例: 「v0.3.4 ・ 最新です」「v0.3.5 が利用可能」 */
+    fun statusSummary(versionName: String, state: UpdateManager.UpdateState): String {
         val current = "v$versionName"
         return when (state) {
             is UpdateManager.UpdateState.Idle -> "$current ・ 未確認"
@@ -133,9 +184,27 @@ object SettingsNavigation {
         else -> null
     }
 
-    /** 例: 「テスト入力 ・ チュートリアル ・ v0.2.18」 */
-    fun aboutSummary(versionName: String): String =
-        "テスト入力 ・ チュートリアル ・ v$versionName"
+    // ------------------------------------------------------------------
+    // ステータス画面の表示文言（エンジンの状態）
+    // ------------------------------------------------------------------
+
+    /**
+     * `nativeStatusJson` の `engine_status` を日本語にする。
+     *
+     * Rust は `loading` / `ready` / `degraded` / `failed` を返す
+     * （ネイティブ未読込のメモリ内実装は `unavailable`）。
+     */
+    fun engineStatusLabel(engineStatus: String): String = when (engineStatus) {
+        "ready" -> "Ready（変換できます）"
+        "degraded" -> "Degraded（ONNX 無し・辞書のみ）"
+        "loading" -> "Loading（モデルを読み込み中）"
+        "failed" -> "Failed（エンジンを開けませんでした）"
+        else -> "利用できません（ネイティブ未読込）"
+    }
+
+    /** 例: 「境界モデル あり ・ 表記補正 あり」 */
+    fun loadedModelsLabel(hasScorer: Boolean, hasRefiner: Boolean): String =
+        "境界モデル ${present(hasScorer)} ・ 表記補正 ${present(hasRefiner)}"
 
     // ------------------------------------------------------------------
     // サマリ用のラベル
@@ -154,12 +223,14 @@ object SettingsNavigation {
     /** 英字キーボードの配列（保存値の並び。0=QWERTY / 1=12キー / 2=Dvorak）。 */
     val ALPHABET_LAYOUT_LABELS = listOf("QWERTY", "12キー", "Dvorak")
 
-    /** ライブ変換の待ち時間（0 はオフ）。 */
-    private fun liveDelayLabel(ms: Int): String = when (ms) {
+    /** ライブ変換の待ち時間（0 はオフ）。画面の値表示にも使う。 */
+    fun liveDelayLabel(ms: Int): String = when (ms) {
         0 -> "オフ"
         1000 -> "1秒"
         else -> "${ms}ms"
     }
 
     private fun onOff(value: Boolean): String = if (value) "オン" else "オフ"
+
+    private fun present(value: Boolean): String = if (value) "あり" else "なし"
 }

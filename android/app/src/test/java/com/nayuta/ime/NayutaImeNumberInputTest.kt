@@ -1,20 +1,13 @@
 package com.nayuta.ime
 
-import android.os.Looper
-import android.text.Editable
 import android.text.InputType
-import android.view.inputmethod.BaseInputConnection
-import android.view.inputmethod.EditorInfo
-import android.widget.EditText
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
-import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
-import org.robolectric.RuntimeEnvironment
-import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 
 /**
@@ -28,91 +21,64 @@ import org.robolectric.annotation.Config
 @Config(sdk = [34])
 class NayutaImeNumberInputTest {
 
-    private lateinit var service: NayutaImeService
-    private lateinit var editor: Editable
-
-    /** プリエディット（[BaseInputConnection.setComposingText]）で渡された文字列。 */
-    private val composingCalls = ArrayList<String>()
-
-    /** 確定（[BaseInputConnection.commitText]）で渡された文字列。 */
-    private val committedText = StringBuilder()
+    private lateinit var ime: NayutaImeTestHarness
 
     @Before
     fun setUp() {
-        NayutaSettings.init(RuntimeEnvironment.getApplication())
-        NayutaSettings.liveDelayMs = 0
-        composingCalls.clear()
-        committedText.clear()
-
-        service = Robolectric.buildService(NayutaImeService::class.java).create().get()
-        val view = EditText(RuntimeEnvironment.getApplication())
-        editor = view.text
-        val connection = object : BaseInputConnection(view, true) {
-            override fun getEditable(): Editable = editor
-
-            override fun setComposingText(text: CharSequence, newCursorPosition: Int): Boolean {
-                composingCalls.add(text.toString())
-                return super.setComposingText(text, newCursorPosition)
-            }
-
-            override fun commitText(text: CharSequence, newCursorPosition: Int): Boolean {
-                committedText.append(text)
-                return super.commitText(text, newCursorPosition)
-            }
-        }
-        android.inputmethodservice.InputMethodService::class.java
-            .getDeclaredField("mInputConnection")
-            .apply { isAccessible = true; set(service, connection) }
+        ime = NayutaImeTestHarness()
+        ime.setUp()
     }
+
+    @After
+    fun tearDown() = ime.tearDown()
 
     @Test
     fun `数値入力欄ではテンキーになり 数字は未確定読みを作らない`() {
-        startInput(InputType.TYPE_CLASS_NUMBER)
-        assertEquals("数値欄では自動でテンキーになる", "NUMBER", modeName())
+        ime.startInput(InputType.TYPE_CLASS_NUMBER)
+        assertEquals("数値欄では自動でテンキーになる", "NUMBER", ime.mode())
 
-        service.onText("1")
-        service.onText("5")
-        service.onText("00")
+        ime.service.onText("1")
+        ime.service.onText("5")
+        ime.service.onText("00")
+        ime.drain()
 
-        assertTrue("数字をプリエディットに入れない（実際: $composingCalls）", composingCalls.isEmpty())
-        assertEquals("打鍵のたびに確定する", "1500", committedText.toString())
-        assertEquals("エディタにもそのまま入る", "1500", editor.toString())
-        assertEquals("未確定の読みは残らない", "", reading())
-        assertEquals("IDLE のまま", "IDLE", stateName())
+        assertTrue(
+            "数字をプリエディットに入れない（実際: ${ime.composingCalls}）",
+            ime.composingCalls.isEmpty(),
+        )
+        assertEquals("打鍵のたびに確定する", "1500", ime.text())
+        assertEquals("未確定の読みは残らない", "", ime.reading())
+        assertEquals("IDLE のまま", "IDLE", ime.state())
     }
 
     @Test
     fun `数値入力欄では数字の削除も直接 1 文字消す`() {
-        startInput(InputType.TYPE_CLASS_NUMBER)
-        service.onText("1")
-        service.onText("5")
+        ime.startInput(InputType.TYPE_CLASS_NUMBER)
+        ime.service.onText("1")
+        ime.service.onText("5")
+        ime.drain()
 
-        service.onDelete()
+        ime.service.onDelete()
+        ime.drain()
 
-        assertEquals("15 から 1 文字消える", "1", editor.toString())
-        assertEquals("", reading())
-        assertTrue(composingCalls.isEmpty())
+        assertEquals("15 から 1 文字消える", "1", ime.text())
+        assertEquals("", ime.reading())
+        assertTrue(ime.composingCalls.isEmpty())
     }
 
     @Test
     fun `かな入力欄では従来どおり未確定読みに積む`() {
-        startInput(InputType.TYPE_CLASS_TEXT)
-        assertEquals("テキスト欄の既定はかな", "KANA", modeName())
+        ime.startInput(InputType.TYPE_CLASS_TEXT)
+        assertEquals("テキスト欄の既定はかな", "KANA", ime.mode())
 
-        service.onText("か")
+        ime.service.onText("か")
+        ime.drain()
 
-        assertEquals("かなは未確定読みに入る", "か", reading())
-        assertTrue("かなはプリエディットで渡す（実際: $composingCalls）", composingCalls.isNotEmpty())
+        assertEquals("かなは未確定読みに入る", "か", ime.reading())
+        assertTrue(
+            "かなはプリエディットで渡す（実際: ${ime.composingCalls}）",
+            ime.composingCalls.isNotEmpty(),
+        )
+        assertEquals("か", ime.text())
     }
-
-    private fun startInput(inputType: Int) {
-        service.onStartInputView(EditorInfo().apply { this.inputType = inputType }, false)
-        Shadows.shadowOf(Looper.getMainLooper()).idle()
-    }
-
-    private fun modeName(): String = service.debugSnapshot()["mode"] as String
-
-    private fun stateName(): String = service.debugSnapshot()["state"] as String
-
-    private fun reading(): String = service.debugSnapshot()["reading"] as String
 }

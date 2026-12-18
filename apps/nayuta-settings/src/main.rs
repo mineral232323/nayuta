@@ -12,7 +12,10 @@ use std::time::Duration;
 
 use nayuta_client::{access_denied_hint, ClientConfig, ClientError, NayutaClient};
 use nayuta_proto::keymap::{Chord, Keymap};
-use nayuta_proto::{default_config_path, default_endpoint, EngineStatus, NayutaConfig, Response};
+use nayuta_proto::{
+    default_config_path, default_endpoint, EngineStatus, NayutaConfig, Platform, Response,
+    SettingControl, SettingsCatalog, SettingsCategory, UserDictEntry, UserPos,
+};
 use nayuta_updater::{
     apply_update as run_apply_update, check_for_updates, UpdateApplyResult, UpdateCheckResult,
     UpdaterConfig,
@@ -32,10 +35,40 @@ struct StatusPayload {
     daemon_pid: u32,
 }
 
-#[derive(Debug, Serialize)]
+/// ユーザー辞書の 1 語（品詞付き）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 struct DictEntry {
     reading: String,
     surface: String,
+    /// 品詞そのもの（serde 表現は `proper_noun` / `noun` など）。
+    pos: UserPos,
+    /// `user_dict.tsv` の 3 列目に書く正規 ID（`proper` / `noun` など）。
+    pos_id: String,
+    /// 画面に出す日本語ラベル（`固有名詞` など）。
+    pos_label: String,
+}
+
+impl From<UserDictEntry> for DictEntry {
+    fn from(entry: UserDictEntry) -> Self {
+        DictEntry {
+            reading: entry.reading,
+            surface: entry.surface,
+            pos: entry.pos,
+            pos_id: entry.pos.id().to_string(),
+            pos_label: entry.pos.label().to_string(),
+        }
+    }
+}
+
+/// 品詞ドロップダウンの 1 択。
+///
+/// `value` は Tauri コマンド（`pos: Option<UserPos>`）がそのまま受け取れる serde 表現、
+/// `id` は TSV / IPC の正規 ID で、`label` は `SettingsCatalog` の文言。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct UserPosOption {
+    value: String,
+    id: String,
+    label: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -49,6 +82,10 @@ struct AppStatePayload {
     config: NayutaConfig,
     user_dict: Vec<DictEntry>,
     english_words: String,
+    /// `SettingsCatalog::categories(Platform::Desktop)` をそのまま渡す。
+    catalog: Vec<SettingsCategory>,
+    /// 品詞の選択肢（名詞 → 固有名詞 → 人名 → 地名 → その他の順）。
+    pos_options: Vec<UserPosOption>,
 }
 
 #[derive(Debug, Serialize)]
@@ -125,11 +162,61 @@ fn default_keymap() -> Keymap {
     Keymap::default()
 }
 
-fn map_entries(entries: Vec<(String, String)>) -> Vec<DictEntry> {
-    entries
+fn map_entries(entries: Vec<UserDictEntry>) -> Vec<DictEntry> {
+    entries.into_iter().map(DictEntry::from).collect()
+}
+
+/// 品詞バッジを押したときの切り替え順（名詞 → 固有名詞 → 人名 → 地名 → その他）。
+///
+/// 既定の [`UserPos::Noun`] を先頭に置いているので、`pos_options` の並びをそのまま
+/// 巡回すれば画面のボタン 1 つで一周する。
+const USER_POS_CYCLE: [UserPos; 5] = [
+    UserPos::Noun,
+    UserPos::ProperNoun,
+    UserPos::Person,
+    UserPos::Place,
+    UserPos::Other,
+];
+
+/// 品詞の選択肢。並びは [`USER_POS_CYCLE`]、文言は `SettingsCatalog` から引く。
+fn user_pos_options() -> Vec<UserPosOption> {
+    USER_POS_CYCLE
         .into_iter()
-        .map(|(reading, surface)| DictEntry { reading, surface })
+        .map(|pos| UserPosOption {
+            value: user_pos_value(pos),
+            id: pos.id().to_string(),
+            label: catalog_pos_label(pos).unwrap_or_else(|| pos.label().to_string()),
+        })
         .collect()
+}
+
+/// `UserPos` を Tauri コマンドの引数として受け取れる文字列（serde 表現）にする。
+///
+/// `#[serde(rename_all = "snake_case")]` の表記を 1 箇所に閉じ込めるため、手書きの
+/// 対応表ではなく serde 自身に変換させる。
+fn user_pos_value(pos: UserPos) -> String {
+    match serde_json::to_value(pos) {
+        Ok(serde_json::Value::String(name)) => name,
+        _ => pos.id().to_string(),
+    }
+}
+
+/// `SettingsCatalog` の `user_dict_pos` 項目から `pos` の日本語ラベルを引く。
+fn catalog_pos_label(pos: UserPos) -> Option<String> {
+    let item = SettingsCatalog::item("user_dict_pos")?;
+    let SettingControl::Choice { options } = item.control else {
+        return None;
+    };
+    options
+        .into_iter()
+        .find(|option| option.value == pos.id())
+        .map(|option| option.label)
+}
+
+/// 設定カタログ（Desktop スコープ）。文言・選択肢の正は Rust 側に置く。
+#[tauri::command]
+fn get_settings_catalog() -> Vec<SettingsCategory> {
+    SettingsCatalog::categories(Platform::Desktop)
 }
 
 #[tauri::command]
@@ -152,7 +239,7 @@ fn get_state() -> Result<AppStatePayload, String> {
                 .get_config()
                 .unwrap_or_else(|_| load_config_offline(&config_path));
             let user_dict = client
-                .user_dict_list()
+                .user_dict_list_with_pos()
                 .map(map_entries)
                 .unwrap_or_default();
             let english_words = client.english_words_get().unwrap_or_default();
@@ -167,6 +254,8 @@ fn get_state() -> Result<AppStatePayload, String> {
                 config,
                 user_dict,
                 english_words,
+                catalog: get_settings_catalog(),
+                pos_options: user_pos_options(),
             })
         }
         Err(err) => Ok(AppStatePayload {
@@ -179,6 +268,8 @@ fn get_state() -> Result<AppStatePayload, String> {
             config: load_config_offline(&config_path),
             user_dict: Vec::new(),
             english_words: String::new(),
+            catalog: get_settings_catalog(),
+            pos_options: user_pos_options(),
         }),
     }
 }
@@ -207,23 +298,39 @@ fn save_config(config: NayutaConfig) -> Result<SaveConfigResult, String> {
 }
 
 #[tauri::command]
-fn user_dict_add(reading: String, surface: String) -> Result<Vec<DictEntry>, String> {
+fn user_dict_add(
+    reading: String,
+    surface: String,
+    pos: Option<UserPos>,
+) -> Result<Vec<DictEntry>, String> {
     let reading = reading.trim();
     let surface = surface.trim();
     if reading.is_empty() || surface.is_empty() {
         return Err("読みと単語の両方を入力してください".to_string());
     }
     let mut client = connect_daemon()?;
-    match client
-        .user_dict_add(reading, surface)
-        .map_err(|e| e.to_string())?
-    {
-        Response::Ok => {}
-        Response::Error { message } => return Err(message),
-        other => return Err(format!("予期しない応答: {other:?}")),
-    }
     client
-        .user_dict_list()
+        .user_dict_add_with_pos(reading, surface, pos.unwrap_or_default())
+        .map_err(|e| e.to_string())?;
+    client
+        .user_dict_list_with_pos()
+        .map(map_entries)
+        .map_err(|e| e.to_string())
+}
+
+/// 登録済みの語の品詞だけを差し替える（TSV の 3 列目を書き換える）。
+#[tauri::command]
+fn user_dict_set_pos(
+    reading: String,
+    surface: String,
+    pos: UserPos,
+) -> Result<Vec<DictEntry>, String> {
+    let mut client = connect_daemon()?;
+    client
+        .user_dict_set_pos(&reading, &surface, pos)
+        .map_err(|e| e.to_string())?;
+    client
+        .user_dict_list_with_pos()
         .map(map_entries)
         .map_err(|e| e.to_string())
 }
@@ -240,7 +347,7 @@ fn user_dict_remove(reading: String, surface: String) -> Result<Vec<DictEntry>, 
         other => return Err(format!("予期しない応答: {other:?}")),
     }
     client
-        .user_dict_list()
+        .user_dict_list_with_pos()
         .map(map_entries)
         .map_err(|e| e.to_string())
 }
@@ -271,7 +378,7 @@ fn user_dict_import(tsv: String) -> Result<(usize, Vec<DictEntry>), String> {
     let mut client = connect_daemon()?;
     let added = client.user_dict_import(&tsv).map_err(|e| e.to_string())?;
     let list = client
-        .user_dict_list()
+        .user_dict_list_with_pos()
         .map(map_entries)
         .map_err(|e| e.to_string())?;
     Ok((added, list))
@@ -281,7 +388,10 @@ fn user_dict_import(tsv: String) -> Result<(usize, Vec<DictEntry>), String> {
 fn user_dict_clear() -> Result<Vec<DictEntry>, String> {
     let mut client = connect_daemon()?;
     client.user_dict_clear().map_err(|e| e.to_string())?;
-    Ok(Vec::new())
+    client
+        .user_dict_list_with_pos()
+        .map(map_entries)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -528,8 +638,10 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             get_state,
+            get_settings_catalog,
             save_config,
             user_dict_add,
+            user_dict_set_pos,
             user_dict_remove,
             user_dict_export,
             user_dict_import,
@@ -549,4 +661,244 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running nayuta-settings");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nayuta_proto::ThemeMode;
+
+    /// テスト専用の一時ディレクトリを掘り、その中の `config.toml` のパスを返す。
+    ///
+    /// `tempfile` を足さずに済ませるため、プロセス ID とタグ名で一意にする（各テストは
+    /// 別のタグを使うので、テストが並列に走っても衝突しない）。
+    fn temp_config_path(tag: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("nayuta-settings-test-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("一時ディレクトリを作れない");
+        dir.join("config.toml")
+    }
+
+    fn remove_temp_config(path: &std::path::Path) {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    fn sample_payload() -> AppStatePayload {
+        AppStatePayload {
+            daemon_connected: false,
+            daemon_error: Some("オフライン".to_string()),
+            endpoint: "nayuta.sock".to_string(),
+            config_path: "/tmp/config.toml".to_string(),
+            current_version: "0.3.4".to_string(),
+            status: None,
+            config: NayutaConfig::default(),
+            user_dict: vec![
+                DictEntry::from(UserDictEntry::with_pos(
+                    "なゆた",
+                    "Nayuta",
+                    UserPos::ProperNoun,
+                )),
+                DictEntry::from(UserDictEntry::new("とうきょう", "東京")),
+            ],
+            english_words: String::new(),
+            catalog: get_settings_catalog(),
+            pos_options: user_pos_options(),
+        }
+    }
+
+    #[test]
+    fn dict_entry_serializes_the_pos_id_and_label() {
+        let entry = DictEntry::from(UserDictEntry::with_pos(
+            "なゆた",
+            "Nayuta",
+            UserPos::ProperNoun,
+        ));
+        let json = serde_json::to_value(&entry).expect("DictEntry を JSON にできない");
+        assert_eq!(json["reading"], "なゆた");
+        assert_eq!(json["surface"], "Nayuta");
+        // `pos` は serde 表現、`pos_id` は TSV の 3 列目、`pos_label` は画面のバッジ。
+        assert_eq!(json["pos"], "proper_noun");
+        assert_eq!(json["pos_id"], "proper");
+        assert_eq!(json["pos_label"], "固有名詞");
+
+        // 既定の品詞は名詞で、TSV の 3 列目を省略できる値になる。
+        let noun = DictEntry::from(UserDictEntry::new("とうきょう", "東京"));
+        assert_eq!(noun.pos, UserPos::Noun);
+        assert_eq!(noun.pos_id, "noun");
+        assert_eq!(noun.pos_label, "名詞");
+        assert_eq!(
+            serde_json::to_value(noun.pos).expect("UserPos を JSON にできない"),
+            serde_json::Value::String("noun".to_string())
+        );
+    }
+
+    #[test]
+    fn pos_options_are_catalog_driven_and_round_trip_through_the_commands() {
+        let options = user_pos_options();
+        let labels: Vec<&str> = options.iter().map(|option| option.label.as_str()).collect();
+        // 名詞 → 固有名詞 → 人名 → 地名 → その他 の巡回順。
+        assert_eq!(labels, vec!["名詞", "固有名詞", "人名", "地名", "その他"]);
+
+        let catalog_labels: Vec<String> = SettingsCatalog::item("user_dict_pos")
+            .and_then(|item| match item.control {
+                SettingControl::Choice { options } => Some(options),
+                _ => None,
+            })
+            .expect("カタログに品詞の選択肢がある")
+            .into_iter()
+            .map(|option| option.label)
+            .collect();
+        for option in &options {
+            // 文言はカタログと同じ、ID は TSV と同じ、value はコマンドが受理する形。
+            assert!(catalog_labels.contains(&option.label));
+            assert_eq!(
+                UserPos::from_id(&option.id).map(UserPos::label),
+                Some(option.label.as_str())
+            );
+            let decoded: UserPos =
+                serde_json::from_value(serde_json::Value::String(option.value.clone()))
+                    .expect("value がコマンドの引数として読めない");
+            assert_eq!(decoded.id(), option.id);
+        }
+    }
+
+    #[test]
+    fn app_state_payload_carries_the_desktop_catalog_and_the_dict() {
+        let payload = sample_payload();
+        let json = serde_json::to_value(&payload).expect("AppStatePayload を JSON にできない");
+
+        let categories = json["catalog"].as_array().expect("catalog が配列でない");
+        assert_eq!(
+            categories.len(),
+            SettingsCatalog::category_ids().len(),
+            "Desktop のカテゴリ数が設計と違う"
+        );
+        let ids: Vec<&str> = categories
+            .iter()
+            .map(|category| category["id"].as_str().expect("カテゴリ ID が無い"))
+            .collect();
+        assert_eq!(ids, SettingsCatalog::category_ids().to_vec());
+        for category in categories {
+            assert!(!category["title"].as_str().unwrap_or_default().is_empty());
+            assert!(!category["items"]
+                .as_array()
+                .expect("items が配列でない")
+                .is_empty());
+        }
+
+        // 新しい UI が使う項目が Desktop スコープに出ている。
+        let item_ids: Vec<&str> = categories
+            .iter()
+            .flat_map(|category| {
+                category["items"]
+                    .as_array()
+                    .expect("items が配列でない")
+                    .iter()
+            })
+            .map(|item| item["id"].as_str().expect("項目 ID が無い"))
+            .collect();
+        for id in [
+            "user_dict_prefer_top",
+            "english_prediction",
+            "theme",
+            "user_dict_pos",
+        ] {
+            assert!(item_ids.contains(&id), "Desktop カタログに {id} が無い");
+        }
+
+        // 辞書は品詞付きで載る。
+        let dict = json["user_dict"]
+            .as_array()
+            .expect("user_dict が配列でない");
+        assert_eq!(dict.len(), 2);
+        assert_eq!(dict[0]["pos_label"], "固有名詞");
+        assert_eq!(dict[1]["pos_id"], "noun");
+        assert_eq!(
+            json["pos_options"].as_array().expect("pos_options").len(),
+            5
+        );
+    }
+
+    #[test]
+    fn offline_config_round_trips_prefer_top_prediction_and_theme() {
+        let path = temp_config_path("roundtrip");
+        let config = NayutaConfig {
+            user_dict_prefer_top: false,
+            english_prediction: false,
+            theme: ThemeMode::Dark,
+            ..NayutaConfig::default()
+        };
+
+        save_config_offline(&path, &config).expect("config.toml を書けない");
+        let text = std::fs::read_to_string(&path).expect("config.toml を読めない");
+        assert!(text.contains("user_dict_prefer_top = false"));
+        assert!(text.contains("english_prediction = false"));
+        assert!(text.contains("theme = \"dark\""));
+
+        let loaded = load_config_offline(&path);
+        assert!(!loaded.user_dict_prefer_top);
+        assert!(!loaded.english_prediction);
+        assert_eq!(loaded.theme, ThemeMode::Dark);
+
+        // 既定値（true / true / system）へ戻す往復も通る。
+        save_config_offline(&path, &NayutaConfig::default()).expect("config.toml を上書きできない");
+        let loaded = load_config_offline(&path);
+        assert!(loaded.user_dict_prefer_top);
+        assert!(loaded.english_prediction);
+        assert_eq!(loaded.theme, ThemeMode::System);
+
+        // 明示指定した明るいテーマも保持される。
+        let light = NayutaConfig {
+            theme: ThemeMode::Light,
+            ..NayutaConfig::default()
+        };
+        save_config_offline(&path, &light).expect("config.toml を上書きできない");
+        assert_eq!(load_config_offline(&path).theme, ThemeMode::Light);
+
+        remove_temp_config(&path);
+    }
+
+    #[test]
+    fn offline_config_defaults_new_keys_when_the_file_predates_them() {
+        let path = temp_config_path("legacy");
+        // 統合前の `config.toml`（3 キーとも書かれていない）。
+        std::fs::write(&path, "live_conversion = false\n").expect("config.toml を書けない");
+
+        let loaded = load_config_offline(&path);
+        assert!(!loaded.live_conversion);
+        assert!(loaded.user_dict_prefer_top, "既定は先頭固定オン");
+        assert!(loaded.english_prediction, "既定は英単語予測オン");
+        assert_eq!(loaded.theme, ThemeMode::System, "既定は OS 追従");
+
+        remove_temp_config(&path);
+    }
+
+    #[test]
+    fn the_desktop_catalog_is_not_empty() {
+        let catalog = get_settings_catalog();
+        assert_eq!(catalog.len(), SettingsCatalog::category_ids().len());
+        for category in &catalog {
+            assert!(
+                !category.items.is_empty(),
+                "カテゴリ {} に Desktop 向けの項目が無い",
+                category.id
+            );
+        }
+        // カタログから引いた項目は値域も揃っている。
+        let theme = SettingsCatalog::item("theme").expect("テーマの項目がある");
+        let SettingControl::Choice { options } = theme.control else {
+            panic!("テーマは択一であるべき");
+        };
+        let values: Vec<&str> = options.iter().map(|option| option.value.as_str()).collect();
+        assert_eq!(values, vec!["system", "light", "dark"]);
+        for option in &options {
+            assert_eq!(
+                ThemeMode::parse(&option.value).map(ThemeMode::as_str),
+                Some(option.value.as_str())
+            );
+        }
+    }
 }

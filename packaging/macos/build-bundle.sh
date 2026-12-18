@@ -168,17 +168,26 @@ fi
 [ -f "$CONTENTS/Resources/ja.lproj/InfoPlist.strings" ] ||
   warn "missing $SWIFT_PACKAGE/Resources/ja.lproj/InfoPlist.strings (no input source display name)"
 
-[ -f "$ASSETS_DIR/dict/lexicon.ndict" ] ||
-  die "no dictionary at $ASSETS_DIR/dict/lexicon.ndict; run scripts/desktop/fetch_assets.py first"
+[ -f "$ASSETS_DIR/dict/nayuta_v2_p6.nv2b" ] ||
+  die "no v2 dictionary at $ASSETS_DIR/dict/nayuta_v2_p6.nv2b; run scripts/desktop/fetch_assets.py first"
+[ -f "$ASSETS_DIR/model/boundary_katakana.onnx" ] ||
+  die "assets/model/boundary_katakana.onnx is missing; run scripts/desktop/fetch_assets.py first"
 log "copying assets from ${ASSETS_DIR#$REPO_ROOT/}"
 mkdir -p "$CONTENTS/Resources/assets"
 # エンジンが読むのは dict/ と model/ だけ。Android 用の他のツリーはここでは死荷重になる。
 cp -RL "$ASSETS_DIR/dict" "$CONTENTS/Resources/assets/"
 cp -RL "$ASSETS_DIR/model" "$CONTENTS/Resources/assets/"
-[ -f "$CONTENTS/Resources/assets/model/scorer.onnx" ] ||
-  die "assets/model/scorer.onnx is missing; the engine cannot convert without it"
-[ -f "$CONTENTS/Resources/assets/model/vocab.txt" ] ||
-  die "assets/model/vocab.txt is missing"
+# v2 Hybrid は .nv2b（Stage 1 辞書）+ boundary_katakana.onnx で ready になる。
+# 旧 v1 の lexicon.ndict / scorer.onnx / vocab.txt は同梱しない。
+[ -f "$CONTENTS/Resources/assets/dict/nayuta_v2_p6.nv2b" ] ||
+  die "assets/dict/nayuta_v2_p6.nv2b is missing; the engine cannot convert without it"
+[ -f "$CONTENTS/Resources/assets/model/boundary_katakana.onnx" ] ||
+  die "assets/model/boundary_katakana.onnx is missing"
+# 2 段目 表記 Refiner と英単語辞書は任意。無くても変換は動くので警告だけ出す。
+for optional in model/surface_refiner.onnx model/unigram_vocab.tsv dict/english.tsv; do
+  [ -f "$CONTENTS/Resources/assets/$optional" ] ||
+    warn "assets/$optional is missing (optional)"
+done
 chmod -R u+rwX,go+rX,go-w "$CONTENTS/Resources/assets"
 
 # ---------------------------------------------------------------------------

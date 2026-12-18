@@ -112,8 +112,10 @@ jobs:
           # CI のクリーンチェックアウトには android/app/src/main/assets が無いため、
           # --no-local-android でベースリリース APK から english.tsv / vocab.txt を抜き出す。
           python3 scripts/desktop/fetch_assets.py --no-local-android
-          [ -f assets/dict/lexicon.ndict ] || { echo "assets/dict/lexicon.ndict is missing" >&2; exit 1; }
-          [ -f assets/model/scorer.onnx ] || { echo "assets/model/scorer.onnx is missing" >&2; exit 1; }
+          [ -f assets/dict/nayuta_v2_p6.nv2b ] ||
+            { echo "assets/dict/nayuta_v2_p6.nv2b is missing" >&2; exit 1; }
+          [ -f assets/model/boundary_katakana.onnx ] ||
+            { echo "assets/model/boundary_katakana.onnx is missing" >&2; exit 1; }
           du -sh assets/dict assets/model
 
       - name: Fetch libonnxruntime.dylib (osx-arm64)
@@ -200,7 +202,8 @@ jobs:
             nayuta-macos-arm64/Nayuta.app/Contents/Info.plist \
             nayuta-macos-arm64/Nayuta.app/Contents/MacOS/nayuta-daemon \
             nayuta-macos-arm64/Nayuta.app/Contents/MacOS/libonnxruntime.dylib \
-            nayuta-macos-arm64/Nayuta.app/Contents/Resources/assets/dict/lexicon.ndict; do
+            nayuta-macos-arm64/Nayuta.app/Contents/Resources/assets/dict/nayuta_v2_p6.nv2b \
+            nayuta-macos-arm64/Nayuta.app/Contents/Resources/assets/model/boundary_katakana.onnx; do
             grep -q " $path\$" "$RUNNER_TEMP/zip.txt" || { echo "the zip lacks $path" >&2; exit 1; }
           done
           cat dist/SHA256SUMS-macos.txt
@@ -241,7 +244,7 @@ jobs:
           done
           [ -S "$socket" ] || { echo "the daemon did not bind $socket" >&2; cat "$work/daemon.log"; exit 1; }
 
-          # エンジンはソケットを bind した後に辞書と scorer を非同期で読み込む。
+          # エンジンはソケットを bind した後に辞書とモデルを非同期で読み込む。
           # (サブコマンド名は `daemon-status`。docs/desktop/MACOS_PLAN.md §6.2 の `status` と同義)
           ready=0
           for _ in $(seq 1 600); do
@@ -254,8 +257,10 @@ jobs:
           done
           cat "$work/status.txt"
           [ "$ready" -eq 1 ] || { echo "the engine never became ready" >&2; cat "$work/daemon.log"; exit 1; }
-          grep -qE '^scorer: +true' "$work/status.txt" ||
-            { echo "the scorer did not load (onnxruntime?)" >&2; cat "$work/daemon.log"; exit 1; }
+          # v2 Hybrid は .nv2b（Stage 1 辞書）と boundary_katakana.onnx を読んで ready になる。
+          # 旧 v1 の scorer.onnx は同梱しないので `scorer:` 行では判定しない。
+          test -f "$app/Contents/Resources/assets/dict/nayuta_v2_p6.nv2b"
+          test -f "$app/Contents/Resources/assets/model/boundary_katakana.onnx"
           grep -q 'ONNX Runtime loaded from ' "$work/daemon.log" ||
             { echo "onnxruntime was not loaded" >&2; cat "$work/daemon.log"; exit 1; }
           # 読み込んだ ONNX Runtime が同梱の dylib であること (Homebrew 等を拾っていない)。

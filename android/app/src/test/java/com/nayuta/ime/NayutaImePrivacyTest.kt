@@ -1,156 +1,163 @@
 package com.nayuta.ime
 
-import android.os.Looper
-import android.text.Editable
-import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
-import android.widget.EditText
-import com.nayuta.ime.converter.Converter
-import com.nayuta.ime.converter.Segment
-import com.nayuta.ime.converter.dict.UserDictionary
+import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
-import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
-import org.robolectric.RuntimeEnvironment
-import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 
 /**
- * パスワード欄・シークレットモードでは学習しないことの回帰テスト。
+ * パスワード欄・シークレットモードで個人情報を外へ出さないことの回帰テスト。
  *
- * - 英字側は予測も学習もしない（従来から）
- * - 日本語側は `commitSegments()` がユーザー辞書とオンライン学習の両方に書いていた
- * - Chrome のシークレットモード等は `IME_FLAG_NO_PERSONALIZED_LEARNING` で来る
+ * Phase 4 で予測・学習は Rust へ移ったので、サービスの責務は
+ * 「機密欄では周辺文脈を渡さない」「英単語予測を投げない」「日本語入力を持ち込まない」
+ * の 3 つになった。翻字・学習の可否そのものは `cargo test -p nayuta-session` が見る。
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class NayutaImePrivacyTest {
 
-    /** `learn()` の呼び出しを記録するだけの変換器。 */
-    private class RecordingConverter : Converter {
-        val learned = ArrayList<String>()
-
-        override fun convert(reading: String, context: String): List<String> = listOf(reading)
-
-        override fun segments(reading: String, context: String): List<Segment> =
-            reading.indices.map { i ->
-                Segment(i, i + 1, listOf(SURFACES[i % SURFACES.size]))
-            }
-
-        override fun candidatesFor(reading: String): List<String> = listOf(reading)
-
-        override fun learn(context: String, reading: String, candidates: List<String>, chosen: Int) {
-            learned.add(reading)
-        }
-    }
-
-    private lateinit var service: NayutaImeService
-    private lateinit var view: EditText
-    private lateinit var editor: Editable
-    private lateinit var converter: RecordingConverter
-    private lateinit var userDictionary: UserDictionary
+    private lateinit var ime: NayutaImeTestHarness
 
     @Before
     fun setUp() {
-        NayutaSettings.init(RuntimeEnvironment.getApplication())
-        NayutaSettings.liveDelayMs = 0
-        userDictionary = UserDictionary.get(RuntimeEnvironment.getApplication())
-        userDictionary.clear()
-
-        service = Robolectric.buildService(NayutaImeService::class.java).create().get()
-        view = EditText(RuntimeEnvironment.getApplication())
-        editor = view.text
-        val connection = object : BaseInputConnection(view, true) {
-            override fun getEditable(): Editable = editor
-        }
-        val field = android.inputmethodservice.InputMethodService::class.java
-            .getDeclaredField("mInputConnection")
-        field.isAccessible = true
-        field.set(service, connection)
-
-        converter = RecordingConverter()
-        val converterField = NayutaImeService::class.java.getDeclaredField("converter")
-        converterField.isAccessible = true
-        converterField.set(service, converter)
+        ime = NayutaImeTestHarness()
+        ime.setUp()
     }
 
-    private fun startInput(imeOptions: Int = 0, password: Boolean = false) {
-        service.onStartInputView(
-            EditorInfo().apply {
-                inputType = if (password) {
-                    InputTypeText or TYPE_TEXT_VARIATION_PASSWORD
-                } else {
-                    InputTypeText
-                }
-                this.imeOptions = imeOptions
-            },
-            false,
+    @After
+    fun tearDown() = ime.tearDown()
+
+    private fun startPassword() {
+        ime.startInput(
+            inputType = NayutaImeTestHarness.TYPE_TEXT or NayutaImeTestHarness.TYPE_TEXT_PASSWORD,
         )
     }
 
-    /** 読みを入れて単語モードへ入り、確定する（学習が走る一連の流れ）。 */
-    private fun typeAndCommit(text: String) {
-        service.debugSetReading(text)
-        service.onConvert()
-        val deadline = System.currentTimeMillis() + 5_000
-        while (true) {
-            Shadows.shadowOf(Looper.getMainLooper()).idle()
-            val segment = service.debugSnapshot()["segment"] as Map<*, *>
-            if (segment["active"] == true) break
-            if (System.currentTimeMillis() > deadline) break
-            Thread.sleep(5)
-        }
+    private fun startSecret() {
+        ime.startInput(imeOptions = EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING)
+    }
+
+    @Test
+    fun `パスワード欄では英数字モードで始まる`() {
+        startPassword()
+
+        assertEquals("ALPHABET", ime.mode())
+    }
+
+    @Test
+    fun `パスワード欄では周辺文脈を Rust へ渡さない`() {
+        startPassword()
+        // ユーザーが明示的にかなへ切り替えても、機密欄であることは変わらない
+        ime.service.onKanaToggle()
+        ime.drain()
+        assertEquals("KANA", ime.mode())
+
+        ime.editor.append("ひみつのまえのぶん")
+        android.text.Selection.setSelection(ime.editor, ime.editor.length)
+        ime.drain()
+
+        ime.service.onText("あ")
+        ime.drain()
+
+        assertEquals("あ", ime.reading())
+        assertNull("パスワード欄では左文脈を渡さない", ime.bridge.lastLeftContext)
+        assertNull("パスワード欄では右文脈を渡さない", ime.bridge.lastRightContext)
+    }
+
+    @Test
+    fun `シークレットモードでも周辺文脈を渡さない`() {
+        startSecret()
+        assertEquals("シークレット欄は英数字モードで始まる", "ALPHABET", ime.mode())
+        // かなへ切り替えても文脈は渡さない
+        ime.service.onKanaToggle()
+        ime.drain()
+        ime.editor.append("ないしょ")
+        android.text.Selection.setSelection(ime.editor, ime.editor.length)
+        ime.drain()
+
+        ime.service.onText("あ")
+        ime.drain()
+
+        assertNull(ime.bridge.lastLeftContext)
+        assertNull(ime.bridge.lastRightContext)
+    }
+
+    @Test
+    fun `パスワード欄では英単語予測を投げない`() {
+        ime.bridge.englishWords = listOf("hello")
+        startPassword()
+        ime.service.onText("h")
+        ime.drain()
+
         assertTrue(
-            "単語モードに入れていない（テストの前提が壊れている）",
-            (service.debugSnapshot()["segment"] as Map<*, *>)["active"] == true,
+            "機密欄では SuggestEnglish を流さない（実際: ${ime.bridge.actions}）",
+            ime.bridge.actions.none { it.contains("SuggestEnglish") },
         )
-        service.debugCommitSegments()
-        // learn() は別スレッドで走るので、届くまで looper を回す
-        val end = System.currentTimeMillis() + 5_000
-        while (System.currentTimeMillis() < end) {
-            Shadows.shadowOf(Looper.getMainLooper()).idle()
-            Thread.sleep(5)
-            if (converter.learned.isNotEmpty()) break
-        }
+        assertTrue(
+            "予測候補も出さない",
+            (ime.snapshot()["englishCandidates"] as List<*>).isEmpty(),
+        )
     }
 
     @Test
-    fun `パスワード欄では日本語の確定で学習しない`() {
-        startInput(password = true)
-        typeAndCommit("あい")
+    fun `パスワード欄では学習もユーザー辞書も呼ばない`() {
+        ime.bridge.englishWords = listOf("hello")
+        startPassword()
+        ime.service.onText("h")
+        ime.drain()
+        ime.service.debugSelectCandidate(0)
+        ime.drain()
 
-        assertEquals("オンライン学習を呼んではいけない", emptyList<String>(), converter.learned)
-        assertEquals("ユーザー辞書にも書いてはいけない", 0, userDictionary.size)
+        assertEquals("採用記録も送らない", emptyList<String>(), ime.bridge.acceptedEnglish)
+        assertEquals("学習は Rust 側で止まるので Kotlin からは呼ばない", 0, ime.bridge.learnCalls.size)
     }
 
     @Test
-    fun `シークレットモードでは日本語の確定で学習しない`() {
-        startInput(imeOptions = EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING)
-        typeAndCommit("あい")
+    fun `通常の入力欄では周辺文脈と英単語予測を渡す`() {
+        ime.bridge.englishWords = listOf("hello", "help")
+        ime.startInput()
+        ime.editor.append("きのうの")
+        android.text.Selection.setSelection(ime.editor, ime.editor.length)
+        ime.drain()
 
-        assertEquals(emptyList<String>(), converter.learned)
-        assertEquals(0, userDictionary.size)
+        ime.service.onText("あ")
+        ime.drain()
+        assertEquals("通常の欄では左文脈を渡す", "きのうの", ime.bridge.lastLeftContext)
+
+        ime.service.onAlphabetToggle()
+        ime.drain()
+        ime.service.onText("h")
+        ime.drain()
+
+        assertTrue(
+            "英字では予測候補を Rust に問い合わせる",
+            ime.bridge.actions.any { it.contains("SuggestEnglish") },
+        )
+        assertEquals(
+            listOf("hello", "help"),
+            ime.snapshot()["englishCandidates"],
+        )
     }
 
     @Test
-    fun `通常の入力欄では学習する（ガードで止まりすぎていないこと）`() {
-        startInput()
-        typeAndCommit("あい")
+    fun `英語予測候補のタップは確定して採用を記録する`() {
+        ime.bridge.englishWords = listOf("hello")
+        ime.startInput()
+        ime.service.onAlphabetToggle()
+        ime.drain()
+        ime.service.onText("h")
+        ime.drain()
 
-        assertEquals(listOf("あ", "い"), converter.learned)
-    }
+        ime.service.debugSelectCandidate(0)
+        ime.drain()
 
-    private companion object {
-        /** `InputType.TYPE_CLASS_TEXT`。 */
-        const val InputTypeText = 0x00000001
-
-        /** `InputType.TYPE_TEXT_VARIATION_PASSWORD`。 */
-        const val TYPE_TEXT_VARIATION_PASSWORD = 0x00000080
-
-        val SURFACES = listOf("愛", "相", "会")
+        assertEquals(listOf("hello"), ime.bridge.acceptedEnglish)
+        assertEquals("hello ", ime.text())
     }
 }

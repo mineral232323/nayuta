@@ -58,12 +58,21 @@ fn assets_dir() -> Option<std::path::PathBuf> {
     if let Some(manifest) = std::env::var_os("CARGO_MANIFEST_DIR") {
         candidates.push(Path::new(&manifest).join("../../assets"));
     }
-    for relative in ["assets", "../../assets"] {
+    for relative in [
+        "assets",
+        "../../assets",
+        "android/app/src/main/assets",
+        "../../android/app/src/main/assets",
+    ] {
         candidates.push(std::path::PathBuf::from(relative));
     }
     candidates
         .into_iter()
-        .find(|dir| dir.join("dict/lexicon.ndict").is_file())
+        .find(|dir| {
+            ["nayuta_v2_p6.nv2b", "nayuta.nv2b"]
+                .iter()
+                .any(|name| dir.join("dict").join(name).is_file())
+        })
 }
 
 fn daemon_binary() -> std::path::PathBuf {
@@ -203,8 +212,8 @@ async fn the_engine_serves_ibus_and_commits_over_dbus() {
         .await
         .expect("subscribe to UpdatePreeditText");
 
-    // "kyou" composes きょう.
-    for keyval in [0x6bu32, 0x79, 0x6f, 0x75] {
+    // "kyouha" composes きょうは.
+    for keyval in [0x6bu32, 0x79, 0x6f, 0x75, 0x68, 0x61] {
         assert!(
             process_key(&engine, keyval).await.expect("ProcessKeyEvent"),
             "romaji key {keyval:#x} is consumed"
@@ -222,13 +231,13 @@ async fn the_engine_serves_ibus_and_commits_over_dbus() {
             .deserialize::<(zbus::zvariant::OwnedValue, u32, bool)>()
             .expect("preedit signal body (vub)");
         last = text_of(&value);
-        if last == "きょう" {
-            assert_eq!(cursor_pos, 3, "cursor sits after three characters");
+        if last == "きょうは" {
+            assert_eq!(cursor_pos, 4, "cursor sits after four characters");
             assert!(visible);
             break;
         }
     }
-    assert_eq!(last, "きょう");
+    assert_eq!(last, "きょうは");
 
     // Space and Return: the daemon converts and commits.
     assert!(process_key(&engine, 0x20).await.expect("space"));
@@ -242,7 +251,7 @@ async fn the_engine_serves_ibus_and_commits_over_dbus() {
         .body()
         .deserialize()
         .expect("CommitText signal body (v)");
-    assert_eq!(text_of(&text), "今日");
+    assert_eq!(text_of(&text), "今日は");
 
     // Upstream `SetSurroundingText(v text, u cursor_pos, u anchor_pos)`: the text is an `IBusText`
     // variant, not a plain string.

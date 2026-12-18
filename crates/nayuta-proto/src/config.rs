@@ -62,6 +62,227 @@ impl AutoEnglishConfig {
     }
 }
 
+/// 外観テーマ。Android 設定画面と Desktop 設定画面で共通。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    /// OS の外観設定に追従する。
+    #[default]
+    System,
+    /// 常に明るい配色。
+    Light,
+    /// 常に暗い配色。
+    Dark,
+}
+
+impl ThemeMode {
+    /// `config.toml` と SharedPreferences に書く正規文字列。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ThemeMode::System => "system",
+            ThemeMode::Light => "light",
+            ThemeMode::Dark => "dark",
+        }
+    }
+
+    /// `"system"` / `"light"` / `"dark"` を解析する（大小文字と前後空白は無視し、
+    /// Android 側の旧キー `"auto"` も `System` として受け付ける）。
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "system" | "auto" | "default" => Some(ThemeMode::System),
+            "light" => Some(ThemeMode::Light),
+            "dark" => Some(ThemeMode::Dark),
+            _ => None,
+        }
+    }
+}
+
+/// Android 英字キーボードの配列。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlphabetLayout {
+    /// 一般的な QWERTY 配列。
+    #[default]
+    Qwerty,
+    /// Dvorak 配列。
+    Dvorak,
+    /// 12 キー（T9 風）配列。
+    TwelveKey,
+}
+
+impl AlphabetLayout {
+    /// `config.toml` に書く正規文字列。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            AlphabetLayout::Qwerty => "qwerty",
+            AlphabetLayout::Dvorak => "dvorak",
+            AlphabetLayout::TwelveKey => "twelve_key",
+        }
+    }
+
+    /// `"qwerty"` / `"dvorak"` / `"twelve_key"` を解析する（`"12key"` などの表記も受け付ける）。
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "qwerty" | "qwert" => Some(AlphabetLayout::Qwerty),
+            "dvorak" => Some(AlphabetLayout::Dvorak),
+            "twelve_key" | "twelvekey" | "12key" | "12_key" => Some(AlphabetLayout::TwelveKey),
+            _ => None,
+        }
+    }
+}
+
+/// Android キーボードのキーの高さ。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyHeight {
+    /// 44dp。
+    Small,
+    /// 50dp。
+    Medium,
+    /// 58dp（既定）。
+    #[default]
+    Large,
+}
+
+impl KeyHeight {
+    /// `config.toml` に書く正規文字列。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            KeyHeight::Small => "small",
+            KeyHeight::Medium => "medium",
+            KeyHeight::Large => "large",
+        }
+    }
+
+    /// キー 1 段の高さ（dp）。Android の `KeyboardView` がそのまま使う。
+    pub const fn dp(self) -> u32 {
+        match self {
+            KeyHeight::Small => 44,
+            KeyHeight::Medium => 50,
+            KeyHeight::Large => 58,
+        }
+    }
+
+    /// `"small"` / `"medium"` / `"large"` を解析する。
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "small" | "low" => Some(KeyHeight::Small),
+            "medium" | "mid" => Some(KeyHeight::Medium),
+            "large" | "high" => Some(KeyHeight::Large),
+            _ => None,
+        }
+    }
+}
+
+/// フリックガイド（キー上の小さな方向表示）の出し方。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlickHintMode {
+    /// 通常サイズで表示する。
+    Normal,
+    /// 小さく表示する。
+    Small,
+    /// 表示しない（既定）。
+    #[default]
+    Hidden,
+}
+
+impl FlickHintMode {
+    /// `config.toml` に書く正規文字列。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            FlickHintMode::Normal => "normal",
+            FlickHintMode::Small => "small",
+            FlickHintMode::Hidden => "hidden",
+        }
+    }
+
+    /// `"normal"` / `"small"` / `"hidden"` を解析する（`"off"` は `Hidden` として受け付ける）。
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "normal" | "full" => Some(FlickHintMode::Normal),
+            "small" | "compact" => Some(FlickHintMode::Small),
+            "hidden" | "off" | "none" => Some(FlickHintMode::Hidden),
+            _ => None,
+        }
+    }
+}
+
+/// Android 固有設定（`config.toml` の `[android]` テーブル）。
+///
+/// すべての項目に既定値があるので、`[android]` テーブルを持たない既存の
+/// Desktop `config.toml` をそのまま読める。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AndroidConfig {
+    /// キーの高さ（`small` / `medium` / `large`）。
+    pub key_height: KeyHeight,
+    /// キー押下時に振動する。
+    pub vibrate: bool,
+    /// フリックガイドの表示モード（`normal` / `small` / `hidden`）。
+    pub flick_hint: FlickHintMode,
+    /// フリック判定の感度（`0..=4`、値が大きいほど短い移動でフリックと判定する）。
+    pub flick_sensitivity: u8,
+    /// 数字行を表示する。
+    pub number_row: bool,
+    /// 文頭を自動で大文字化する。
+    pub auto_capitalize: bool,
+    /// スペースを 2 回押すとピリオドを挿入する。
+    pub double_space_period: bool,
+    /// スペースキーの左右スワイプでカーソルを移動する。
+    pub space_swipe_cursor: bool,
+    /// 削除キーの左スワイプで直前の単語を削除する。
+    pub delete_swipe_word: bool,
+    /// 英字キーボードの上部に記号バーを表示する。
+    pub alphabet_toolbar: bool,
+    /// 入力欄の種別（URL / メール / 数値 / パスワード）に応じて入力モードを切り替える。
+    pub auto_switch_input_type: bool,
+    /// 英字キーボードの配列（`qwerty` / `dvorak` / `twelve_key`）。
+    pub alphabet_layout: AlphabetLayout,
+    /// 初回起動時のチュートリアルを完了済みか。
+    pub onboarding_completed: bool,
+    /// 最後に通知したリリースの識別子（`tag@sha256`）。二重通知を防ぐ。
+    pub last_notified_tag: String,
+    /// 最後に更新確認した時刻（Unix ミリ秒）。6 時間クールダウン判定に使う。
+    pub last_update_check_ms: u64,
+}
+
+/// フリック感度の既定値。
+pub const DEFAULT_FLICK_SENSITIVITY: u8 = 2;
+
+/// フリック感度の上限（`0..=MAX`）。
+pub const MAX_FLICK_SENSITIVITY: u8 = 4;
+
+impl Default for AndroidConfig {
+    fn default() -> Self {
+        AndroidConfig {
+            key_height: KeyHeight::Large,
+            vibrate: true,
+            flick_hint: FlickHintMode::Hidden,
+            flick_sensitivity: DEFAULT_FLICK_SENSITIVITY,
+            number_row: true,
+            auto_capitalize: true,
+            double_space_period: true,
+            space_swipe_cursor: true,
+            delete_swipe_word: true,
+            alphabet_toolbar: true,
+            auto_switch_input_type: true,
+            alphabet_layout: AlphabetLayout::Qwerty,
+            onboarding_completed: false,
+            last_notified_tag: String::new(),
+            last_update_check_ms: 0,
+        }
+    }
+}
+
+impl AndroidConfig {
+    /// 数値を安全な範囲へ丸める（`flick_sensitivity` は `0..=4` にクランプする）。
+    pub fn sanitized(mut self) -> Self {
+        self.flick_sensitivity = self.flick_sensitivity.min(MAX_FLICK_SENSITIVITY);
+        self
+    }
+}
+
 /// Persistent user configuration (`~/.config/nayuta/config.toml` on Linux/macOS,
 /// `%APPDATA%\nayuta\config.toml` on Windows).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,6 +309,19 @@ pub struct NayutaConfig {
     pub live_ambiguous_candidates: bool,
     /// Automatically add manually selected segment candidates to the user dictionary on commit.
     pub auto_user_dict: bool,
+    /// ユーザー辞書の登録語を先頭に固定するか。
+    ///
+    /// `true`（既定）はすべての登録語をコスト 0 で最優先する。`false` は読みから推測できない
+    /// 固有名詞系（[`crate::types::UserPos::is_proper`]）だけを先頭に固定し、名詞・その他は
+    /// 文脈ランキングの候補プールへ合流させる。
+    #[serde(default = "default_true")]
+    pub user_dict_prefer_top: bool,
+    /// 英単語予測・スペル補完（`en_words.txt` を含む）を有効にするか。
+    #[serde(default = "default_true")]
+    pub english_prediction: bool,
+    /// 外観テーマ（`system` / `light` / `dark`）。
+    #[serde(default = "default_theme")]
+    pub theme: ThemeMode,
     /// Include English surface suggestions from `dict/english.tsv` during conversion.
     pub english_conversion: bool,
     /// Enable the stage-2 surface refiner reranker (`model/surface_refiner.onnx`).
@@ -109,6 +343,21 @@ pub struct NayutaConfig {
     /// See [`AppExclusions`]: a bare name matches the process name, a path is matched as a
     /// suffix, and `*` is the only wildcard.
     pub exclusions: AppExclusions,
+    /// Android 固有設定（`[android]` テーブル）。
+    ///
+    /// TOML ではテーブルはスカラーより後ろにしか置けないため、この項目は必ず最後に置く。
+    #[serde(default)]
+    pub android: AndroidConfig,
+}
+
+/// `serde` のフィールド既定値（`true`）。
+fn default_true() -> bool {
+    true
+}
+
+/// `serde` のフィールド既定値（[`ThemeMode::System`]）。
+fn default_theme() -> ThemeMode {
+    ThemeMode::System
 }
 
 impl Default for NayutaConfig {
@@ -123,6 +372,9 @@ impl Default for NayutaConfig {
             ambiguous_focus: true,
             live_ambiguous_candidates: false,
             auto_user_dict: true,
+            user_dict_prefer_top: true,
+            english_prediction: true,
+            theme: ThemeMode::System,
             english_conversion: true,
             surface_refiner: true,
             auto_update_check: true,
@@ -130,6 +382,7 @@ impl Default for NayutaConfig {
             intra_threads: DEFAULT_INTRA_THREADS,
             keymap: Keymap::default(),
             exclusions: AppExclusions::default(),
+            android: AndroidConfig::default(),
         }
     }
 }
@@ -157,6 +410,7 @@ impl NayutaConfig {
         self.intra_threads = self.intra_threads.clamp(1, MAX_INTRA_THREADS);
         self.keymap = self.keymap.repair(MAX_KEYMAP_BINDINGS);
         self.exclusions = self.exclusions.sanitized();
+        self.android = self.android.sanitized();
         self
     }
 
@@ -409,5 +663,121 @@ ctrl = true
         assert!(!reparsed.surface_refiner);
         assert!(!reparsed.auto_update_check);
         assert!(!reparsed.include_prereleases);
+    }
+
+    #[test]
+    fn a_legacy_config_without_the_new_keys_keeps_the_defaults() {
+        // v0.3.4 以前の Desktop config.toml をそのまま読む（新キーも `[android]` も無い）。
+        let legacy = r#"
+live_conversion = true
+live_conversion_ms = 500
+ambiguous_focus = true
+live_ambiguous_candidates = false
+english_conversion = true
+surface_refiner = true
+auto_user_dict = true
+online_learning = false
+auto_update_check = true
+include_prereleases = true
+intra_threads = 2
+shift_latin = true
+auto_english = "auto"
+auto_return_to_japanese = true
+"#;
+        let parsed: NayutaConfig = toml::from_str(legacy).expect("parse");
+        assert!(parsed.user_dict_prefer_top);
+        assert!(parsed.english_prediction);
+        assert_eq!(parsed.theme, ThemeMode::System);
+        assert_eq!(parsed.android, AndroidConfig::default());
+        // 既存の値は失われない。
+        assert!(parsed.live_conversion);
+        assert_eq!(parsed.intra_threads, 2);
+    }
+
+    #[test]
+    fn android_settings_survive_a_toml_round_trip() {
+        let android = AndroidConfig {
+            key_height: KeyHeight::Medium,
+            vibrate: false,
+            flick_hint: FlickHintMode::Normal,
+            flick_sensitivity: 4,
+            number_row: false,
+            auto_capitalize: false,
+            double_space_period: false,
+            space_swipe_cursor: false,
+            delete_swipe_word: false,
+            alphabet_toolbar: false,
+            auto_switch_input_type: false,
+            alphabet_layout: AlphabetLayout::Dvorak,
+            onboarding_completed: true,
+            last_notified_tag: "v0.4.0@abcd".to_string(),
+            last_update_check_ms: 1_700_000_000_000,
+        };
+        let config = NayutaConfig {
+            user_dict_prefer_top: false,
+            english_prediction: false,
+            theme: ThemeMode::Dark,
+            android,
+            ..NayutaConfig::default()
+        };
+
+        // TOML はスカラーがテーブルより先でなければならない（`[android]` は末尾）。
+        let text = toml::to_string_pretty(&config).expect("toml pretty");
+        let parsed: NayutaConfig = toml::from_str(&text).expect("toml parse");
+        assert_eq!(parsed, config);
+        assert_eq!(parsed.theme.as_str(), "dark");
+        assert_eq!(parsed.android.key_height.dp(), 50);
+        assert!(parsed.android.onboarding_completed);
+    }
+
+    #[test]
+    fn a_partial_android_table_falls_back_to_the_defaults() {
+        let parsed: NayutaConfig =
+            toml::from_str("[android]\nkey_height = \"small\"\nvibrate = false\n").expect("parse");
+        assert_eq!(parsed.android.key_height, KeyHeight::Small);
+        assert_eq!(parsed.android.key_height.dp(), 44);
+        assert!(!parsed.android.vibrate);
+        // 書かれていない項目は既定値のまま。
+        assert_eq!(parsed.android.flick_sensitivity, DEFAULT_FLICK_SENSITIVITY);
+        assert_eq!(parsed.android.alphabet_layout, AlphabetLayout::Qwerty);
+        assert_eq!(parsed.android.flick_hint, FlickHintMode::Hidden);
+    }
+
+    #[test]
+    fn sanitized_clamps_the_flick_sensitivity() {
+        let config = NayutaConfig {
+            android: AndroidConfig {
+                flick_sensitivity: 9,
+                ..AndroidConfig::default()
+            },
+            ..NayutaConfig::default()
+        };
+        assert_eq!(
+            config.clone().sanitized().android.flick_sensitivity,
+            MAX_FLICK_SENSITIVITY
+        );
+        // 範囲内の値はそのまま。
+        let mut in_range = config;
+        in_range.android.flick_sensitivity = 3;
+        assert_eq!(in_range.sanitized().android.flick_sensitivity, 3);
+    }
+
+    #[test]
+    fn platform_enums_parse_their_canonical_spellings() {
+        assert_eq!(ThemeMode::parse(" System "), Some(ThemeMode::System));
+        assert_eq!(ThemeMode::parse("dark"), Some(ThemeMode::Dark));
+        assert_eq!(ThemeMode::parse("neon"), None);
+        assert_eq!(ThemeMode::default().as_str(), "system");
+
+        assert_eq!(AlphabetLayout::parse("12key"), Some(AlphabetLayout::TwelveKey));
+        assert_eq!(AlphabetLayout::TwelveKey.as_str(), "twelve_key");
+        assert_eq!(AlphabetLayout::default(), AlphabetLayout::Qwerty);
+
+        assert_eq!(KeyHeight::parse("LARGE"), Some(KeyHeight::Large));
+        assert_eq!(KeyHeight::default(), KeyHeight::Large);
+        assert_eq!(KeyHeight::Small.dp(), 44);
+
+        assert_eq!(FlickHintMode::parse("off"), Some(FlickHintMode::Hidden));
+        assert_eq!(FlickHintMode::default().as_str(), "hidden");
     }
 }

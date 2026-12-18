@@ -37,6 +37,9 @@ struct GithubAsset {
     browser_download_url: String,
     #[serde(default)]
     size: u64,
+    /// `"sha256:<64 桁の 16 進>"` 形式。古いリリースでは存在しない。
+    #[serde(default)]
+    digest: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -102,6 +105,98 @@ pub fn release_supports_install(release: &ReleaseInfo, install_kind: &InstallKin
     select_assets_for_install(release, install_kind).0.is_some()
 }
 
+/// GitHub アセットの `digest`（例 `sha256:0123abcd...`）を小文字 16 進の SHA-256 へ正規化する。
+///
+/// 接頭辞 `sha256:` は大文字小文字を無視して受け付ける。`sha512:` などの未対応アルゴリズム、
+/// 64 桁でない値、16 進以外の文字を含む値は「不明」として `None` を返す
+/// （呼び出し側はバージョン番号だけの判定に戻す）。
+pub fn parse_sha256_digest(raw: &str) -> Option<String> {
+    let (algorithm, hex) = raw.trim().split_once(':')?;
+    if !algorithm.trim().eq_ignore_ascii_case("sha256") {
+        return None;
+    }
+    normalize_sha256_hex(hex)
+}
+
+/// 64 桁の 16 進文字列を小文字へ正規化する。長さ違い・16 進以外は `None`。
+fn normalize_sha256_hex(raw: &str) -> Option<String> {
+    let hex = raw.trim();
+    if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(hex.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+/// リリースから APK 配布アセットを選ぶ。
+///
+/// CI は署名済みの `nayuta-<version>-release.apk` と素の `nayuta-<version>.apk` を作るため、
+/// `-release.apk` を優先し、無ければ最初の `.apk` を返す。いずれも `https` かつ許可ホスト
+/// （`github.com` / `api.github.com` / `*.githubusercontent.com`）の URL だけを対象にする
+/// （API が返す URL をそのまま信頼しない）。
+pub fn select_apk_asset(release: &ReleaseInfo) -> Option<&ReleaseAsset> {
+    let candidates: Vec<&ReleaseAsset> = release
+        .assets
+        .iter()
+        .filter(|asset| asset.name.ends_with(".apk") && is_allowed_apk_url(&asset.download_url))
+        .collect();
+    candidates
+        .iter()
+        .find(|asset| asset.name.ends_with("-release.apk"))
+        .copied()
+        .or_else(|| candidates.first().copied())
+}
+
+/// APK のダウンロード先として許可してよい URL か。
+///
+/// `https` のみを許し、ホストは `github.com` / `api.github.com` /
+/// `*.githubusercontent.com` に限定する。
+fn is_allowed_apk_url(url: &str) -> bool {
+    https_host(url).is_some_and(is_allowed_host)
+}
+
+/// アプリから開いてよいリリースページ / ダウンロード URL か。
+///
+/// Android の `UpdateNotifier` / `SettingsActivity` が通知や「Releases を開く」から
+/// ブラウザを起動する前に、必ずこの関数で検証する（`UpdateUrls.kt` 相当）。
+///
+/// * スキームは `https` のみ（`http` / `file` / `intent` は不可）
+/// * ホストは `github.com` / `api.github.com` / `*.githubusercontent.com`
+/// * `github.com` と `api.github.com` はパスもリリース関連（`/releases` か `/repos/`）に限る。
+///   成果物の実体を配る `*.githubusercontent.com` はパスに `/releases` を含まないため、
+///   ホストの許可だけで判定する（APK の自動選択と同じ基準）。
+pub fn is_allowed_release_url(url: &str) -> bool {
+    let Some(host) = https_host(url) else {
+        return false;
+    };
+    if !is_allowed_host(host) {
+        return false;
+    }
+    if host.to_ascii_lowercase().ends_with(".githubusercontent.com") {
+        return true;
+    }
+    let lower = url.to_ascii_lowercase();
+    lower.contains("/releases") || lower.contains("/repos/")
+}
+
+/// `https://` の URL からホスト部（ポート・認証情報を除く）を取り出す。
+fn https_host(url: &str) -> Option<&str> {
+    let (scheme, rest) = url.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    // 認証情報（`user:pass@`）とポートはホスト判定に含めない。
+    let host_port = authority.rsplit('@').next().unwrap_or_default();
+    Some(host_port.split(':').next().unwrap_or_default())
+}
+
+/// リリース配布物を置いてよいホストか。
+fn is_allowed_host(host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    host == "github.com" || host == "api.github.com" || host.ends_with(".githubusercontent.com")
+}
+
 /// GitHub Releases JSON を SemVer へ正規化した組のリストへ変換する（公開順を保つ）。
 fn collect_release_candidates(
     json: &str,
@@ -136,6 +231,7 @@ fn collect_release_candidates(
                         name: a.name,
                         download_url: a.browser_download_url,
                         size: a.size,
+                        digest: a.digest.as_deref().and_then(parse_sha256_digest),
                     })
                     .collect(),
             };
@@ -196,6 +292,7 @@ pub fn parse_releases_atom_feed(
             name: name.to_string(),
             download_url: format!("{dl_prefix}/{name}"),
             size: 0,
+            digest: None,
         })
         .collect();
 
@@ -565,5 +662,230 @@ mod tests {
             verify_sha256_file(&file, wrong),
             Err(UpdateError::ChecksumMismatch { .. })
         ));
+    }
+
+    /// アセットを指定して組み立てる（APK 選定のテスト用）。
+    fn release_with_assets(assets: Vec<(&str, &str, Option<&str>)>) -> ReleaseInfo {
+        ReleaseInfo {
+            tag_name: "v0.3.4-pre".to_string(),
+            version: "0.3.4-pre".to_string(),
+            title: "v0.3.4-pre".to_string(),
+            body: String::new(),
+            html_url: "https://github.com/mineral232323/nayuta/releases/tag/v0.3.4-pre".to_string(),
+            prerelease: true,
+            published_at: String::new(),
+            assets: assets
+                .into_iter()
+                .map(|(name, url, digest)| ReleaseAsset {
+                    name: name.to_string(),
+                    download_url: url.to_string(),
+                    size: 1,
+                    digest: digest.map(str::to_string),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn parses_sha256_digest_only_for_lowercase_hex() {
+        let hex = "0123456789abcdef".repeat(4);
+        assert_eq!(
+            parse_sha256_digest(&format!("sha256:{hex}")),
+            Some(hex.clone())
+        );
+        // 接頭辞の大文字小文字と 16 進の大文字は正規化して受け付ける。
+        assert_eq!(
+            parse_sha256_digest(&format!("SHA256:{}", hex.to_uppercase())),
+            Some(hex.clone())
+        );
+        assert_eq!(parse_sha256_digest(&format!("  sha256:{hex}  ")), Some(hex));
+
+        // 未対応アルゴリズム・長さ違い・16 進以外・接頭辞なしは「不明」。
+        assert_eq!(
+            parse_sha256_digest(&format!("sha512:{}", "a".repeat(128))),
+            None
+        );
+        assert_eq!(parse_sha256_digest("sha256:short"), None);
+        assert_eq!(
+            parse_sha256_digest(&format!("sha256:{}", "z".repeat(64))),
+            None
+        );
+        assert_eq!(parse_sha256_digest(&"a".repeat(64)), None);
+        assert_eq!(parse_sha256_digest(""), None);
+    }
+
+    #[test]
+    fn release_assets_carry_parsed_digest() {
+        let hex = "0123456789abcdef".repeat(4);
+        let json = format!(
+            r#"[{{
+              "tag_name": "v0.3.4-pre",
+              "name": "v0.3.4-pre",
+              "html_url": "https://github.com/mineral232323/nayuta/releases/tag/v0.3.4-pre",
+              "prerelease": true,
+              "assets": [
+                {{"name": "nayuta-0.3.4.apk", "browser_download_url": "https://github.com/a.apk", "size": 1, "digest": "sha256:{hex}"}},
+                {{"name": "nayuta-0.3.4-release.apk", "browser_download_url": "https://github.com/b.apk", "size": 2}},
+                {{"name": "nayuta-linux-x64.tar.gz", "browser_download_url": "https://github.com/c.tar.gz", "size": 3, "digest": "sha512:{sha512}"}}
+              ]
+            }}]"#,
+            sha512 = "a".repeat(128)
+        );
+        let release = parse_github_releases_json(&json, true).unwrap().unwrap();
+        // `digest` を持つアセットは小文字 16 進で保持する。
+        assert_eq!(release.assets[0].digest.as_deref(), Some(hex.as_str()));
+        // `digest` フィールドが無い古いリリースは None（バージョン番号だけで判定する）。
+        assert_eq!(release.assets[1].digest, None);
+        // `sha512:` は未対応なので None。
+        assert_eq!(release.assets[2].digest, None);
+    }
+
+    #[test]
+    fn selects_apk_asset_preferring_release_apk() {
+        let release = release_with_assets(vec![
+            (
+                "nayuta-0.3.4.apk",
+                "https://github.com/mineral232323/nayuta/releases/download/v0.3.4-pre/nayuta-0.3.4.apk",
+                None,
+            ),
+            (
+                "nayuta-0.3.4-release.apk",
+                "https://github.com/mineral232323/nayuta/releases/download/v0.3.4-pre/nayuta-0.3.4-release.apk",
+                None,
+            ),
+            (
+                "nayuta-linux-x64.tar.gz",
+                "https://github.com/mineral232323/nayuta/releases/download/v0.3.4-pre/nayuta-linux-x64.tar.gz",
+                None,
+            ),
+        ]);
+        let picked = select_apk_asset(&release).expect("APK がある");
+        assert_eq!(picked.name, "nayuta-0.3.4-release.apk");
+
+        // `-release.apk` が無ければ最初の `.apk`。
+        let plain = release_with_assets(vec![(
+            "nayuta-0.3.4.apk",
+            "https://github.com/mineral232323/nayuta/releases/download/v0.3.4-pre/nayuta-0.3.4.apk",
+            None,
+        )]);
+        assert_eq!(
+            select_apk_asset(&plain).map(|a| a.name.as_str()),
+            Some("nayuta-0.3.4.apk")
+        );
+    }
+
+    #[test]
+    fn selects_apk_asset_skips_disallowed_urls() {
+        // 許可外ホストの `-release.apk` は飛ばして、許可ホストの `.apk` を選ぶ。
+        let release = release_with_assets(vec![
+            (
+                "nayuta-0.3.4-release.apk",
+                "https://evil.example.com/nayuta-0.3.4-release.apk",
+                None,
+            ),
+            (
+                "nayuta-0.3.4.apk",
+                "https://objects.githubusercontent.com/nayuta-0.3.4.apk",
+                None,
+            ),
+        ]);
+        let picked = select_apk_asset(&release).expect("許可ホストの APK が残る");
+        assert_eq!(picked.name, "nayuta-0.3.4.apk");
+        assert_eq!(
+            picked.download_url,
+            "https://objects.githubusercontent.com/nayuta-0.3.4.apk"
+        );
+    }
+
+    #[test]
+    fn selects_apk_asset_rejects_everything_when_all_urls_are_disallowed() {
+        let release = release_with_assets(vec![
+            (
+                "nayuta-0.3.4-release.apk",
+                "http://github.com/nayuta-0.3.4-release.apk",
+                None,
+            ),
+            (
+                "nayuta-0.3.4.apk",
+                "https://github.com.evil.com/nayuta-0.3.4.apk",
+                None,
+            ),
+        ]);
+        assert_eq!(select_apk_asset(&release), None);
+
+        // APK 以外しか無ければ選ばない。
+        let no_apk = release_with_assets(vec![(
+            "nayuta-linux-x64.tar.gz",
+            "https://github.com/nayuta-linux-x64.tar.gz",
+            None,
+        )]);
+        assert_eq!(select_apk_asset(&no_apk), None);
+        assert_eq!(select_apk_asset(&release_with_assets(vec![])), None);
+    }
+
+    #[test]
+    fn normalizes_versions_like_android_semver() {
+        assert!(is_newer_version("0.2.11", "v0.2.12-pre"));
+        assert!(!is_newer_version("0.2.11", "v0.2.11-pre"));
+        assert!(is_newer_version("0.2.11-pre", "v0.3.0-pre"));
+
+        // `v` の有無・大文字を許し、壊れた表記は読めないものとして扱う。
+        assert_eq!(
+            normalize_version("V1.2.3").map(|v| v.to_string()),
+            Some("1.2.3".to_string())
+        );
+        for broken in ["", "abc", "1.2", "1.2.3.4", "v1.2.x", "-pre", "v-1.2.3"] {
+            assert_eq!(normalize_version(broken), None, "{broken} は読めない");
+        }
+    }
+
+    #[test]
+    fn release_urls_must_be_https_github_release_pages() {
+        // 通知からブラウザを開いてよい URL。
+        assert!(is_allowed_release_url(
+            "https://github.com/mineral232323/nayuta/releases/tag/v0.3.4"
+        ));
+        assert!(is_allowed_release_url(
+            "https://github.com/mineral232323/nayuta/releases/download/v0.3.4/nayuta-0.3.4-release.apk"
+        ));
+        assert!(is_allowed_release_url(
+            "https://api.github.com/repos/mineral232323/nayuta/releases/latest"
+        ));
+        assert!(is_allowed_release_url(
+            "https://objects.githubusercontent.com/github-production-release-asset/x.apk"
+        ));
+
+        // スキーム・ホスト・パスのいずれかが外れれば開かない。
+        for unsafe_url in [
+            "http://github.com/mineral232323/nayuta/releases/tag/v0.3.4",
+            "file:///data/local/tmp/nayuta.apk",
+            "intent://scan/#Intent;scheme=zxing;end",
+            "https://github.com.evil.example/nayuta/releases/tag/v0.3.4",
+            "https://evil.example.com/releases/tag/v0.3.4",
+            "https://github.com/mineral232323/nayuta",
+            "https://github.com/mineral232323/nayuta/raw/main/README.md",
+            "",
+            "github.com/nayuta/releases",
+        ] {
+            assert!(
+                !is_allowed_release_url(unsafe_url),
+                "{unsafe_url} は許可しない"
+            );
+        }
+    }
+
+    #[test]
+    fn release_url_host_matching_ignores_case_and_credentials() {
+        assert!(is_allowed_release_url(
+            "https://GitHub.com/owner/repo/releases/tag/v1.0.0"
+        ));
+        assert!(is_allowed_release_url(
+            "https://user:pass@github.com/owner/repo/releases/tag/v1.0.0"
+        ));
+        assert!(is_allowed_release_url(
+            "https://github.com:443/owner/repo/releases/tag/v1.0.0"
+        ));
+        assert_eq!(https_host("https://GitHub.com/a/b"), Some("GitHub.com"));
+        assert_eq!(https_host("http://github.com/a/b"), None);
     }
 }

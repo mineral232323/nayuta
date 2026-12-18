@@ -8,11 +8,13 @@ use std::fmt;
 
 use nayuta_engine::{initial_segment_index, next_segment_index, Converter, BERT_MAX_CANDIDATES};
 use nayuta_proto::{
-    AutoEnglishConfig, CandidateList, EngineStatus, InputMode, KeyCode, KeyEvent, NayutaConfig,
-    PreeditSpan, PreeditStyle, UiUpdate,
+    AutoEnglishConfig, CandidateList, EngineStatus, InputAction, InputMode, KeyCode, KeyEvent,
+    NayutaConfig, PreeditSpan, PreeditStyle, UiUpdate,
 };
 
+use crate::kana;
 use crate::romaji::{is_romaji_char, RomajiState};
+use crate::segment_editor;
 
 /// Live-conversion delay when neither the caller nor `NAYUTA_LIVE_CONVERSION_MS` sets one.
 pub const DEFAULT_LIVE_DELAY_MS: u32 = 500;
@@ -111,7 +113,7 @@ pub struct Segment {
 
 impl Segment {
     /// Surface at `selected`, falling back to the first candidate.
-    fn surface(&self, selected: usize) -> &str {
+    pub fn surface(&self, selected: usize) -> &str {
         self.candidates
             .get(selected)
             .or_else(|| self.candidates.first())
@@ -167,6 +169,7 @@ pub struct Session {
     auto_user_dict: bool,
     ambiguous_focus: bool,
     live_ambiguous_candidates: bool,
+    english_prediction: bool,
     /// Whether the current `LatinComposing` session was entered automatically (from lowercase
     /// `AutoEnglishMode::Auto`) rather than explicitly via `Shift + letter`.
     auto_latin: bool,
@@ -195,6 +198,7 @@ impl fmt::Debug for Session {
             .field("right_context", &self.right_context)
             .field("ambiguous_focus", &self.ambiguous_focus)
             .field("live_ambiguous_candidates", &self.live_ambiguous_candidates)
+            .field("english_prediction", &self.english_prediction)
             .field("auto_latin", &self.auto_latin)
             .field("mode", &self.mode)
             .finish()
@@ -272,6 +276,7 @@ impl Session {
             right_context: String::new(),
             ambiguous_focus: true,
             live_ambiguous_candidates: false,
+            english_prediction: true,
             auto_latin: false,
             mode: InputMode::Hiragana,
         }
@@ -297,6 +302,7 @@ impl Session {
         self.auto_user_dict = config.auto_user_dict;
         self.ambiguous_focus = config.ambiguous_focus;
         self.live_ambiguous_candidates = config.live_ambiguous_candidates;
+        self.english_prediction = config.english_prediction;
     }
 
     /// Configured live-conversion delay in milliseconds.
@@ -394,6 +400,16 @@ impl Session {
         self.selected.get(segment).copied().unwrap_or(0)
     }
 
+    /// 各文節の選択候補インデックス列。
+    pub fn selected_indices(&self) -> &[usize] {
+        &self.selected
+    }
+
+    /// 各文節を手動操作したかのフラグ列。
+    pub fn touched_flags(&self) -> &[bool] {
+        &self.touched
+    }
+
     // ---------------------------------------------------------------- keys
 
     /// Handles one key press.
@@ -484,6 +500,322 @@ impl Session {
         }
         self.state = SessionState::LiveConverted;
         self.current_ui(true)
+    }
+
+    // ----------------------------------------------------------- actions
+
+    /// 論理入力アクション [`InputAction`] を 1 つ処理する。
+    ///
+    /// Desktop の物理キーは [`InputAction::Key`] として [`Session::process_key`] へそのまま
+    /// 委譲し、Android のソフトキーボード（フリックかな / 「゛゜小」/ 文節タップ）は
+    /// かな直接挿入や文節操作として実行する。`surrounding_context` はカーソル前、
+    /// `surrounding_context_after` はカーソル後の確定済みテキスト（右文脈）。
+    ///
+    /// [`InputAction::SuggestEnglish`] と [`InputAction::RecordAcceptedEnglish`] は
+    /// [`Converter::suggest_english_words`] / [`Converter::record_accepted_english`] へ委譲し、
+    /// 変換状態を変えずに候補一覧だけを返す（`Alphanumeric` モードでもそのまま動く）。
+    pub fn process_action(
+        &mut self,
+        action: &InputAction,
+        surrounding_context: Option<&str>,
+        surrounding_context_after: Option<&str>,
+        converter: &dyn Converter,
+        engine_status: EngineStatus,
+    ) -> UiUpdate {
+        self.set_right_context(surrounding_context_after);
+        // 英字/直接入力 mode: かな挿入も文節操作も対象が無いのでアプリへ素通しする。
+        // ただし物理キーと英単語予測（`SuggestEnglish` / `RecordAcceptedEnglish`）は通す。
+        if self.mode == InputMode::Alphanumeric
+            && !matches!(
+                action,
+                InputAction::Key(_)
+                    | InputAction::SuggestEnglish { .. }
+                    | InputAction::RecordAcceptedEnglish(_)
+            )
+        {
+            return UiUpdate::passthrough();
+        }
+        match action {
+            InputAction::Key(key) => self.process_key(
+                key,
+                surrounding_context,
+                surrounding_context_after,
+                converter,
+                engine_status,
+            ),
+            InputAction::InsertKana(text) => {
+                self.action_insert_kana(text, surrounding_context, converter)
+            }
+            InputAction::CycleKanaMark => self.action_transform_kana_mark(kana::cycle_kana_mark),
+            InputAction::ApplySmall => self.action_transform_kana_mark(kana::apply_small),
+            InputAction::MoveComposingCursor(delta) => self.action_move_composing_cursor(*delta),
+            InputAction::SelectSegmentAtSurfaceOffset {
+                offset,
+                include_trailing_end,
+            } => self.action_select_segment_at_surface_offset(*offset, *include_trailing_end),
+            InputAction::Convert => {
+                self.action_convert(surrounding_context, converter, engine_status)
+            }
+            InputAction::ResizeSegment(delta) => {
+                self.action_resize_segment(*delta, surrounding_context, converter)
+            }
+            InputAction::FocusSegment(delta) => self.action_focus_segment(*delta),
+            InputAction::SelectCandidate(index) => self.select_candidate(
+                *index,
+                surrounding_context,
+                surrounding_context_after,
+                converter,
+            ),
+            InputAction::ReplaceSegmentCandidate(index) => self.replace_segment_candidate(
+                *index,
+                surrounding_context,
+                surrounding_context_after,
+                converter,
+            ),
+            InputAction::Commit => self.action_commit(surrounding_context, converter),
+            InputAction::Backspace => {
+                self.action_backspace(surrounding_context, converter, engine_status)
+            }
+            InputAction::SuggestEnglish { prefix, limit } => {
+                if !self.english_prediction {
+                    return UiUpdate::passthrough();
+                }
+                suggest_english(prefix, *limit, converter)
+            }
+            InputAction::RecordAcceptedEnglish(word) => {
+                if self.english_prediction && !word.trim().is_empty() {
+                    converter.record_accepted_english(word);
+                }
+                UiUpdate::passthrough()
+            }
+        }
+    }
+
+    /// かな直接挿入（Android のフリック / QWERTY ソフトキーボード）。
+    ///
+    /// 変換中なら先に確定し、`Composing` のカーソル位置へ `text` を差し込む。ローマ字の
+    /// 途中入力は捨てる（かな入力と混ざると自動英字切替が壊れるため）。`text` が単独の
+    /// 濁点 / 半濁点（`゛` / `゜`）なら、直前 1 文字を濁音 / 半濁音へ置き換える。
+    fn action_insert_kana(
+        &mut self,
+        text: &str,
+        surrounding_context: Option<&str>,
+        converter: &dyn Converter,
+    ) -> UiUpdate {
+        let mut committed = String::new();
+        if matches!(
+            self.state,
+            SessionState::LiveConverted
+                | SessionState::SegmentConverting
+                | SessionState::LatinComposing
+        ) {
+            committed = self.commit_pending(context(surrounding_context), converter);
+        }
+        if text.is_empty() {
+            let mut update = self.current_ui(true);
+            if !committed.is_empty() {
+                update.commit_text = Some(committed);
+            }
+            return update;
+        }
+
+        self.state = SessionState::Composing;
+        self.raw_romaji.clear();
+        self.romaji.reset();
+
+        let mut chars = text.chars();
+        match (chars.next(), chars.next()) {
+            (Some(kana::DAKUTEN), None) => {
+                self.apply_mark(kana::apply_dakuten, kana::DAKUTEN);
+            }
+            (Some(kana::HANDAKUTEN), None) => {
+                self.apply_mark(kana::apply_handakuten, kana::HANDAKUTEN);
+            }
+            _ => self.insert_at_cursor(text),
+        }
+
+        let mut update = self.composing_ui(true);
+        if !committed.is_empty() {
+            update.commit_text = Some(committed);
+        }
+        update
+    }
+
+    /// カーソル直前の 1 文字を `map`（[`kana::cycle_kana_mark`] や [`kana::apply_small`]）で変換する。
+    ///
+    /// 文節変換 / ライブ変換の最中は、読みを保ったまま `Composing` へ戻してから変換する
+    /// （確定済みテキストの書き換えは `deleteSurroundingText` を伴うため、セッションが
+    /// 未確定のまま扱える範囲に留める）。
+    fn action_transform_kana_mark(&mut self, map: fn(char) -> Option<char>) -> UiUpdate {
+        match self.state {
+            SessionState::Idle | SessionState::LatinComposing => UiUpdate::passthrough(),
+            SessionState::LiveConverted | SessionState::SegmentConverting => {
+                self.return_to_composing();
+                self.transform_previous_char(map)
+            }
+            SessionState::Composing => {
+                self.absorb_pending_romaji();
+                self.transform_previous_char(map)
+            }
+        }
+    }
+
+    /// カーソル直前の 1 文字を `map` で置換する（変化しなければ何もしない）。
+    fn transform_previous_char(&mut self, map: fn(char) -> Option<char>) -> UiUpdate {
+        if self.cursor > 0 {
+            let index = self.cursor - 1;
+            let next = self.reading.chars().nth(index).and_then(map);
+            if let Some(next) = next {
+                self.replace_char_at(index, next);
+                // 文字種が変わると生ローマ字は現在の読みを説明しない。
+                self.raw_romaji.clear();
+            }
+        }
+        self.composing_ui(true)
+    }
+
+    /// 未確定読みの中のカーソル移動（文字単位）。
+    ///
+    /// 変換中は読みを保ったまま `Composing` へ戻して移動する。読みの途中にカーソルがある
+    /// 間はライブ変換タイマーを張らない（[`Session::composing_ui`] が判定する）。
+    fn action_move_composing_cursor(&mut self, delta: i32) -> UiUpdate {
+        match self.state {
+            SessionState::Idle | SessionState::LatinComposing => return self.current_ui(false),
+            SessionState::LiveConverted | SessionState::SegmentConverting => {
+                self.return_to_composing();
+            }
+            SessionState::Composing => {}
+        }
+        self.raw_romaji.clear();
+        self.absorb_pending_romaji();
+        let len = self.reading_len() as i64;
+        self.cursor = (self.cursor as i64 + i64::from(delta)).clamp(0, len) as usize;
+        self.composing_ui(true)
+    }
+
+    /// エディタ上でタップされた未確定テキスト位置から文節を選び、その文節を注目させる。
+    fn action_select_segment_at_surface_offset(
+        &mut self,
+        offset: usize,
+        include_trailing_end: bool,
+    ) -> UiUpdate {
+        if !matches!(
+            self.state,
+            SessionState::LiveConverted | SessionState::SegmentConverting
+        ) {
+            return self.current_ui(false);
+        }
+        let surfaces: Vec<String> = self
+            .segments
+            .iter()
+            .enumerate()
+            .map(|(index, segment)| segment.surface(self.selected_candidate(index)).to_string())
+            .collect();
+        let Some(index) = segment_editor::segment_index_for_surface_offset(
+            &surfaces,
+            offset,
+            include_trailing_end,
+        ) else {
+            return self.current_ui(true);
+        };
+        self.state = SessionState::SegmentConverting;
+        self.focused = index;
+        self.segment_ui(true)
+    }
+
+    /// 「変換」キー: 変換開始、または文節変換中の次候補。
+    fn action_convert(
+        &mut self,
+        surrounding_context: Option<&str>,
+        converter: &dyn Converter,
+        engine_status: EngineStatus,
+    ) -> UiUpdate {
+        match self.state {
+            SessionState::Idle | SessionState::LatinComposing => self.current_ui(false),
+            SessionState::Composing => {
+                if !self.romaji.is_ready_to_convert() {
+                    // 未完成の子音（`k` / `vim`）: 英単語として確定できるならそちらへ進む。
+                    if let Some(update) = self.try_english_segment_on_space(converter) {
+                        return update;
+                    }
+                    return self.composing_ui(true).live_after(None);
+                }
+                self.start_segment_conversion(surrounding_context, converter, engine_status)
+            }
+            SessionState::LiveConverted => {
+                self.state = SessionState::SegmentConverting;
+                self.focus_initial_segment(self.ambiguous_focus);
+                self.current_ui(true)
+            }
+            SessionState::SegmentConverting => {
+                self.cycle_candidate(true);
+                self.segment_ui(true)
+            }
+        }
+    }
+
+    /// 注目文節の区切り伸縮（`-1` で縮める、`+1` で伸ばす）。
+    fn action_resize_segment(
+        &mut self,
+        delta: i32,
+        surrounding_context: Option<&str>,
+        converter: &dyn Converter,
+    ) -> UiUpdate {
+        if self.state != SessionState::SegmentConverting {
+            return self.current_ui(false);
+        }
+        self.resize_segment(delta, context(surrounding_context), converter);
+        self.segment_ui(true)
+    }
+
+    /// 注目文節の左右移動（`-1` で前、`+1` で次）。
+    fn action_focus_segment(&mut self, delta: i32) -> UiUpdate {
+        if self.state != SessionState::SegmentConverting || self.segments.is_empty() {
+            return self.current_ui(false);
+        }
+        let last = (self.segments.len() - 1) as i64;
+        self.focused = (self.focused as i64 + i64::from(delta)).clamp(0, last) as usize;
+        self.segment_ui(true)
+    }
+
+    /// 未確定の内容を確定する（`Idle` では何もせずアプリへ委譲）。
+    fn action_commit(
+        &mut self,
+        surrounding_context: Option<&str>,
+        converter: &dyn Converter,
+    ) -> UiUpdate {
+        if self.state == SessionState::Idle {
+            return UiUpdate::passthrough();
+        }
+        let text = self.commit_pending(context(surrounding_context), converter);
+        if text.is_empty() {
+            return self.empty_ui(true);
+        }
+        self.commit_ui(text, true)
+    }
+
+    /// 1 文字削除。未確定の内容は各状態の既存キー処理（読みの 1 文字削除 / 文節解除）に任せ、
+    /// `Idle` では削除せず `handled = false` でエディタへ委譲する。
+    fn action_backspace(
+        &mut self,
+        surrounding_context: Option<&str>,
+        converter: &dyn Converter,
+        engine_status: EngineStatus,
+    ) -> UiUpdate {
+        let key = KeyEvent::plain(KeyCode::Backspace);
+        match self.state {
+            SessionState::Idle => UiUpdate::passthrough(),
+            SessionState::Composing => {
+                self.key_composing(&key, surrounding_context, converter, engine_status)
+            }
+            SessionState::LatinComposing => self.key_latin(&key, converter),
+            SessionState::LiveConverted => {
+                self.key_live(&key, surrounding_context, converter, engine_status)
+            }
+            SessionState::SegmentConverting => {
+                self.key_segment(&key, surrounding_context, converter)
+            }
+        }
     }
 
     /// Candidate picked directly (mouse click, or a frontend that renders its own list).
@@ -946,11 +1278,11 @@ impl Session {
                 self.segment_ui(true)
             }
             KeyCode::Right if shift => {
-                self.extend_segment(context(surrounding_context), converter);
+                self.resize_segment(1, context(surrounding_context), converter);
                 self.segment_ui(true)
             }
             KeyCode::Left if shift => {
-                self.shrink_segment(context(surrounding_context), converter);
+                self.resize_segment(-1, context(surrounding_context), converter);
                 self.segment_ui(true)
             }
             KeyCode::Right => {
@@ -994,6 +1326,79 @@ impl Session {
     }
 
     // ------------------------------------------------------------- helpers
+
+    /// カーソル直前の 1 文字を `transform` で置き換える。
+    ///
+    /// 読みが空なら `fallback` を単独文字として挿入し、読みの先頭にカーソルがあるときは
+    /// 直前文字が無いので何もしない（Android の `applyMark` と同じ規則）。
+    /// 置換ではなく挿入した場合も含めて、何か書いたら `true`。
+    fn apply_mark(&mut self, transform: fn(char) -> Option<char>, fallback: char) -> bool {
+        if self.reading.is_empty() {
+            let mut buf = [0u8; 4];
+            self.insert_at_cursor(fallback.encode_utf8(&mut buf));
+            return true;
+        }
+        if self.cursor == 0 {
+            return false;
+        }
+        let index = self.cursor - 1;
+        let replaced = self
+            .reading
+            .chars()
+            .nth(index)
+            .and_then(transform)
+            .map(|next| self.replace_char_at(index, next));
+        if replaced.is_some() {
+            return true;
+        }
+        let mut buf = [0u8; 4];
+        self.insert_at_cursor(fallback.encode_utf8(&mut buf));
+        true
+    }
+
+    /// 読みの `char_index` 番目を `ch` に置き換える（範囲外なら何もしない）。
+    fn replace_char_at(&mut self, char_index: usize, ch: char) {
+        let mut chars: Vec<char> = self.reading.chars().collect();
+        if char_index >= chars.len() {
+            return;
+        }
+        chars[char_index] = ch;
+        self.reading = chars.into_iter().collect();
+    }
+
+    /// 文節変換 / ライブ変換を解除し、読みを保ったまま `Composing` へ戻す。
+    ///
+    /// 読みが空なら `Idle` に落とす（空の `Composing` を残さない）。
+    fn return_to_composing(&mut self) {
+        self.segments.clear();
+        self.selected.clear();
+        self.touched.clear();
+        self.focused = 0;
+        self.cursor = self.reading_len();
+        self.state = if self.reading.is_empty() {
+            SessionState::Idle
+        } else {
+            SessionState::Composing
+        };
+    }
+
+    /// 未確定の内容を確定して文字列で返す（セッションは `Idle` に戻る）。
+    ///
+    /// 文節変換 / ライブ変換は選択中の表記を学習しながら確定し、読み・ラテン入力・
+    /// ローマ字の途中入力はそのまま確定する。
+    fn commit_pending(&mut self, surrounding_context: &str, converter: &dyn Converter) -> String {
+        if matches!(
+            self.state,
+            SessionState::LiveConverted | SessionState::SegmentConverting
+        ) && !self.segments.is_empty()
+        {
+            return self.commit_segments(surrounding_context, converter);
+        }
+        self.absorb_pending_romaji();
+        let text = std::mem::take(&mut self.reading);
+        self.reset_state();
+        text
+    }
 
     fn reading_len(&self) -> usize {
         self.reading.chars().count()
@@ -1380,34 +1785,44 @@ impl Session {
         }
     }
 
-    fn extend_segment(&mut self, surrounding_context: &str, converter: &dyn Converter) {
-        if self.segments.is_empty() {
+    /// 注目文節の区切りを 1 文字単位で伸縮し、残りの読みを再変換する。
+    ///
+    /// 伸ばすと次の文節の先頭 1 文字を飲み込み、縮めると注目文節の末尾 1 文字を後続へ返す。
+    /// 読みの端・文節長 1 文字を超える伸縮はそこで止める。区切りを変えた文節は候補を
+    /// 引き直し、その後ろは `resplit_suffix_after` が直前文脈付きで再分割する
+    /// （Android の `adjustSegmentBoundary` + `resplitSuffixAfter` と同じ流れ）。
+    fn resize_segment(&mut self, delta: i32, surrounding_context: &str, converter: &dyn Converter) {
+        if self.segments.is_empty() || delta == 0 {
             return;
         }
         let focused = self.focused.min(self.segments.len() - 1);
         let chars_len = self.reading_len();
-        if self.segments[focused].end >= chars_len {
-            return;
+        if delta > 0 {
+            for _ in 0..delta.unsigned_abs() as usize {
+                if self.segments[focused].end >= chars_len {
+                    break;
+                }
+                self.segments[focused].end += 1;
+            }
+        } else {
+            for _ in 0..delta.unsigned_abs() as usize {
+                if self.segments[focused].len() <= 1 {
+                    break;
+                }
+                self.segments[focused].end -= 1;
+            }
         }
-        self.segments[focused].end += 1;
         self.requery_segment(focused, converter);
         self.resplit_suffix_after(focused, surrounding_context, converter);
     }
 
-    fn shrink_segment(&mut self, surrounding_context: &str, converter: &dyn Converter) {
-        if self.segments.is_empty() {
-            return;
-        }
-        let focused = self.focused.min(self.segments.len() - 1);
-        if self.segments[focused].len() <= 1 {
-            return;
-        }
-        self.segments[focused].end -= 1;
-        self.requery_segment(focused, converter);
-        self.resplit_suffix_after(focused, surrounding_context, converter);
-    }
-
-    /// Re-converts everything after `prefix_index` using the confirmed prefix as context.
+    /// [prefix_index] までの文節を固定し、残りの読みを直前文脈付きで再変換してマージする。
+    ///
+    /// 直前文脈は `segment_editor::build_prefix_context`（エディタ上のカーソル前テキスト +
+    /// 固定済み文節の表記、末尾 64 文字）で組み立て、変換結果は
+    /// `segment_editor::normalize_tail_segments` で `[tail_start, 読みの末尾)` へ安全に
+    /// マージする。変換器が何も返さなくても読みを取りこぼさないよう、残り区間は必ず
+    /// 1 文節で埋める。
     fn resplit_suffix_after(
         &mut self,
         prefix_index: usize,
@@ -1415,68 +1830,69 @@ impl Session {
         converter: &dyn Converter,
     ) {
         let chars = self.reading_chars();
-        let tail_start = self.segments[prefix_index].end.min(chars.len());
+        let chars_len = chars.len();
+        let Some(tail_start) = self
+            .segments
+            .get(prefix_index)
+            .map(|segment| segment.end.min(chars_len))
+        else {
+            return;
+        };
         self.segments.truncate(prefix_index + 1);
         self.selected.truncate(prefix_index + 1);
         self.touched.truncate(prefix_index + 1);
-        if tail_start >= chars.len() {
+        self.focused = self.focused.min(self.segments.len().saturating_sub(1));
+        if tail_start >= chars_len {
             return;
         }
 
-        let prefix_surfaces: String = self
-            .segments
-            .iter()
-            .enumerate()
-            .map(|(i, seg)| seg.surface(self.selected_candidate(i)))
+        let prefix_surfaces: Vec<String> = (0..self.segments.len())
+            .map(|index| {
+                self.segments[index]
+                    .surface(self.selected_candidate(index))
+                    .to_string()
+            })
             .collect();
-        let prefix_context = format!("{surrounding_context}{prefix_surfaces}");
-        let suffix_reading = span_string(&chars, tail_start, chars.len());
-        let tail_segs = converter.segments_with_right_context(
+        let prefix_context = segment_editor::build_prefix_context(
+            surrounding_context,
+            &prefix_surfaces,
+            segment_editor::PREFIX_CONTEXT_MAX_LEN,
+        );
+        let suffix_reading = span_string(&chars, tail_start, chars_len);
+        let tail_segments = converter.segments_with_right_context(
             &suffix_reading,
             &prefix_context,
             &self.right_context,
         );
-
-        let mut cursor = tail_start;
-        for seg in tail_segs {
-            let start = (tail_start + seg.start).min(chars.len());
-            let end = (tail_start + seg.end).min(chars.len());
-            if start != cursor || end <= start {
-                continue;
-            }
-            let mut candidates = seg.candidates;
-            if candidates.is_empty() {
-                let span = span_string(&chars, start, end);
-                candidates = converter.candidates_for(&span);
+        let mut merged = segment_editor::normalize_tail_segments(
+            &self.reading,
+            tail_start,
+            &tail_segments,
+            |span| {
+                let candidates = converter.candidates_for(span);
                 if candidates.is_empty() {
-                    candidates.push(span);
+                    vec![span.to_string()]
+                } else {
+                    candidates
                 }
-            }
-            self.segments.push(Segment {
-                start,
-                end,
-                candidates,
-                ambiguous: seg.ambiguous,
-                ambiguity_score: seg.ambiguity_score,
-            });
-            self.selected.push(0);
-            self.touched.push(false);
-            cursor = end;
-        }
-
-        if cursor < chars.len() {
-            let span = span_string(&chars, cursor, chars.len());
+            },
+        );
+        if merged.is_empty() {
+            let span = span_string(&chars, tail_start, chars_len);
             let mut candidates = converter.candidates_for(&span);
             if candidates.is_empty() {
                 candidates.push(span);
             }
-            self.segments.push(Segment {
-                start: cursor,
-                end: chars.len(),
+            merged.push(Segment {
+                start: tail_start,
+                end: chars_len,
                 candidates,
                 ambiguous: false,
                 ambiguity_score: f32::NEG_INFINITY,
             });
+        }
+        for segment in merged {
+            self.segments.push(segment);
             self.selected.push(0);
             self.touched.push(false);
         }
@@ -1575,6 +1991,46 @@ impl Session {
             let text = self.commit_segments(context(surrounding_context), converter);
             self.commit_ui(text, true)
         }
+    }
+
+    /// 注目文節の表記だけを候補から差し替え、全文確定もフォーカス移動もしない（タッチ UI 向け）。
+    fn replace_segment_candidate(
+        &mut self,
+        index: usize,
+        surrounding_context: Option<&str>,
+        surrounding_context_after: Option<&str>,
+        converter: &dyn Converter,
+    ) -> UiUpdate {
+        self.set_right_context(surrounding_context_after);
+        match self.state {
+            SessionState::SegmentConverting => {}
+            SessionState::LiveConverted if self.has_live_candidates() => {
+                self.state = SessionState::SegmentConverting;
+            }
+            _ => {
+                return self.select_candidate(
+                    index,
+                    surrounding_context,
+                    surrounding_context_after,
+                    converter,
+                );
+            }
+        }
+        let Some(segment) = self.segments.get(self.focused) else {
+            return self.segment_ui(false);
+        };
+        if index >= segment.candidates.len() {
+            return self.segment_ui(true);
+        }
+        self.selected[self.focused] = index;
+        if let Some(slot) = self.touched.get_mut(self.focused) {
+            *slot = true;
+        }
+        if let Some(seg) = self.segments.get_mut(self.focused) {
+            seg.ambiguous = false;
+            seg.ambiguity_score = f32::NEG_INFINITY;
+        }
+        self.segment_ui(true)
     }
 
     /// Joins the selected surfaces, learns every segment and returns to `Idle`.
@@ -1779,6 +2235,21 @@ impl Session {
             })
             .collect()
     }
+}
+
+/// 英単語予測クエリ（[`InputAction::SuggestEnglish`]）。
+///
+/// [`Converter::suggest_english_words`] で前方一致・距離 1 スペル補完を引いて
+/// 候補一覧として返す。セッションの変換状態自体は変更しない。
+fn suggest_english(prefix: &str, limit: usize, converter: &dyn Converter) -> UiUpdate {
+    if prefix.is_empty() || limit == 0 {
+        return UiUpdate::passthrough();
+    }
+    let items = converter.suggest_english_words(prefix, limit);
+    if items.is_empty() {
+        return UiUpdate::passthrough();
+    }
+    UiUpdate::passthrough().candidates(Some(CandidateList::new(items, 0)))
 }
 
 /// Reads `NAYUTA_LIVE_CONVERSION_MS`, falling back to [`DEFAULT_LIVE_DELAY_MS`].

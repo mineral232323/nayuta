@@ -47,12 +47,14 @@ object UpdateNotifier {
     /**
      * 新バージョンがあれば通知する。送信したら true。
      *
-     * [NayutaSettings.lastNotifiedTag] と同じタグ・同じ APK なら重複通知しない。
+     * [NayutaSettings.lastNotifiedTag] と同じ識別子なら重複通知しない。識別子は
+     * Rust が `notifyKey`（`tag@sha256`）として返したもので、同じタグでもビルドが
+     * 変われば通知し直せる。
      */
     fun notifyIfNeeded(context: Context, release: ReleaseInfo): Boolean {
+        if (!release.available) return false
         NayutaSettings.init(context)
-        // タグ + APK のハッシュ。同じタグでもビルドが変われば通知し直す。
-        val key = UpdateDecision.notifyKey(release)
+        val key = release.notifyKey.ifBlank { release.tagName }
         if (NayutaSettings.lastNotifiedTag == key) return false
         if (!canPostNotifications(context)) return false
 
@@ -69,7 +71,7 @@ object UpdateNotifier {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
 
-        val versionLabel = release.tagName.ifBlank { release.version.toString() }
+        val versionLabel = release.tagName.ifBlank { release.displayVersion }
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_update_notification)
             .setContentTitle("Nayuta の新しいバージョン $versionLabel があります")

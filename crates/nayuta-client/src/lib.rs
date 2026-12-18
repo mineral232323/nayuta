@@ -28,7 +28,8 @@ use std::time::Duration;
 use interprocess::local_socket::{ConnectOptions, Stream};
 use nayuta_proto::{
     default_endpoint, read_frame, to_name, write_frame, EngineStatus, FrameError, InputMode,
-    KeyEvent, NayutaConfig, Request, Response, SessionId, UiUpdate, PROTOCOL_VERSION,
+    KeyEvent, NayutaConfig, Request, Response, SessionAction, SessionId, UiUpdate, UserDictEntry,
+    UserPos, PROTOCOL_VERSION,
 };
 
 /// Environment variable pointing at the daemon binary used by `auto_spawn`.
@@ -370,6 +371,14 @@ impl NayutaClient {
         })
     }
 
+    /// `SessionAction`: 論理入力アクション（かな直接入力・文節編集・候補選択など）を 1 つ流す。
+    ///
+    /// 対象セッションと周辺テキストは [`SessionAction`] 自身が持つので、`ProcessKey` のように
+    /// 別引数で渡す必要はない。
+    pub fn session_action(&mut self, action: &SessionAction) -> Result<UiUpdate, ClientError> {
+        self.session_ui(&Request::SessionAction(action.clone()))
+    }
+
     /// `TriggerLiveConvert`.
     pub fn trigger_live_convert(
         &mut self,
@@ -445,6 +454,45 @@ impl NayutaClient {
             reading: reading.to_string(),
             surface: surface.to_string(),
         })
+    }
+
+    /// `UserDictAddWithPos`: 品詞付きで登録する（`user_dict.tsv` の 3 列目に落ちる）。
+    pub fn user_dict_add_with_pos(
+        &mut self,
+        reading: &str,
+        surface: &str,
+        pos: UserPos,
+    ) -> Result<(), ClientError> {
+        expect_ok(self.send(&Request::UserDictAddWithPos {
+            reading: reading.to_string(),
+            surface: surface.to_string(),
+            pos,
+        })?)
+    }
+
+    /// `UserDictListWithPos`: 品詞付きで全エントリを取得する。
+    pub fn user_dict_list_with_pos(&mut self) -> Result<Vec<UserDictEntry>, ClientError> {
+        match self.send(&Request::UserDictListWithPos)? {
+            Response::UserDictEntriesWithPos(entries) => Ok(entries),
+            Response::Error { message } => Err(ClientError::Remote(message)),
+            _ => Err(ClientError::Unexpected {
+                expected: "UserDictEntriesWithPos",
+            }),
+        }
+    }
+
+    /// `UserDictSetPos`: 登録済みエントリの品詞だけを更新する。
+    pub fn user_dict_set_pos(
+        &mut self,
+        reading: &str,
+        surface: &str,
+        pos: UserPos,
+    ) -> Result<(), ClientError> {
+        expect_ok(self.send(&Request::UserDictSetPos {
+            reading: reading.to_string(),
+            surface: surface.to_string(),
+            pos,
+        })?)
     }
 
     /// `UserDictRemove`.
@@ -527,7 +575,7 @@ impl NayutaClient {
         expect_ok(self.send(&Request::ResetLearning)?)
     }
 
-    /// `LearningExport`: exports `online_learner.json`.
+    /// `LearningExport`: exports `choice_learner.json`.
     pub fn learning_export(&mut self) -> Result<String, ClientError> {
         match self.send(&Request::LearningExport)? {
             Response::LearningJson(json) => Ok(json),
@@ -538,7 +586,7 @@ impl NayutaClient {
         }
     }
 
-    /// `LearningImport`: imports `online_learner.json` and returns the new update count.
+    /// `LearningImport`: imports `choice_learner.json` and returns the new update count.
     pub fn learning_import(&mut self, json: &str) -> Result<u64, ClientError> {
         match self.send(&Request::LearningImport {
             json: json.to_string(),
@@ -725,6 +773,9 @@ fn spawn_daemon(config: &ClientConfig) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use interprocess::local_socket::traits::Listener;
+    use interprocess::local_socket::ListenerOptions;
+    use nayuta_proto::InputAction;
 
     #[test]
     fn default_config_honours_the_socket_environment() {
@@ -799,5 +850,221 @@ mod tests {
         assert!(dirs.iter().any(|dir| dir.ends_with(".local/bin")));
         assert!(dirs.contains(&PathBuf::from("/usr/local/bin")));
         assert!(dirs.contains(&PathBuf::from("/usr/bin")));
+    }
+
+    // ---- プロトコル v4: 品詞付きユーザー辞書と論理入力アクション ----
+    //
+    // 新しいリクエストは `nayuta-daemon` 側のハンドラがまだ無いビルドでも通るよう、
+    // クライアント（組み立てる [`Request`] と応答の解釈）だけをモックで確かめる。
+
+    /// テストごとに衝突しないエンドポイント。
+    ///
+    /// Unix は一時ディレクトリのソケットファイル、Windows はプロセス ID 付きのパイプ名。
+    fn test_endpoint(tag: &str) -> String {
+        let unique = format!("nayuta-client-test-{}-{tag}", std::process::id());
+        if cfg!(windows) {
+            format!(r"\\.\pipe\{unique}")
+        } else {
+            std::env::temp_dir()
+                .join(format!("{unique}.sock"))
+                .to_string_lossy()
+                .into_owned()
+        }
+    }
+
+    /// 1 接続だけ受けるモックデーモンを立て、`responses` を順に返す。
+    ///
+    /// 受け取った [`Request`] を順番どおりに記録して返すので、クライアントが実際に流した
+    /// フレームをそのまま検査できる。エンジンは起動しないため辞書アセットも不要。
+    fn spawn_mock_daemon(
+        endpoint: &str,
+        responses: Vec<Response>,
+    ) -> std::thread::JoinHandle<Vec<Request>> {
+        let name = to_name(endpoint).expect("mock endpoint");
+        let listener = ListenerOptions::new()
+            .name(name)
+            .create_sync()
+            .expect("bind mock listener");
+        std::thread::spawn(move || {
+            let mut stream = listener.accept().expect("accept the client");
+            let mut seen = Vec::with_capacity(responses.len());
+            for response in responses {
+                let request = read_frame::<_, Request>(&mut stream)
+                    .expect("read request frame")
+                    .expect("client closed before sending the request");
+                seen.push(request);
+                write_frame(&mut stream, &response).expect("write response frame");
+            }
+            seen
+        })
+    }
+
+    /// `Hello` を済ませたクライアントと、そのモックデーモンのハンドル。
+    fn client_with_mock(
+        tag: &str,
+        responses: Vec<Response>,
+    ) -> (NayutaClient, std::thread::JoinHandle<Vec<Request>>) {
+        let endpoint = test_endpoint(tag);
+        let mut script = vec![Response::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            engine_status: EngineStatus::Ready,
+            daemon_pid: 4242,
+        }];
+        script.extend(responses);
+        let server = spawn_mock_daemon(&endpoint, script);
+        let config = ClientConfig {
+            auto_spawn: false,
+            ..ClientConfig::with_endpoint(endpoint)
+        };
+        let client = NayutaClient::connect(config).expect("connect to the mock daemon");
+        (client, server)
+    }
+
+    #[test]
+    fn session_action_sends_the_action_and_returns_the_ui_update() {
+        let update = UiUpdate::passthrough().handled(true);
+        let (mut client, server) =
+            client_with_mock("session-action", vec![Response::Ui(update.clone())]);
+        let action = SessionAction::new(7, InputAction::InsertKana("か".to_string()))
+            .with_context(Some("きょうは".to_string()), None);
+
+        let got = client.session_action(&action).expect("session action");
+
+        assert_eq!(got, update);
+        let requests = server.join().expect("mock daemon");
+        assert_eq!(requests.len(), 2, "Hello のあとに 1 リクエスト");
+        assert_eq!(requests[1], Request::SessionAction(action));
+    }
+
+    #[test]
+    fn user_dict_add_with_pos_sends_the_pos_variant() {
+        let (mut client, server) = client_with_mock("add-with-pos", vec![Response::Ok]);
+
+        client
+            .user_dict_add_with_pos("とうきょう", "東京", UserPos::Place)
+            .expect("add with pos");
+
+        let requests = server.join().expect("mock daemon");
+        assert_eq!(
+            requests[1],
+            Request::UserDictAddWithPos {
+                reading: "とうきょう".to_string(),
+                surface: "東京".to_string(),
+                pos: UserPos::Place,
+            }
+        );
+    }
+
+    #[test]
+    fn user_dict_set_pos_sends_the_pos_variant() {
+        let (mut client, server) = client_with_mock("set-pos", vec![Response::Ok]);
+
+        client
+            .user_dict_set_pos("ぱいそん", "Python", UserPos::ProperNoun)
+            .expect("set pos");
+
+        let requests = server.join().expect("mock daemon");
+        assert_eq!(
+            requests[1],
+            Request::UserDictSetPos {
+                reading: "ぱいそん".to_string(),
+                surface: "Python".to_string(),
+                pos: UserPos::ProperNoun,
+            }
+        );
+    }
+
+    #[test]
+    fn user_dict_list_with_pos_decodes_the_entries() {
+        let entries = vec![
+            UserDictEntry::new("とうきょう", "東京"),
+            UserDictEntry::with_pos("ぱいそん", "Python", UserPos::ProperNoun),
+        ];
+        let (mut client, server) = client_with_mock(
+            "list-with-pos",
+            vec![Response::UserDictEntriesWithPos(entries.clone())],
+        );
+
+        let got = client.user_dict_list_with_pos().expect("list with pos");
+
+        assert_eq!(got, entries);
+        let requests = server.join().expect("mock daemon");
+        assert_eq!(requests[1], Request::UserDictListWithPos);
+    }
+
+    #[test]
+    fn pos_requests_surface_daemon_errors() {
+        // daemon が `"unsupported"` などのエラーを返した場合も `Remote` に落とす。
+        let (mut client, server) = client_with_mock(
+            "pos-error",
+            vec![Response::Error {
+                message: "unsupported request in this daemon build".to_string(),
+            }],
+        );
+
+        let error = client
+            .user_dict_add_with_pos("よみ", "表記", UserPos::Noun)
+            .expect_err("daemon error");
+
+        assert!(
+            matches!(error, ClientError::Remote(ref message) if message.contains("unsupported"))
+        );
+        server.join().expect("mock daemon");
+    }
+
+    #[test]
+    fn pos_listing_reports_an_unexpected_response() {
+        let (mut client, server) = client_with_mock("pos-unexpected", vec![Response::Ok]);
+
+        let error = client.user_dict_list_with_pos().expect_err("unexpected");
+
+        assert!(matches!(
+            error,
+            ClientError::Unexpected {
+                expected: "UserDictEntriesWithPos"
+            }
+        ));
+        server.join().expect("mock daemon");
+    }
+
+    /// 新バリアントがフレーム（`u32 LE` 長 + postcard）をそのまま往復できること。
+    ///
+    /// ソケットを使わない分、daemon 側のハンドラ実装の有無に左右されない。
+    #[test]
+    fn protocol_v4_frames_round_trip_through_the_wire_format() {
+        let requests = [
+            Request::UserDictAddWithPos {
+                reading: "うみ".to_string(),
+                surface: "海".to_string(),
+                pos: UserPos::Noun,
+            },
+            Request::UserDictSetPos {
+                reading: "うみ".to_string(),
+                surface: "海".to_string(),
+                pos: UserPos::Other,
+            },
+            Request::UserDictListWithPos,
+            Request::SessionAction(SessionAction::new(1, InputAction::CycleKanaMark)),
+        ];
+        for request in requests {
+            let mut buffer = Vec::new();
+            write_frame(&mut buffer, &request).expect("encode request");
+            let decoded = read_frame::<_, Request>(&mut buffer.as_slice())
+                .expect("decode request")
+                .expect("a frame");
+            assert_eq!(decoded, request);
+        }
+
+        let response = Response::UserDictEntriesWithPos(vec![UserDictEntry::with_pos(
+            "こおり",
+            "氷",
+            UserPos::Person,
+        )]);
+        let mut buffer = Vec::new();
+        write_frame(&mut buffer, &response).expect("encode response");
+        let decoded = read_frame::<_, Response>(&mut buffer.as_slice())
+            .expect("decode response")
+            .expect("a frame");
+        assert_eq!(decoded, response);
     }
 }

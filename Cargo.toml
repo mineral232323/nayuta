@@ -6,10 +6,12 @@ members = [
     "crates/nayuta-cli",
     "crates/nayuta-proto",
     "crates/nayuta-session",
+    "crates/nayuta-runtime",
     "crates/nayuta-daemon",
     "crates/nayuta-client",
     "crates/nayuta-client-ffi",
     "crates/nayuta-updater",
+    "crates/nayuta-android-jni",
     "frontends/ibus",
     "frontends/windows",
 ]
@@ -18,7 +20,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.3.6"
+version = "0.3.7"
 edition = "2021"
 license = "Apache-2.0"
 
@@ -46,3 +48,4 @@ libc = "0.2"
 semver = "1.0.28"
 sha2 = "0.11.3"
 hex = "0.4.3"
+jni = "0.21"

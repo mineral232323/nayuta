@@ -1,310 +1,329 @@
-# Nayuta Conversion Engine Specification (`nayuta-engine`)
+# Nayuta Conversion Engine Specification (`nayuta-engine` + `nayuta-decoder`)
 
-本仕様書は本リポジトリの `android/`（v0.2.23 時点）の Kotlin 実装と **アルゴリズム・定数・バイナリ読み込み仕様を 100% 一致させる** ためのリファレンスである。
+本仕様書は Desktop / Android 共通の **v2 Hybrid 変換エンジン**の契約・アセット形式・パイプライン・定数を定義する。上位仕様は [docs/rust-unification.md](../rust-unification.md) §5.1 / §5.2、実装は次のファイルが正である（本書と実装が食い違った場合は実装を直すか本書を直すかを必ずどちらかに揃えること）。
 
-参照元ソース（すべて `android/app/src/main/java/com/nayuta/ime/converter/` 配下）:
-- `Converter.kt`
-- `dict/Dictionary.kt`, `dict/BigramLM.kt`, `dict/EnglishLexicon.kt`, `dict/UserDictionary.kt`
-- `dict/Lattice.kt`, `dict/LatticeConverter.kt`
-- `bert/CharVocab.kt`, `bert/BertScorer.kt`, `bert/SurfaceRefiner.kt`, `bert/OnlineLearner.kt`
+- `crates/nayuta-engine/src/lib.rs` — クレート構成と公開 API
+- `crates/nayuta-engine/src/assets.rs` — アセット / データディレクトリ探索
+- `crates/nayuta-engine/src/engine.rs` — `NayutaEngine`（パイプライン・候補組み立て）
+- `crates/nayuta-engine/src/lattice.rs` — 動作点の定数・経路融合・曖昧語判定
+- `crates/nayuta-engine/src/user_dict.rs` — 品詞付き `UserDictionary`
+- `crates/nayuta-engine/src/english_words.rs` — 英単語予測・スペル補完
+- `crates/nayuta-engine/src/bert/{boundary.rs,refiner.rs,learner.rs}` — 境界モデル・Stage 2 Refiner・`ChoiceLearner`
+- `crates/nayuta-decoder/src/{bundle.rs,decoder.rs,index.rs,colloc.rs,simd.rs}` — Stage 1 デコーダ
+
+旧 v1（`dict/lexicon.ndict` / `dict/bigram.bin` / `model/scorer.onnx` / `model/vocab.txt` を前提とした `.ndict` + Bigram 誘導ビーム + 1 段目 `BertScorer` + `OnlineLearner`）は**廃止済み**で、`nayuta-engine` はこれらのファイルを読み込まない。`model/vocab.txt` だけは Refiner が `vocab_type = "char"` のときに限り読む。
 
 ---
 
 ## 1. Public Engine Contract
 
 ```rust
+/// 変換結果の 1 文節。
+#[derive(Clone, Debug, PartialEq)]
 pub struct Segment {
-    pub start: usize,           // 読みの文字（char / UTF-16 code unit; かなは BMP なので同一）添字
+    /// 読み上の開始位置（文字）。
+    pub start: usize,
+    /// 読み上の終了位置（文字、排他）。
     pub end: usize,
-    pub candidates: Vec<String>, // 0 番目は必ず採用表記（ライブ変換結果）
+    /// 候補表記。0 番は必ず採用表記。
+    pub candidates: Vec<String>,
+    /// 誤変換の疑いがあるか。
     pub ambiguous: bool,
+    /// 曖昧度（大きいほど不確か）。
     pub ambiguity_score: f32,
 }
 
+/// デーモンと CLI が使う変換エンジンの契約。
 pub trait Converter: Send + Sync {
     fn convert(&self, reading: &str, context: &str) -> Vec<String>;
     fn segments(&self, reading: &str, context: &str) -> Vec<Segment>;
     fn candidates_for(&self, reading: &str) -> Vec<String>;
     fn learn(&self, context: &str, reading: &str, candidates: &[String], chosen: usize);
+
+    // 以下は既定実装を持つ拡張点（右文脈・自動学習の可否・英単語予測）
+    fn convert_with_right_context(&self, reading: &str, context: &str, _right_context: &str) -> Vec<String>;
+    fn segments_with_right_context(&self, reading: &str, context: &str, _right_context: &str) -> Vec<Segment>;
+    fn should_auto_learn_user_word(&self, _reading: &str, _surface: &str) -> bool;
+    fn english_word(&self, _word: &str) -> Option<String>;
+    fn has_english_prefix(&self, _prefix: &str) -> bool;
+    fn remember_user_entry(&self, _reading: &str, _surface: &str);
+    fn suggest_english_words(&self, _prefix: &str, _limit: usize) -> Vec<String>;
+    fn record_accepted_english(&self, _word: &str);
 }
 ```
 
-※ 注意: `reading` の添字（`start`, `end`）は **文字数（`char` インデックス）** とする。日本語ひらがな・カタカナ・BMP 記号では Kotlin の UTF-16 `String.length` と 1:1 対応する。内部で UTF-8 バイト位置と混同しないこと（必ず `Vec<char>` または文字境界スライスで扱う）。
+`EngineConfig`（`NayutaEngine::open` の引数）:
 
----
-
-## 2. Binary & Text Asset Formats
-
-### 2.1 `dict/lexicon.ndict` (`NDX2`)
-Little-endian、4バイト境界整列、64バイトヘッダ。`memmap2::Mmap` で読み取り専用マップする。
-
-| Offset | Type | Field | 備考 |
-|---|---|---|---|
-| 0 | `u32` | `magic` | `0x3258444E` (`b"NDX2"`) |
-| 4 | `u32` | `version` | `1` |
-| 8 | `u32` | `reading_count` (`rc`) | 読みの総数 |
-| 12 | `u32` | `entry_count` (`ec`) | 全エントリ数 |
-| 16 | `u32` | `max_reading_len` | 読みの最大文字数（例: `24`） |
-| 20 | `u32` | `reading_chars_off` | UTF-16LE 配列のバイトオフセット |
-| 24 | `u32` | `reading_chars_len` | UTF-16 コード単位数 |
-| 28 | `u32` | `surface_chars_off` | UTF-16LE 配列のバイトオフセット |
-| 32 | `u32` | `surface_chars_len` | UTF-16 コード単位数 |
-| 36 | `u32` | `reading_offsets_off` | `rc + 1` 個の `u32`（`reading_chars` 内のコード単位オフセット） |
-| 40 | `u32` | `entry_start_off` | `rc` 個の `u32` |
-| 44 | `u32` | `entry_count_off` | `rc` 個の **`u16`**（**符号なし必須**: 32768 以上で負にしないこと） |
-| 48 | `u32` | `surface_offsets_off` | `ec + 1` 個の `u32`（`surface_chars` 内のコード単位オフセット） |
-| 52 | `u32` | `costs_off` | `ec` 個の **`i16`**（`-logP * 100`, 1/100 nat 単位） |
-
-**重要仕様**:
-- 読みの二分探索（`index_of_reading`）は **UTF-16 コード単位（`u16`）の辞書順** でソートされている。検索時はクエリ文字列を `encode_utf16()` して `u16` 単位で比較すること（UTF-8 バイト順と混同しない）。
-- 同一読み内のエントリは **コスト順ではなく Unicode 順** で格納されているため、`candidates_for` では必ず `cost` 昇順で安定ソート（`sort_by_key`）すること。
-- `unknown_cost = 2500`。
-- 単体テスト用にメモリ上で `NDX2` バッファを組み立てる `Dictionary::pack_for_test(...)` を実装すること。
-
-### 2.2 `dict/bigram.bin` (`NBGY`)
-Little-endian CSR 形式。
-1. `magic: u32` = `0x5947424E` (`b"NBGY"`)
-2. `version: u32`（読み飛ばし）
-3. `v: u32`（語彙数）
-4. `p: u32`（ペア数）
-5. `starts: [u32; v + 1]`
-6. `rights: [u32; p]`
-7. `costs: [i16; p]`（1/100 nat 単位）
-8. 残り全バイト: UTF-8 改行（`\n`）区切りの語彙リスト。行番号 `i` (`0..v`) が語彙 ID。空行は無視。
-
-検索 `cost(prev: Option<&str>, cur: &str) -> Option<i32>`:
-- `prev` が `None` なら `None`。
-- `p = word_id[prev]?`, `c = word_id[cur]?`。
-- `rights[starts[p]..starts[p+1]]` を二分探索して `c` が見つかれば `Some(costs[mid] as i32)`、無ければ `None`。
-
-### 2.3 `dict/english.tsv`
-- UTF-8 テキスト（任意で `.tsv.gz` にも対応可）。
-- **1 行目はヘッダとして無条件に読み飛ばす**。
-- 空行・`#` 始まりをスキップし、最初の `\t` で `reading` と `surface` に分割して `HashMap<String, String>` に格納する。
-
-### 2.4 `model/vocab.txt` (`CharVocab`)
-- UTF-8 改行区切り。行番号 `i` がトークン ID（`i64`）。
-- 特殊トークン ID:
-  - `pad`: `map["[PAD]"]` (default `0`)
-  - `unk`: `map["[UNK]"]` (default `0`)
-  - `cls`: `map["[CLS]"]` (default `1`)
-  - `sep`: `map["[SEP]"]` (default `2`)
-- エンコード規則 `encode(text: &str) -> Vec<i64>`:
-  - `text.chars()` の 1 文字 `ch` ごとに `unicode_normalization::UnicodeNormalization::nfkc` を適用。
-  - NFKC 結果が **ちょうど 1 `char`** ならその文字列、そうでなければ元の `ch` の文字列をキーとして `map` を引き、無ければ `unk`。
-  - これにより入力文字数とトークン ID 数が必ず **1:1 対応** する。
-
-### 2.5 `model/unigram_vocab.tsv` (`UnigramVocab`, `vocab_type = "subword"` 時)
-- UTF-8 TSV（`<piece>\t<score>`、空行を除く行番号 `0..N-1` がトークン ID）。
-- SentencePiece Unigram 互換の Viterbi 分割をコードポイント単位で行う:
-  - 半角スペース `' '` は `▁` (`U+2581`) に置換する（Metaspace 前処理）。
-  - 未知コードポイントには `min_score - 10.0` を与え、UTF-8 バイト列 `<0xXX>` トークンへ展開する（`byte_fallback`）。
-- 特殊トークン ID（`<s>`, `</s>`, `<pad>`, `<mask>`, `<unk>`）は TSV から解決し、`SurfaceRefiner` ロード時は ONNX メタデータ（`cls_id`, `sep_id`, `pad_id`, `mask_id`, `unk_id`）が存在すればそちらで上書きする。
-
----
-
-## 3. Lattice & Beam Search (`Lattice.kt` & `LatticeConverter.kt`)
-
-### 定数（`device` 既定プリセット = Android v0.2.17 完全一致）
-- `BEAM = 32`
-- `WANT = 48`
-- `MAX_SPAN_LEN = 24`（`min(dict.max_reading_len, 24)`）
-- `MAX_CANDIDATES = 8`
-- `MAX_SUGGESTIONS = 9`
-- `GEN_DELTA = 100`（1.0 nat）
-- `BETA = 0.5_f32`
-- `USER_COST = 0_i32`
-- `UNKNOWN_COST = 2500_i32`
-- `WORST_LOGPROB = -6.0_f32`
-- `KEY_STRIDE = 1000_i64`（`span_key(start, end) = start * 1000 + end`）
-
-### 3.1 `build_lattice`
-入力読み（文字数 `n`）に対し、各開始位置 `i in 0..n` について `j in (i+1)..=min(n, i + max_span_len)`:
-1. 辞書候補を先頭から最大 `max_candidates` 件（`dict` の格納順で `min(surface_count, max_candidates)` 件）、スパン `(i, j)` 内の重複表記を除いて `Arc { start: i, end: j, surface, cost, extra: 0 }` を追加。
-   - **重要**: Kotlin `dictionarySource` は `0..min(surfaceCountOf(idx), limit)` をそのまま返している（ソートせずに先頭 `limit` 件を取る点まで一致させること！）。
-2. ユーザー辞書 `user_entries(&reading[i..j])` の各表記 `u`:
-   - すでに `(i, j)` に同じ表記の `Arc` があれば、その `cost` を `user_cost` (`0`) に差し替える。
-   - 無ければ `Arc { start: i, end: j, surface: u, cost: user_cost, extra: 0 }` を追加。
-3. 複合数詞弧 (`numeral::parse_compound`): `j - i >= 2` かつ `seen.len() < max_candidates` のとき、`Numeral.kt` と同一規則で複合数詞を算用数字へ変換した `Arc`（`DEFAULT_NUMERAL_COST = 1200`）を追加（単一の曖昧語 `に`, `せん`, `ご`, `じゅう` 等は除外）。
-4. 未知語 1 文字弧: `(i, i+1)` に `reading[i..i+1]` と同じ表記の `Arc` が無ければ `Arc { start: i, end: i+1, surface: ch, cost: unknown_cost, extra: 0 }` を追加。
-5. **英語弧はラティスに入れない**（読み全体一致のときだけ候補欄に追加する）。
-
-### 3.2 `nbest` (Bigram 誘導ビーム探索)
-- `beams[0] = [Hyp { cost: 0, surface: "", arcs: [] }]`
-- `i in 0..n`:
-  - `trim_beam(beams[i], beam)`: `cost` 昇順でソートし、出力文字列 `h.surface` が重複しないように先頭から最大 `beam` 本を残す。
-  - 各 `h` と各 `arc in by_start[i]` について遷移コスト `step`:
-    - `arc.cost == user_cost` → `arc.total()`
-    - `prev.is_none()`（文頭）→ `arc.total()`
-    - `lm.is_some()` → `lm.cost(prev, &arc.surface).unwrap_or(arc.total() + delta)`
-    - `lm.is_none()` → `arc.total()`
-  - `beams[arc.end].push(Hyp { cost: h.cost + step, surface: h.surface + arc.surface, arcs: h.arcs + [arc] })`
-- `beams[n]` を `cost` 昇順ソートし、`surface` 重複除去して最大 `want` 本の経路を返す。
-
-### 3.3 `build_span_surfaces`
-- 挿入順を保持するマップ（`IndexMap` または順序保持ベクタ + HashMap）でスパン `(start, end)` ごとに候補表記リストを作る:
-  1. `paths` 内に出現した表記を先に入れる（重複なし、最大 `max_candidates`）。
-  2. 残りの枠を `dictionarySource` の上位候補で埋める（重複なし、最大 `max_candidates`）。
-
-### 3.4 `log_softmax`
-- 有効部分 `0..n` について `f64` 累積で `lse = maxv + ln(sum(exp((row[j] - maxv) as f64))) as f32`。
-- `j < n` は `row[j] - lse`、それ以外は `WORST_LOGPROB (-6.0)`。
-
-### 3.5 `rerank_scored`（1段目再ランク）
-各経路 `path` のスコア `c: i32` を計算し昇順ソート:
-```text
-prev = None
-for a in path:
-    if a.cost == user_cost:
-        c += user_cost
-        prev = Some(a.surface)
-        continue
-    c += lm.cost(prev, a.surface).unwrap_or(a.cost)
-    lp = logp[span_key(a.start, a.end)][a.surface].unwrap_or(WORST_LOGPROB)
-    c += (-beta * lp * 100.0) as i32   // Kotlin Float.toInt() = 0方向切り捨て (Rust `as i32`)
-    prev = Some(a.surface)
+```rust
+pub struct EngineConfig {
+    pub assets_dir: Option<PathBuf>,            // 未指定なら assets.rs の探索順
+    pub data_dir: Option<PathBuf>,              // 未指定なら NAYUTA_DATA_DIR / dirs::data_dir()
+    pub english_enabled: Option<bool>,          // 既定 true（NAYUTA_ENGLISH）
+    pub surface_refiner_enabled: Option<bool>,  // 既定 true（NAYUTA_SURFACE_REFINER）
+    pub online_learning_enabled: Option<bool>,  // 既定 false（NAYUTA_ONLINE_LEARNING）
+    pub intra_threads: Option<usize>,           // 既定 2（NAYUTA_INTRA_THREADS）
+}
 ```
 
----
+`NayutaEngine` の公開面（デーモン / CLI / 設定 GUI が使う）:
 
-## 4. Stage 1: `BertScorer` (`model/scorer.onnx`)
+| 種別 | API |
+|---|---|
+| 状態 | `assets_dir()`, `data_dir()`, `bundle_path()`, `has_scorer()`, `has_boundary_model()`, `has_refiner()`, `supports_online_learning()`, `online_update_count()`, `user_dict_len()`, `english_word_count()` |
+| 実行時トグル | `set_english_enabled()`, `set_surface_refiner_enabled()`, `set_online_learning_enabled()`, `set_user_dict_prefer_top()` と各 `is_*()` |
+| ユーザー辞書 | `add_user_entry()`, `add_user_entry_with_pos()`, `set_user_entry_pos()`, `remove_user_entry()`, `user_dict_entries()`, `user_dict_entries_with_pos()`, `user_dict_all_entries()`, `user_dict_all_entries_with_pos()`, `import_user_dict_tsv()`, `export_user_dict_tsv()`, `clear_user_dict()` |
+| 確定履歴 | `reset_online_learning()`, `export_online_learning_json()`, `import_online_learning_json()`（JSON は `choice_learner.json` と同形式） |
+| 英単語 | `read_user_english_words()`, `write_user_english_words()` |
 
-- 定数: `MAX_CTX = 64`, `MAX_READ = 48`, `MAX_SURF = 12`, `MAX_CANDIDATES = 8`。
-- `hidden` 次元は ONNX 入力 `"w"` の shape `[1, hidden]` から取得（取得不可時は `384`）。
-- オンライン学習対応判定: ONNX モデルが入力 `"w"` と出力 `"extra"`, `"phi"` をすべて持つ場合のみ有効。`logits` のみを出力するモデル（例: v6 再適応スコアラー）では `"w"` を渡さず `"logits"` のみを取得し、`phi_for_span()` は `Ok(None)` を返して安全に no-op となる。
-- 入力シーケンス:
-  - `ctx` = `context` の末尾最大 `MAX_CTX` 文字
-  - `read` = `reading` の先頭最大 `MAX_READ` 文字
-  - `input_ids` = `[CLS] + encode(ctx) + [SEP] + encode(read) + [SEP]`（shape `[1, seq_len]`, `i64`）
-  - `attention_mask` = all `1`（shape `[1, seq_len]`, `i64`）
-  - `offset = 1 + ctx_ids.len() + 1`
-  - `starts[i] = (offset + sp.start) as i64`, `ends[i] = (offset + sp.end) as i64`（shape `[1, W]`, `i64`）
-  - `cand_ids` / `cand_mask`: shape `[1, W, K, MAX_SURF]`, `i64`。初期値 `0`、候補文字数 `min(ids.len(), MAX_SURF)` 分だけ ID と `1` を詰める。
-  - `w`: shape `[1, hidden]`, `f32`（`OnlineLearner.w`）。
-- 推論出力:
-  - **`score()`**: 出力 `"logits"` `[1, W, K]` と `"extra"` `[1, W, K]` のみを要求。
-    - `j < spans[i].surfaces.len()` なら `logits[0, i, j] + extra[0, i, j]`、それ以外は `-1e4_f32`。
-  - **`phi_for_span()`**（学習用、`W = 1`）: `"logits"`, `"extra"`, `"phi"` `[1, 1, K, H]` を要求。
+`has_scorer()` は互換 API で、意味は「境界カタカナモデル **または** Stage 2 Refiner が載っているか」（`has_boundary_model() || has_refiner()`）。
 
 ---
 
-## 5. Stage 2: `SurfaceRefiner` (`model/surface_refiner.onnx`, Optional)
+## 2. Assets (v2 Hybrid)
 
-モデルが存在しない・設定で無効な場合は `None` とし、1段目のみで動作する。
+アセットの存在判定は `dict/nayuta_v2_p6.nv2b` の有無だけで行う（[`assets.rs`](../../crates/nayuta-engine/src/assets.rs) の `BUNDLE_NAMES = ["nayuta_v2_p6.nv2b", "nayuta.nv2b"]`）。取得は `python3 scripts/desktop/fetch_assets.py`。
 
-- ONNX custom metadata からパラメータを読み込む（無効/未設定時の既定値）:
-  - `vocab_type`: `"char"`（未設定時の既定、`CharVocab`）または `"subword"`（`UnigramVocab` + `model/unigram_vocab.tsv`）
-  - `gamma_cand`: `1.0_f32`
-  - `max_ctx`: `32_usize`
-  - `k`: `8_usize`
-  - `cand_len`: `12_usize`
-  - `cls_id` / `sep_id` / `pad_id` / `mask_id` / `unk_id`（`vocab_type = "subword"` 時の特殊トークン ID 上書き）
-  - Phase B/C 関連（未設定なら下記の既定値、ONNX の入出力名からも自動判定）:
-    - `has_reading_emb`: `read_ids` / `read_mask` を受けるモデルか（既定 `false`）
-    - `max_read_len`: `16_usize`（読み埋め込みの最大トークン数）
-    - `mid_no_sep`: 文途中で `[SEP]` を省くモデルか（既定 `false`）
-    - `max_right_ctx`: `16_usize`（右文脈の最大トークン数）
-    - `has_path_head`: `path_logits` を返すモデルか（既定 `false`）
-    - `path_w_cost` / `path_w_head` / `path_w_err` / `path_w_cand`: `1.0 / 1.0 / 0.5 / 0.5`
-- エンコード (`encode_refiner_input_full`、Android v0.2.23 の `encode_refiner_input` と一致):
-  - `[CLS] + encode_ctx(context, max_ctx) + [SEP] + s_0 + ... + s_{W-1} + [SEP] + encode_right_ctx(right_context, max_right_ctx) + [SEP]`
-  - `mid_no_sep` かつ文脈が空でなく文末終端文字（`。．.！!？?…\n`）で終わらないときは、左/右の `[SEP]` を省いて文節へ直結する（右文脈側は**先頭**が終端文字のときに `[SEP]` を入れる）。
-  - 文脈の切り詰めは `char` 語彙なら末尾 `max_ctx` 文字、`subword` 語彙なら末尾 `max(2 * max_ctx, max_ctx)` 文字を分割した上で末尾 `max_ctx` トークン。右文脈は先頭側で同じ規則（`encode_right_context`）。
-  - 各文節 `w` が空表記なら `[UNK]` 1 トークンを挿入し、`1 <= starts[w] < ends[w] <= seq_len - 1` を保証。
-  - `cand_ids`: `[B, W, K, cand_len]` を `vocab.pad` で初期化、`cand_mask`: `0` で初期化し有効文字に `1`。
-  - `read_ids` / `read_mask`: `[B, W, max_read_len]`（`has_reading_emb` のときだけ）。読みを先頭 `max_read_len` トークンまで詰める。
-- バッチ（Phase C・`collate_refiner_batch`）: 上位 `REFINER_TOP_K_PATHS = 4` 経路を 1 回の forward にまとめる。
-  `input_ids` は `pad`、それ以外は `0` でパディングし、`starts` / `ends` は経路ごとの文節数でずらす。
-- 出力: `"err_logits"` → `err_probs[w] = sigmoid(err_logits[w])`, `"cand_logits"` → `[W][K]`、`has_path_head` なら `"path_logits"` → `path_logit`（未搭載時 `0.0`）。
-- 統合ロジック（`Lattice.kt` 430–603 行と完全一致）:
-  - 定数: `REFINER_TAU_ERR_APPLY = 0.15`, `REFINER_TAU_MARGIN = 0.0`, `REFINER_AMBIGUITY_ERR_THRESHOLD = 0.25`, `REFINER_DEFAULT_LOGP = -6.0`。
-  - `build_refiner_span_candidates`: 辞書候補をコスト昇順で最大 `max_candidates` 件取り、`chosen.surface` が無ければ末尾を差し替え/追加。
-  - `compute_span_local_scores`:
-    - `conn_cost(lm, prev, cur, cur_unigram) = (lm.cost(prev, cur).unwrap_or(cur_unigram)) as f32 / 100.0`
-    - `local = conn(prev, c) + (if next { conn(c, next) } else { 0 }) - beta * logp(w, c).unwrap_or(-6.0)`
-    - `s1_local = -local`
-  - `apply_surface_refiner`:
-    - `fused[j] = s1[j] + gamma_cand * cand_logits[w][j]`
-    - スキップ条件: `arc.cost == user_cost` / 有効候補数 < 2 / `p_err < tau_err_apply` / `fused[best_j] - fused[cur_j] < tau_margin`。
-  - `fuse_path_score`（Phase C・`surface_refiner.fuse_path_scores` と一致）:
-    - `score = -w_cost * base_cost + w_head * path_logit + w_err * Σ_w log σ(-err_logits[w]) + w_cand * Σ_{w: 有効候補数 >= 2} log p(cand_pred[w])`
-    - `base_cost = cost_centi / 100.0`。上位 `REFINER_TOP_K_PATHS` 経路のうち `score` 最大の経路を採用する。
-    - 採用経路が 1 位でない、または修正が入った場合はその経路を 1 位に挿入（表記重複除去）。
+| パス | 必須 | 用途 |
+|---|---|---|
+| `dict/nayuta_v2_p6.nv2b` | 必須 | Stage 1 バンドル（読み・表記・連接・品詞・意味・同音 residual・collocation） |
+| `model/boundary_katakana.onnx` | 任意 | 境界 / カタカナ確率 |
+| `model/surface_refiner.onnx` | 任意 | Stage 2 Phase C 経路比較 |
+| `model/unigram_vocab.tsv` | 任意 | Refiner の subword 語彙（`vocab_type = "subword"`） |
+| `model/vocab.txt` | 任意 | Refiner の文字語彙（`vocab_type = "char"` のときだけ読む。同梱 Refiner は `subword` なので配布物には入らない） |
+| `dict/english.tsv` | 任意 | カタカナ読み → 英単語表記 |
 
----
+### 2.1 `dict/*.nv2b` (`NV2B`)
 
-## 6. Segments, Ambiguity & `candidates_for`
+`mmap` した 1 本のバンドル。すべてリトルエンディアン、データは 8 バイト境界に整列する。ヘッダ 32 バイト:
 
-### `segments(reading, context, right_context)`
-1. `ranked_paths_with_logp` の 1 位経路 `best` の各 `Arc` ごとに `Segment` を生成。
-2. `build_segment_candidates` の優先順（重複除去）:
-   - `chosen_surface`（**必ず 0 番目**）
-   - ユーザー辞書候補
-   - 英語候補（`english.lookup(span)`）
-   - スパン辞書候補:
-     - `refiner_scores` あり: `refiner_score` 降順 → `logp` 降順 → `cost` 昇順
-     - `refiner_scores` なし: `logp` 降順 → `cost` 昇順
-   - `hira2kata(span)`（`0x3041..=0x3096` を `+0x60`）
-   - `span`（ひらがなそのまま）
-3. `evaluate_segment_ambiguity`（`AMBIGUITY_MARGIN = 2.5`）:
-   - 除外条件（`ambiguous = false, score = -inf`）:
-     - `chosen_cost == user_cost`
-     - スパン内のユニーク表記数 <= 1
-     - `chosen_surface` が 1 文字のひらがな（`\u{3041}..=\u{3096}`）
-   - Refiner の `p_err` がある場合: `(p_err >= 0.25, p_err)`
-   - 無い場合: `score(s) = -(cost / 100.0) + beta * logp(s)`（`logp` 無しは `-(cost / 100.0)` のみ）で `margin = chosen_score - best_alt_score` を計算し、`(margin < 2.5, -margin)`。
+| 位置 | 型 | 内容 |
+|---|---|---|
+| 0 | `[u8;4]` | マジック `NV2B` |
+| 4 | `u16` | バージョン（現行書き出しは `2`、読み手は `1` も受理） |
+| 6 | `u16` | フラグ（予約、`0`） |
+| 8 | `u64` | 総長（ファイル全体のバイト数） |
+| 16 | `u64` | セクション表の開始オフセット |
+| 24 | `u32` | セクション数 |
+| 28 | `u32` | 予約（`0`） |
 
-### `candidates_for(reading)`
-ユーザー辞書 → 英語候補 → 辞書候補（**必ず `cost` 昇順に安定ソート**） → `hira2kata(reading)` → `numeral::parse_compound(reading)` → `reading`（重複除去）。
+セクション表の 1 エントリは 40 バイト（名前 16 バイト ASCII NUL 埋め、オフセット `u64`、長さ `u64`、要素サイズ `u32`、予約 `u32`）。セクション名から型付きテーブルとして引く（`Bundle::table::<T>()` は要素サイズと長さの整除性を検証する）。
 
----
+- **`params` セクション**（20 個の `u64`）に読み数・エントリ数・表記数・最大読み長・連接行列の一辺・品詞数・意味次元・文脈窓 `K`・左右射影行列の枚数・距離減衰フラグ・collocation 数・同音 residual の各次元などを格納する（添字は `bundle::param` モジュールの定数）。
+- **v2 レイアウト**は `scripts/assets/pack_nv2b_v2.py` が作る詰めた配置（`bucket_offs` / `entry_words` / `l_bits`+`l_rank`+`l_vals` / `ortho16` / 文字列オフセットのブロック表 `r_bases`+`r_lens` など）。読み手はセクションの有無で v1 / v2 を判別するので、**v1 バンドルもそのまま読める**。
+- **`decode_profile` セクション**があれば `DecoderParams` をそこから校正済みの値で上書きする（`decoder_params_from_bundle`）。無ければコンパイル時既定値。
+- 破損・切り詰め・マジック不一致・未対応バージョンは `BundleError`（`Truncated` / `BadMagic` / `UnsupportedVersion` / `BadDirectory` / `MissingSection` / `BadSection` / `Misaligned`）として返し、`nayuta-engine` は `AssetsDirMissing` / `EngineError::Other` に包んでデーモンへ伝える。
 
-## 7. Online Learning & User Dictionary
+### 2.2 `model/boundary_katakana.onnx`
 
-### `OnlineLearner`（Android v0.2.23 準拠）
-- 定数: `LR = 0.1_f32`, `WEIGHT_DECAY = 1e-3_f32`, `MAX_ABS = 1.0_f32`, `ALGO_VERSION = 2`
-  （旧 `3.0 / 1e-4 / 5.0` は学習が暴走しスコアを恒久的に歪めたため引き下げ）。
-- 学習は設定 `online_learning` が有効なときだけ動く（**既定はオフ**）。
-- `learn(context, reading, candidates, chosen)`:
-  - `candidates.len() < 2` または `> MAX_CANDIDATES` の場合は何もしない。
-  - `phi_for_span` で `logits`, `extra`, `phi` を取得し、`probs = softmax(logits + extra)` を計算。
-  - `grad[d] = sum_k ((if k == chosen { probs[k] - 1.0 } else { probs[k] }) * phi[k][d])`
-  - `w[d] = (w[d] - LR * (grad[d] + WEIGHT_DECAY * w[d])).clamp(-MAX_ABS, MAX_ABS)`
-  - `update_count += 1`、JSON ファイルへアトミック保存（temp file + rename）。
-- 世代管理:
-  - `algoVersion` が現行 `ALGO_VERSION` 未満の状態は読み込み時にゼロ初期化して保存し直す
-    （旧 LR 時代の重みを引き継がない）。
-  - `sync_model_signature(scorer-<size>)`: 搭載 `scorer.onnx` が差し替わっていたら重みを破棄。
-    旧モデルの特徴空間で学習した `w` が新モデルのスコアを歪めるのを防ぐ。
-- JSON フォーマット（Android 版と完全互換。`algoVersion` / `modelSignature` は追加項目）:
-  ```json
-  {
-    "type": "nayuta-online-learner",
-    "version": 1,
-    "hidden": 384,
-    "updateCount": 12,
-    "w": [0.0, ...],
-    "algoVersion": 2,
-    "modelSignature": "scorer-1234567"
-  }
-  ```
+Stage 1 デコーダは「どこで文節が切れるか」と「どの文字が外来語か」を外部入力として受け取る。このモデルがそれを 1 回の forward で返す。
 
-### `UserDictionary`
-- TSV 形式 `reading\tsurface\n` をデータディレクトリ `user_dict.tsv` にアトミック保存。
-- 新規追加時は先頭（最優先）に挿入、同一 `(reading, surface)` は重複登録しない。
-- 自動登録（`auto_user_dict`）は `should_auto_learn_user_word` が真のときだけ行う:
-  システム辞書・数詞・英語辞書に既存の語と読みそのものは覚えない（同音異義語の固定化を防ぐ）。
-- `prune_once(flag, pred)`: アップグレード時に 1 回だけ該当エントリを掃除する。
-  - フラグは `user_dict.tsv.flags` に記録し、ユーザーが後から登録し直した語は残す。
-  - `pruned_auto_homophones_v1`: 旧バージョンが自動登録したシステム辞書内の一般語を除去。
+- 入力: `char_ids` `[B, L]` `i64`、`lengths` `[B]` `i64`
+- 出力: `boundary_logits` `[B, L+1]` `f32`（sigmoid して `BoundaryPrediction::boundary`）、`katakana_logits` `[B, L]` `f32`（sigmoid して `katakana`）
+- 語彙は ONNX custom metadata `vocab`（JSON）、`unk_id`（既定 `1`）、`pad_id`（既定 `0`）、`has_katakana_head`（`"1"` のときだけカタカナヘッドを持つ）。ヘッドが無ければ `katakana` は `None`。
+- ファイルが無い / 空 / `NAYUTA_BOUNDARY=0` のときは `None` を返し、境界・カタカナ入力なしで Stage 1 が動く（クラッシュしない）。
+
+### 2.3 `model/surface_refiner.onnx` + `model/unigram_vocab.tsv`
+
+Stage 2 の非自己回帰 Refiner。モデルが無い・ロード失敗・`NAYUTA_SURFACE_REFINER=0` のときは `None` となり Stage 1 単体で動く。
+
+ONNX custom metadata（未設定時の既定値）:
+
+| キー | 既定 | 意味 |
+|---|---|---|
+| `vocab_type` | `"char"` | `"char"`（`model/vocab.txt`）または `"subword"`（`model/unigram_vocab.tsv`） |
+| `gamma_cand` | `1.0` | 候補 logits の融合係数 |
+| `max_ctx` | `32` | 左文脈の最大トークン数 |
+| `k` | `8` | 文節あたりの候補数 |
+| `cand_len` | `12` | 候補表記の最大トークン数 |
+| `max_read_len` | `16` | 読み埋め込みの最大トークン数 |
+| `mid_no_sep` | `false` | 文途中で `[SEP]` を省くモデルか |
+| `max_right_ctx` | `16` | 右文脈の最大トークン数 |
+| `has_reading_emb` | 入力名から判定 | `read_ids` / `read_mask` を受けるか |
+| `has_path_head` | 出力名から判定 | `path_logits` を返すか |
+| `path_w_cost` / `path_w_head` / `path_w_err` / `path_w_cand` | `1.0 / 1.0 / 0.5 / 0.5` | 経路融合の重み |
+| `cls_id` / `sep_id` / `pad_id` / `mask_id` / `unk_id` | 語彙から解決 | subword 語彙の特殊トークン ID |
+
+エンコード（`encode_refiner_input_full`）:
+
+```text
+[CLS] + encode_ctx(context, max_ctx) + [SEP]
+      + s_0 + ... + s_{W-1} + [SEP]
+      + encode_right_ctx(right_context, max_right_ctx) + [SEP]
+```
+
+- `mid_no_sep` かつ左文脈が空でなく文末終端文字（`。．.！!？?…\n`）で終わらないときは、左の `[SEP]` を省いて文節へ直結する。右文脈側は**先頭**が終端文字のときに `[SEP]` を入れる。
+- `char` 語彙は末尾 `max_ctx` 文字、`subword` 語彙は末尾 `max(2 * max_ctx, max_ctx)` 文字を分割してから末尾 `max_ctx` トークンへ切り詰める。右文脈は先頭側で同じ規則。
+- 空表記の文節には `[UNK]` 1 トークンを入れ、`1 <= starts[w] < ends[w] <= seq_len - 1` を保証する。
+- `cand_ids` `[B, W, K, cand_len]` は `pad` で初期化し、`cand_mask` は有効トークンだけ `1`。
+- `read_ids` / `read_mask` `[B, W, max_read_len]` は `has_reading_emb` のときだけ作る。
+
+出力 `RefinerOutput`:
+
+- `err_logits` → `err_probs[w] = sigmoid(err_logits[w])`（文節単位の誤変換確率）
+- `cand_logits` → 文節ごとの `[K]`（候補の対数スコア）
+- `path_logit` → `has_path_head` のときだけ。無ければ `0.0`
+
+### 2.4 `dict/english.tsv`
+
+- UTF-8 TSV（`english.tsv.gz` のみ存在する場合は自動で gunzip する。先頭が gzip マジックなら圧縮とみなす）。
+- **1 行目はヘッダとして無条件に読み飛ばす**。空行と `#` 始まりはスキップし、最初の `\t` で読みと表記に分けて `HashMap<String, String>` に入れる。
 
 ---
 
-## 8. CLI (`nayuta-cli`) Requirements
+## 3. Pipeline
 
-`nayuta-linux` の `nayuta-conv` と同等の使い勝手を提供する:
-- `nayuta-cli convert --text <reading> [--context <ctx>] [--assets <dir>] [--json]`
-- `nayuta-cli segments --text <reading> [--context <ctx>] [--assets <dir>] [--json]`
-- `nayuta-cli repl [--assets <dir>]`（モデルロードは 1 回のみ、ベンチマークや対話テスト用）
-- `nayuta-cli parity --input <jsonl> [--assets <dir>]`（複数文一括変換 + p50/p95 レイテンシ計測）
-- Phase 2 以降: `nayuta-cli daemon-status`, `nayuta-cli user-dict add/remove/list`
+```text
+入力: reading, left_context, right_context
+  │
+  ├─ 1. 左文脈エンコード   nayuta_decoder::NayutaEngine::encode_left_context
+  │     左文脈末尾をバンドルの表層ハッシュで最長一致分割し、
+  │     直近 LEFT_CONTEXT_SLOTS(=6) 語の (hist_ids, hist_func) と
+  │     seed_right_id / seed_surface / seed_lemma / seed_particle を構築
+  ├─ 2. 境界・カタカナ予測 BoundaryKatakanaModel::predict（無ければスキップ）
+  ├─ 3. Stage 1 デコード   decode_with_katakana_nbest(..., MAX_PATHS = 4)
+  ├─ 4. カスケード判定     margin = paths[0].total_score - paths[1].total_score
+  ├─ 5. Stage 2 Phase C    SurfaceRefiner::refine_batch（1 バッチ）→ fuse_path_score で 1 本選択
+  └─ 6. 候補組み立て       convert / segments / candidates_for
+```
+
+### 3.1 定数（`crates/nayuta-engine/src/lattice.rs`）
+
+| 定数 | 値 | 意味 |
+|---|---|---|
+| `MAX_PATHS` | `4` | Stage 1 から取る経路数（校正済み `cascade_paths`） |
+| `CASCADE_MARGIN` | `2000.0` | 上位 2 本のスコア差がこれ未満なら Stage 2 を起動 |
+| `PATH_COST_DIV` | `500.0` | Stage 1 のコスト差を Refiner のスコア尺度へ写す除数 |
+| `CANDIDATES_PER_SPAN` | `8` | 1 文節あたりに Stage 1 から引く候補数 |
+| `CANDIDATES_FOR_READING` | `16` | `candidates_for` が Stage 1 から引く候補数 |
+| `MAX_CANDIDATES` | `8` | 1 文節に返す候補の上限（`BERT_MAX_CANDIDATES` と同値） |
+| `RESERVED_TAIL_SLOTS` | `3` | 文節候補の末尾に必ず確保する枠（カタカナ・複合数詞・ひらがな読み） |
+| `MAX_SUGGESTIONS` | `9` | `convert` が返す候補文の最大件数 |
+
+### 3.2 カスケード判定
+
+- `paths.len() < 2`、または経路に空の表記が含まれる → Stage 2 を省略（`Stage2State::Cascaded`）。
+- `margin >= CASCADE_MARGIN` **かつ右文脈が空** → 省略。右文脈があるときは Stage 1 が右文脈を見ないため**必ず** Stage 2 を走らせる。
+- Refiner が無い / 無効 → `Stage2State::Unavailable`。ロード済みだが省略 → `Cascaded`。発火 → `Refined(err_probs)`。
+
+### 3.3 Stage 2 Phase C（経路比較）
+
+1. 各経路の各エッジを `Arc { start, end, surface, word_cost }` に写し、文節候補列を `refiner_span_candidates`（採用表記 → Stage 1 候補 → カタカナ → 複合数詞 → 読み、`k` 件で打ち切り）で作る。
+2. 表記を復元できた経路が 2 本未満なら省略扱い。
+3. `refine_batch(context, right_context, requests)` で**全経路を 1 回の forward** にまとめる。
+4. `base_cost = (top_score - path.total_score) / PATH_COST_DIV` として経路ごとに融合スコアを計算する（`fuse_path_score`）:
+
+```text
+score = -w_cost * base_cost
+      + w_head * path_logit
+      + w_err  * Σ_w log σ(-err_logits[w])
+      + w_cand * Σ_{w: 有効候補 >= 2 かつ採用表記が候補に含まれる} log p(採用表記)
+```
+
+5. 最大スコアの経路を先頭に置き、表記が同じ経路は重複させずに後続へ並べる。勝者の `err_probs` が各文節の曖昧判定に使われる。
+
+### 3.4 候補組み立て
+
+- **`convert_with_right_context`**（文全体）: 読み全体に一致するユーザー辞書語（先頭固定分）→ 経路群の表記 → ユーザー辞書語（文脈優先分）→ 英語表記（まだ 9 件未満のとき）→ 2 件未満なら読みそのもの。重複は除去。`MAX_SUGGESTIONS = 9` で打ち切り。
+- **`segments_with_right_context`**（文節）: 1 位経路の各エッジについて `Segment` を作る。候補列は `build_segment_candidates` の順:
+  1. 採用表記（必ず 0 番）
+  2. ユーザー辞書（先頭固定分）
+  3. 英語表記（`english.lookup(span)`、`english_conversion` 有効時）
+  4. Stage 1 のスパン候補（確定履歴ボーナス降順 → コスト昇順。ボーナスが無ければコスト昇順）
+  5. ユーザー辞書（文脈優先分）
+  6. 予約枠: カタカナ（`hira2kata`）→ 複合数詞 → ひらがな読み
+
+  辞書候補で上限（8 件）が埋まっても**末尾 3 枠は必ず確保する**（`keep_head = limit - tail.len()`、最低 1 件）。
+- **`candidates_for`**（読み 1 語）: ユーザー辞書（先頭固定分）→ 英語 → Stage 1 候補（`CANDIDATES_FOR_READING = 16`）→ ユーザー辞書（文脈優先分）→ カタカナ → 複合数詞 → ひらがな読み。
+- 経路が 1 本も無い / 空のときは、読み全体を 1 文節・候補 1 件として返す（変換結果を落とさない）。
+
+### 3.5 Stage 1 デコーダの内部（`nayuta-decoder`）
+
+- Mozc 系のラティス + ビーム探索（`DecoderParams.beam_size`）、語彙コスト整形（`word_cost_scale` / `word_cost_transform` / `span_cost_saturate` + `span_cost_deadband`）、連接コスト、意味左文脈（`semantic_scale` / 距離減衰 / 事前分布ゲート `prior_grace` + `prior_decay`）、collocation、2 パス（`two_pass` + `two_pass_top_paths`）、信頼度ゲート（`use_confidence_gating` / `conf_tau`）を組み合わせる。
+- 字形・カタカナ・数詞の合成弧（`katakana_t13n_cost` / `numeral_t13n_cost`、OOV 1 文字弧 `OOV_SURFACE_ID = -1`）を持ち、句読点は `punct_hard_boundary` で強い境界として扱える。
+- Int8 量子化 + SIMD（`crates/nayuta-decoder/src/simd.rs`）で候補スコアをまとめて計算する。
+- 公開 API: `from_bundle` / `from_bundle_with_profile`（`(engine, DecoderParams)`）、`decode_with_katakana_nbest(reading, boundaries, katakana_probs, params, left, max_paths)`、`candidates_for(reading, max_cands)`（`(surface, word_cost)` 昇順）、`contains_pair(reading, surface)`、`encode_left_context` / `encode_left_context_slots`。
+- `DecodeOutput` は `text` / `path: Vec<DecodedEdgeInfo>` / `total_score` / `base_score` / `semantic_score` / `colloc_score` / `n_edges` / `n_hypotheses` / `n_collocation_pairs` / `latency_ms` を持つ。`DecodedEdgeInfo` は `start` / `end` / `surface_id` / `left_id` / `right_id` / `word_cost` / `sem_id` / `unknown` / `surface`（旧 Android の `alignPath` DP 復元は廃止し、エッジが表記を直接持つ）。
+
+---
+
+## 4. 曖昧語（誤変換疑い文節）判定
+
+`evaluate_segment_ambiguity(chosen, user_pinned, mode)`:
+
+| 条件 | 結果 |
+|---|---|
+| ユーザー辞書の登録語が採用されている | `false`, `0.0` |
+| 採用表記が 1 文字のひらがな（`U+3041..=U+3096`） | `false`, `0.0` |
+| Stage 2 発火（`Refined(err_prob)`） | `err_prob >= AMBIGUOUS_ERR_PROB (0.35)` で `true`、スコアは `err_prob` |
+| Stage 2 カスケード省略（`Cascaded`） | `false`, `0.0`（Stage 1 が十分に自信を持っている） |
+| Stage 2 無効（`Unavailable`） | スパン候補の表記ユニーク上位 2 件のコスト差 `< AMBIGUITY_COST_MARGIN (150)` で `true`、スコアは `(150 - diff) / 150` |
+
+文節フォーカスは `initial_segment_index` / `next_segment_index` が決める。`ambiguous_focus` が有効なら最初の曖昧文節（無ければ曖昧度最大）へ入り、確定後は次の曖昧文節へ進む。
+
+---
+
+## 5. ユーザー辞書（`UserDictionary`）
+
+- 保存先: `<data_dir>/user_dict.tsv`。形式は `読み\t表記[\t品詞ID]`（改行区切り、原子的に temp file + rename で保存）。
+- 品詞は `nayuta_proto::UserPos`（`proper` / `person` / `place` / `noun` / `other`）。既定の `noun` は 3 列目を省略するため、既存の 2 列 TSV と **100% 互換**。読み込み時は `UserPos::from_id` が空文字を `noun` として扱う。
+- 新規追加は先頭へ挿入。既存の `(reading, surface)` は品詞だけ更新し、順序は変えない。`promote()` は順序だけ先頭へ移す。
+- **`user_dict_prefer_top`**（エンジン既定 `true`。`set_user_dict_prefer_top` で切り替える。`nayuta-runtime` がロード時と `SetConfig` 時に反映する）: `true` なら全登録語を `user_leading` として最優先。`false` なら `UserPos::is_proper()`（固有名詞・人名・地名）だけを `user_leading` にし、`noun` / `other` は `user_contextual` として候補列の後ろ（文脈ランキング側）へ回す。
+- 自動登録（`auto_user_dict`）は `should_auto_learn_user_word` が真のときだけ。`is_known_system_word` が真になる語（システム辞書に存在 / 複合数詞として解釈できる / `english.tsv` の表記と一致 / 表記 == 読み）は登録しない（同音異義語の固定化防止）。
+- `prune_once("pruned_auto_homophones_v1", pred)`: 旧版が自動登録したシステム辞書内の一般語を 1 回だけ掃除する。実行済みフラグは `user_dict.tsv.flags` に残し、ユーザーが後から登録し直した語は消さない。
+
+---
+
+## 6. 確定履歴学習（`ChoiceLearner`）
+
+旧 `OnlineLearner`（`scorer.onnx` の `phi` 依存）を置き換えた、文脈付きの選択回数カウンタ。
+
+- 保存先: `<data_dir>/choice_learner.json`。原子的保存（temp file + rename）。
+- 定数: `STATE_KIND = "nayuta-choice-learner"`、`STATE_VERSION = 1`、`MAX_ENTRIES = 4096`（超過時は `updatedAt` が古い順に捨てる LRU）、`BONUS_PER_CHOICE = 0.4`、`BONUS_MAX = 2.0`。
+- 記録は `online_learning` 有効時のみ。`reading` が空・`chosen` が空・`reading == chosen`・候補が 1 件以下・フィールドが 64 文字超のときは記録しない。
+- ボーナスは `(直前語, 読み, 表記)` の一致で引き、`min(count * 0.4, 2.0)`。呼び出し側の文脈が記録時の「直前語」を末尾に含んでいれば同じ文脈とみなす。ボーナスは文節候補の並べ替えキーになる（`build_segment_candidates` の `bonus`）。
+- JSON 形式（`choice_learner.json` と `LearningExport` の応答は同一形式）:
+
+```json
+{
+  "type": "nayuta-choice-learner",
+  "version": 1,
+  "updateCount": 12,
+  "entries": [
+    { "previous": "きょうは", "reading": "いいてんき", "chosen": "いい天気", "count": 3, "updatedAt": 1700000000000 }
+  ]
+}
+```
+
+- 旧 `nayuta-online-learner` 形式は `import_json` が `false` を返して拒否し、現在の状態は変えない（`import_online_learning_json` はエラーにする）。
+
+---
+
+## 7. 英単語予測・スペル補完（`EnglishWordList`）
+
+Android `EnglishWordPredictor.kt` と Desktop の実装を統合したもの（`docs/rust-unification.md` §5.2）。
+
+- 語彙は 4 系統を頻度順に統合: 同梱 `data/en_common_words.txt` → 同梱 `data/en_tech_words.txt` → `dict/english.tsv` の表記 → ユーザー語 `<data_dir>/en_words.txt`。
+- **第 1 段階**: 先頭文字バケット内の前方一致。素点は `BASE_SCORE(10000) / (rank + BASE_RANK_OFFSET(20))`（`rank` は登録順＝頻度順）に、セッション内採用ブースト `+120 / 回`（上限 `+600`）を加え、完全一致なら `+EXACT_MATCH_BONUS(5000)`、前方一致で余分な文字があれば `-LENGTH_PENALTY(3) × 余分な文字数`。
+- **第 2 段階**: 第 1 段階の候補が `limit` 未満かつ入力が `MIN_TYPO_QUERY_LENGTH(3)` 文字以上のとき、Damerau-Levenshtein **距離 1**（置換・欠落・余分・隣接転置）で補完する（長さの差が 2 以上の語は走査しない）。素点は `base_score × TYPO_SCORE_FACTOR(0.7) + 採用ブースト` に、QWERTY 隣接キーへの置換 `+80` / 同文字の押し込み・打ち漏らし `+100` を加える。第 1 段階の候補は常に第 2 段階より前に置く。
+- 入力長の上限は `MAX_QUERY_LENGTH = 32`、辞書に載せる語長の上限は `MAX_WORD_LENGTH = 32`。
+- 大小文字パターンを継承する（`lower` → そのまま、`Title` → 先頭だけ大文字化、`ALL CAPS` → 全大文字）。`git` → `GitHub` のように固有表記はそのまま返す。
+- ホスト側は `InputAction::SuggestEnglish { prefix, limit }` で候補を引き、採用時に `InputAction::RecordAcceptedEnglish(word)` でセッション内ブーストを記録する（パスワード欄では呼ばない）。設定 `english_prediction` が無効なら候補を返さない。
+
+---
+
+## 8. CLI (`nayuta-cli`)
+
+```bash
+nayuta-cli convert --text <reading> [--context <ctx>] [--right-context <ctx>] [--assets <dir>] [--data <dir>] [--json]
+nayuta-cli segments --text <reading> [--context <ctx>] [--right-context <ctx>] [--assets <dir>] [--data <dir>] [--json]
+nayuta-cli repl [--assets <dir>] [--data <dir>] [--context <ctx>]        # モデルロードは 1 回のみ
+nayuta-cli parity --input <jsonl|txt> [--assets <dir>] [--data <dir>] [--quiet]   # p50/p95 計測
+nayuta-cli daemon-status [--socket <path>] [--json]
+nayuta-cli user-dict add|remove <reading> <surface> / list / export [--output <file>] / import <file> / clear
+nayuta-cli config show [--json] / path / set <key> <value>
+nayuta-cli reset-learning
+nayuta-cli learning export [--output <file>] / import <file> / reset
+nayuta-cli update [--check] [--apply] [--prerelease <bool>] [--json]
+```
+
+`convert` / `segments` / `repl` / `parity` はエンジンをインプロセスで開き、`--data` を省略すると `NAYUTA_DATA_DIR` → `dirs::data_dir()` の順で解決する。`user-dict` / `config` / `learning` / `daemon-status` はデーモンへ IPC する（`--socket` か `NAYUTA_SOCKET_PATH`）。

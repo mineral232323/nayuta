@@ -1,4 +1,12 @@
+/* 外観テーマ。
+ *
+ * `config.theme` は `app.js` が `<html data-theme="system|light|dark">` へ反映する。
+ * 明るい配色が既定値で、`data-theme="light"` はそのまま、`data-theme="dark"` は
+ * 明示的なダーク配色、`data-theme="system"`（＝明示指定なし）は OS の設定に追従する。
+ * 同じダーク配色を 2 か所に書いているのは、CSS に定数の共有手段が無いため。
+ */
 :root {
+  color-scheme: light;
   --bg: #f7f6f3;
   --surface: #ffffff;
   --surface-subtle: #fbfbfa;
@@ -24,8 +32,33 @@
   --font-mono: "JetBrains Mono", "SF Mono", "Cascadia Mono", ui-monospace, monospace;
 }
 
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #171716;
+  --surface: #20201e;
+  --surface-subtle: #1b1b19;
+  --border: #2e2d2a;
+  --border-strong: #3f3e39;
+  --text: #ecebe7;
+  --text-muted: #9a9891;
+  --accent: #ecebe7;
+  --accent-hover: #d8d6cf;
+  --accent-fg: #171716;
+  --brand-fg: #171716;
+
+  --badge-ok-bg: #1e2d20;
+  --badge-ok-fg: #88c78d;
+  --badge-warn-bg: #2e2615;
+  --badge-warn-fg: #e2b85c;
+  --badge-err-bg: #321d1d;
+  --badge-err-fg: #e48482;
+  --badge-info-bg: #192836;
+  --badge-info-fg: #7cb8e4;
+}
+
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme="light"]):not([data-theme="dark"]) {
+    color-scheme: dark;
     --bg: #171716;
     --surface: #20201e;
     --surface-subtle: #1b1b19;
@@ -581,7 +614,7 @@ textarea:focus {
 /* User Dictionary */
 .dict-form {
   display: grid;
-  grid-template-columns: 1fr 1fr auto;
+  grid-template-columns: 1fr 1fr 132px auto;
   gap: 10px;
   align-items: end;
   padding: 14px 0;
@@ -597,6 +630,11 @@ textarea:focus {
   font-size: 12px;
   font-weight: 500;
   color: var(--text-muted);
+}
+
+.field-pos .select-control {
+  max-width: none;
+  width: 100%;
 }
 
 .dict-list-card {
@@ -652,6 +690,55 @@ textarea:focus {
 .col-action {
   width: 68px;
   text-align: right;
+}
+
+.col-pos {
+  width: 96px;
+}
+
+/* 品詞バッジ。押すたびに 名詞 → 固有名詞 → 人名 → 地名 → その他 と切り替わる。 */
+.pos-badge {
+  display: inline-block;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: var(--badge-info-bg);
+  color: var(--badge-info-fg);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.6;
+  cursor: pointer;
+}
+
+.pos-badge:hover {
+  border-color: currentColor;
+}
+
+.pos-badge:focus-visible {
+  outline: 2px solid var(--text);
+  outline-offset: 1px;
+}
+
+.pos-badge[data-pos="proper"],
+.pos-badge[data-pos="person"],
+.pos-badge[data-pos="place"] {
+  background: var(--badge-ok-bg);
+  color: var(--badge-ok-fg);
+}
+
+.pos-badge[data-pos="noun"] {
+  background: var(--badge-warn-bg);
+  color: var(--badge-warn-fg);
+}
+
+.pos-badge[data-pos="other"] {
+  background: var(--bg);
+  color: var(--text-muted);
+}
+
+.dict-pos-help {
+  margin-top: 10px;
 }
 
 .empty-cell {
@@ -849,7 +936,8 @@ textarea:focus {
   font-size: 12px;
 }
 
-.keymap-select {
+.keymap-select,
+.select-control {
   flex: 1;
   min-width: 0;
   max-width: 260px;
@@ -862,7 +950,8 @@ textarea:focus {
   font-family: inherit;
 }
 
-.keymap-select:focus-visible {
+.keymap-select:focus-visible,
+.select-control:focus-visible {
   outline: 2px solid var(--text);
   outline-offset: 1px;
 }

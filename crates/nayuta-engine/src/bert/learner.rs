@@ -1,229 +1,275 @@
-//! Online learning of the thin scoring layer, compatible with Android's exported JSON.
+//! 確定履歴学習（`ChoiceLearner`）。
+//!
+//! 旧 v1 の `OnlineLearner` は `scorer.onnx` が出力する中間特徴ベクトル `phi` に依存して
+//! いたため、v2 Hybrid（`scorer.onnx` 廃止）では動かせない。 代わりにこのモジュールは
+//! 「どの文脈で、どの読みに対して、どの表記が手動で選ばれたか」だけを数える
+//! （`docs/rust-unification.md` §5.1）。
+//!
+//! * 保存先: `<data_dir>/choice_learner.json`
+//! * 上限: [`MAX_ENTRIES`] エントリ（超過時は最終更新の古い順に捨てる LRU）
+//! * 効果: 次回変換で `(直前語, 読み, 表記)` が一致する候補へ有界ボーナス
+//!   （[`BONUS_PER_CHOICE`] × 回数、[`BONUS_MAX`] で頭打ち）を与える。
+//!
+//! `reset` / `export_json` / `import_json` / `update_count` はデーモンの RPC 互換のため
+//! そのまま維持している。 旧 `nayuta-online-learner` 形式の JSON は安全に拒否する
+//! （[`ChoiceLearner::import_json`] が `false` を返すだけで状態は壊さない）。
 
 use std::fmt;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{EngineError, Result};
 
-/// Learning rate (Android v0.2.23 lowered this from 3.0 to stop runaway drift).
-pub const LR: f32 = 0.1;
-/// L2 regularization (raised from 1e-4 in Android v0.2.23).
-pub const WEIGHT_DECAY: f32 = 1e-3;
-/// Absolute weight clip (lowered from 5.0 in Android v0.2.23).
-pub const MAX_ABS: f32 = 1.0;
-/// Algorithm generation; weights saved by an older generation are dropped on load.
-pub const ALGO_VERSION: u32 = 2;
+/// 保存形式の ID。
+pub const STATE_KIND: &str = "nayuta-choice-learner";
 
-/// Serialized form of the learner (identical to the Android export).
+/// 保存形式のバージョン。
+pub const STATE_VERSION: u32 = 1;
+
+/// 旧 v1（`scorer.onnx` 依存）の保存形式 ID。
+pub const LEGACY_STATE_KIND: &str = "nayuta-online-learner";
+
+/// 保持するエントリ数の上限。
+pub const MAX_ENTRIES: usize = 4096;
+
+/// 1 回確定されるたびに加算するボーナス（コスト換算）。
+pub const BONUS_PER_CHOICE: f32 = 0.4;
+
+/// 1 エントリあたりのボーナス上限（暴走防止）。
+pub const BONUS_MAX: f32 = 2.0;
+
+/// 読み・表記の最大文字数（異常に長い入力を捨てる）。
+const MAX_FIELD_CHARS: usize = 64;
+
+/// 1 つの確定履歴。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChoiceEntry {
+    /// 直前の内容語（表記）。文頭・文脈なしは空文字。
+    #[serde(default)]
+    pub previous: String,
+    /// 読み。
+    pub reading: String,
+    /// 手動で選ばれた表記。
+    pub chosen: String,
+    /// 選ばれた回数。
+    #[serde(default)]
+    pub count: u32,
+    /// 最後に選ばれた時刻（UNIX ミリ秒）。LRU と時間減衰に使う。
+    #[serde(default, rename = "updatedAt")]
+    pub updated_at: u64,
+}
+
+impl ChoiceEntry {
+    /// 空の履歴（1 回目の選択）を作る。
+    pub fn new(previous: &str, reading: &str, chosen: &str, now: u64) -> Self {
+        ChoiceEntry {
+            previous: previous.to_string(),
+            reading: reading.to_string(),
+            chosen: chosen.to_string(),
+            count: 1,
+            updated_at: now,
+        }
+    }
+
+    /// この履歴が候補へ与えるボーナス（有界）。
+    pub fn bonus(&self) -> f32 {
+        (self.count as f32 * BONUS_PER_CHOICE).min(BONUS_MAX)
+    }
+}
+
+/// 保存形式（JSON）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct OnlineLearnerState {
+pub struct ChoiceLearnerState {
     #[serde(rename = "type")]
     pub kind: String,
     pub version: u32,
-    pub hidden: usize,
     #[serde(rename = "updateCount")]
     pub update_count: u64,
-    pub w: Vec<f32>,
-    /// Generation of the update rule that produced `w` (0 for pre-v0.2.23 exports).
-    #[serde(rename = "algoVersion", default)]
-    pub algo_version: u32,
-    /// `scorer.onnx` generation the weights were learned against.
-    #[serde(rename = "modelSignature", default)]
-    pub model_signature: Option<String>,
+    #[serde(default)]
+    pub entries: Vec<ChoiceEntry>,
 }
 
-/// SGD-updated thin layer on top of the frozen BERT scorer.
-pub struct OnlineLearner {
+/// 文節変換の手動選択を数える学習器。
+pub struct ChoiceLearner {
     path: Option<PathBuf>,
-    hidden: usize,
-    w: Vec<f32>,
+    entries: Vec<ChoiceEntry>,
     update_count: u64,
-    algo_version: u32,
-    model_signature: Option<String>,
 }
 
-impl fmt::Debug for OnlineLearner {
+impl fmt::Debug for ChoiceLearner {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("OnlineLearner")
+        f.debug_struct("ChoiceLearner")
             .field("path", &self.path)
-            .field("hidden", &self.hidden)
+            .field("entries", &self.entries.len())
             .field("update_count", &self.update_count)
             .finish()
     }
 }
 
-impl OnlineLearner {
-    /// Creates a zero-initialized learner that persists to `path` (if given).
-    pub fn new(hidden: usize, path: Option<PathBuf>) -> Self {
-        OnlineLearner {
+impl ChoiceLearner {
+    /// 空の学習器を作る（`path` があれば [`ChoiceLearner::save`] で永続化できる）。
+    pub fn new(path: Option<PathBuf>) -> Self {
+        ChoiceLearner {
             path,
-            hidden,
-            w: vec![0.0; hidden],
+            entries: Vec::new(),
             update_count: 0,
-            algo_version: ALGO_VERSION,
-            model_signature: None,
         }
     }
 
-    /// Loads `online_learner.json` from `path`, returning a zero-initialized learner when the
-    /// file is missing, unreadable, or incompatible.
-    ///
-    /// State written by an older update-rule generation (`algoVersion` below
-    /// [`ALGO_VERSION`]) is discarded and re-persisted empty, mirroring Android v0.2.23: the
-    /// pre-0.1 learning rate produced weights that skewed the scorer permanently.
-    pub fn load(path: impl AsRef<Path>, hidden: usize) -> Self {
+    /// `choice_learner.json` を読む。未作成・破損・旧形式なら空の状態で始める。
+    pub fn load(path: impl AsRef<Path>) -> Self {
         let path = path.as_ref().to_path_buf();
-        let mut learner = OnlineLearner::new(hidden, Some(path.clone()));
+        let mut learner = ChoiceLearner::new(Some(path.clone()));
         let Ok(text) = std::fs::read_to_string(&path) else {
             return learner;
         };
         if !learner.import_json(&text) {
-            tracing::warn!(
-                "ignoring incompatible online learner state at {}",
+            tracing::info!(
+                "ignoring incompatible choice learner state at {}",
                 path.display()
             );
-            return learner;
-        }
-        if learner.algo_version != ALGO_VERSION {
-            tracing::info!(
-                "dropping online learner weights from algorithm generation {}",
-                learner.algo_version
-            );
-            learner.w.iter_mut().for_each(|v| *v = 0.0);
-            learner.update_count = 0;
-            learner.algo_version = ALGO_VERSION;
-            if let Err(e) = learner.save() {
-                tracing::warn!("failed to persist the reset online learner state: {e}");
-            }
         }
         learner
     }
 
-    /// Compares the loaded weights against the `scorer.onnx` generation in use and clears them
-    /// when the model changed, so features learned in the old embedding space cannot skew the new
-    /// scores. Mirrors Android's `OnlineLearner.syncModelSignature`.
-    pub fn sync_model_signature(&mut self, signature: &str) -> Result<()> {
-        if signature.is_empty() {
-            return Ok(());
-        }
-        if self.model_signature.as_deref() == Some(signature) {
-            return Ok(());
-        }
-        let stale =
-            self.model_signature.is_some() && (self.update_count > 0 || self.w.iter().any(|v| *v != 0.0));
-        if stale {
-            tracing::info!("scorer model changed; resetting online learner weights");
-            self.w.iter_mut().for_each(|v| *v = 0.0);
-            self.update_count = 0;
-        }
-        self.model_signature = Some(signature.to_string());
-        self.algo_version = ALGO_VERSION;
-        self.save()
-    }
-
-    /// Weight vector.
-    pub fn w(&self) -> &[f32] {
-        &self.w
-    }
-
-    /// Number of applied updates.
-    pub fn update_count(&self) -> u64 {
-        self.update_count
-    }
-
-    /// Feature dimension.
-    pub fn hidden(&self) -> usize {
-        self.hidden
-    }
-
-    /// Persistence path, if any.
+    /// 永続化先。
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
     }
 
-    /// Applies one SGD step using `phi` (K × H features), the model probabilities and the
-    /// index the user confirmed.
-    pub fn update(&mut self, phi: &[Vec<f32>], probs: &[f32], chosen: usize) -> Result<()> {
-        if phi.is_empty() || chosen >= phi.len() {
+    /// 記録済みのエントリ数。
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// 記録が空か。
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// 確定選択の累計回数。
+    pub fn update_count(&self) -> u64 {
+        self.update_count
+    }
+
+    /// 記録済みエントリ（読み順、テスト・エクスポート用）。
+    pub fn entries(&self) -> &[ChoiceEntry] {
+        &self.entries
+    }
+
+    /// `(直前語, 読み, 表記)` の選択ボーナス（未記録は `0.0`）。
+    ///
+    /// 記録時の「直前語」は文脈末尾の数文字なので、呼び出し側の文脈がそれを
+    /// 末尾に含んでいれば同じ文脈とみなす。
+    pub fn bonus(&self, previous: &str, reading: &str, surface: &str) -> f32 {
+        if reading.is_empty() || surface.is_empty() {
+            return 0.0;
+        }
+        let previous = normalize_previous(previous);
+        self.entries
+            .iter()
+            .find(|e| {
+                previous_matches(&previous, &e.previous)
+                    && e.reading == reading
+                    && e.chosen == surface
+            })
+            .map(ChoiceEntry::bonus)
+            .unwrap_or(0.0)
+    }
+
+    /// 手動選択を 1 件記録し、永続化する。
+    ///
+    /// 表記が読みそのもの（未変換）や空の場合は学習しない。
+    pub fn record(&mut self, previous: &str, reading: &str, chosen: &str) -> Result<()> {
+        let reading = reading.trim();
+        let chosen = chosen.trim();
+        if reading.is_empty() || chosen.is_empty() {
             return Ok(());
         }
-        let mut grad = vec![0.0_f32; self.hidden];
-        for (k, row) in phi.iter().enumerate() {
-            let prob = probs.get(k).copied().unwrap_or(0.0);
-            let coef = if k == chosen { prob - 1.0 } else { prob };
-            if coef == 0.0 {
-                continue;
-            }
-            for (d, value) in row.iter().take(self.hidden).enumerate() {
-                grad[d] += coef * value;
-            }
+        if reading == chosen {
+            return Ok(());
         }
-        for (d, g) in grad.iter().enumerate() {
-            let w = self.w[d] - LR * (*g + WEIGHT_DECAY * self.w[d]);
-            self.w[d] = w.clamp(-MAX_ABS, MAX_ABS);
+        if reading.chars().count() > MAX_FIELD_CHARS || chosen.chars().count() > MAX_FIELD_CHARS {
+            return Ok(());
         }
-        self.update_count += 1;
+        let previous = normalize_previous(previous);
+        let now = now_millis();
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.previous == previous && e.reading == reading && e.chosen == chosen)
+        {
+            entry.count = entry.count.saturating_add(1);
+            entry.updated_at = now;
+        } else {
+            self.entries
+                .push(ChoiceEntry::new(&previous, reading, chosen, now));
+            self.evict_if_needed();
+        }
+        self.update_count = self.update_count.saturating_add(1);
         self.save()
     }
 
-    /// Serialized JSON state.
-    pub fn to_state(&self) -> OnlineLearnerState {
-        OnlineLearnerState {
-            kind: "nayuta-online-learner".to_string(),
-            version: 1,
-            hidden: self.hidden,
-            update_count: self.update_count,
-            w: self.w.clone(),
-            algo_version: self.algo_version,
-            model_signature: self.model_signature.clone(),
-        }
+    /// 学習状態を消し、空の状態を永続化する。
+    pub fn reset(&mut self) -> Result<()> {
+        self.entries.clear();
+        self.update_count = 0;
+        self.save()
     }
 
-    /// Pretty JSON, identical in shape to the Android export.
+    /// JSON 文字列として書き出す（`export_json` 互換）。
     pub fn to_json(&self) -> String {
-        serde_json::to_string_pretty(&self.to_state()).unwrap_or_else(|_| "{}".to_string())
+        let state = ChoiceLearnerState {
+            kind: STATE_KIND.to_string(),
+            version: STATE_VERSION,
+            update_count: self.update_count,
+            entries: self.entries.clone(),
+        };
+        serde_json::to_string(&state).unwrap_or_else(|_| "{}".to_string())
     }
 
-    /// Imports an Android-exported JSON document.
+    /// [`ChoiceLearner::to_json`] の別名（デーモン RPC 互換）。
+    pub fn export_json(&self) -> String {
+        self.to_json()
+    }
+
+    /// JSON を取り込む。成功したら `true`。
     ///
-    /// Returns `false` (leaving the state untouched) for a wrong `type`, a `hidden` mismatch or
-    /// malformed JSON. The stored generation tag is kept, so [`OnlineLearner::load`] still drops
-    /// weights written by an older update rule; an explicit user import goes through
-    /// [`OnlineLearner::mark_current_generation`] instead.
+    /// 旧 `nayuta-online-learner` 形式（`scorer.onnx` の `phi` に依存）は取り込めないため
+    /// `false` を返す。 呼び出し側はエラーとして扱ってよいが、現在の状態は変更しない。
     pub fn import_json(&mut self, json: &str) -> bool {
-        let Ok(state) = serde_json::from_str::<OnlineLearnerState>(json) else {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
             return false;
         };
-        if state.kind != "nayuta-online-learner" {
+        match value.get("type").and_then(|v| v.as_str()) {
+            Some(STATE_KIND) => {}
+            Some(LEGACY_STATE_KIND) => {
+                tracing::info!(
+                    "旧 nayuta-online-learner 形式は v2 では取り込めません（choice learner へ移行済み）"
+                );
+                return false;
+            }
+            _ => return false,
+        }
+        let Ok(state) = serde_json::from_value::<ChoiceLearnerState>(value) else {
+            return false;
+        };
+        if state.version > STATE_VERSION {
             return false;
         }
-        if state.w.len() != self.hidden {
-            return false;
-        }
-        if !state.w.iter().all(|v| v.is_finite()) {
-            return false;
-        }
-        self.w = state.w;
-        self.update_count = state.update_count;
-        self.algo_version = state.algo_version;
-        self.model_signature = state.model_signature;
+        self.entries = state.entries;
+        // 他端末で肥大化したファイルを取り込んでも上限を守る。
+        self.evict_if_needed();
+        self.update_count = state.update_count.max(self.entries.iter().map(|e| e.count as u64).sum());
         true
     }
 
-    /// Stamps the loaded weights with the current update-rule generation.
-    ///
-    /// Used after an explicit user import so the restored state is not discarded on the next
-    /// start, unlike weights that merely happen to be old.
-    pub fn mark_current_generation(&mut self) {
-        self.algo_version = ALGO_VERSION;
-    }
-
-    /// Writes the state atomically (temp file + rename) when a path is configured.
+    /// 現在の状態を書き出す。
     pub fn save(&self) -> Result<()> {
-        let Some(path) = self.path.clone() else {
+        let Some(path) = self.path.as_ref() else {
             return Ok(());
         };
         if let Some(parent) = path.parent() {
@@ -237,7 +283,7 @@ impl OnlineLearner {
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
         let mut temp = tempfile::Builder::new()
-            .prefix(".online_learner")
+            .prefix(".choice_learner")
             .suffix(".tmp")
             .tempfile_in(&directory)
             .map_err(|e| EngineError::io(&directory, e))?;
@@ -247,192 +293,156 @@ impl OnlineLearner {
         temp.as_file()
             .sync_all()
             .map_err(|e| EngineError::io(temp.path(), e))?;
-        temp.persist(&path)
-            .map_err(|e| EngineError::io(&path, e.error))?;
+        temp.persist(path)
+            .map_err(|e| EngineError::io(path, e.error))?;
         Ok(())
     }
 
-    /// Clears the learned weights and persists the reset state.
-    pub fn reset(&mut self) -> Result<()> {
-        self.w.iter_mut().for_each(|v| *v = 0.0);
-        self.update_count = 0;
-        self.save()
+    /// 上限を超えた分を最終更新の古い順に捨てる。
+    ///
+    /// 1 件ずつではなく 1/16 ずつまとめて捨てることで、満杯時のソート回数を抑える。
+    fn evict_if_needed(&mut self) {
+        if self.entries.len() <= MAX_ENTRIES {
+            return;
+        }
+        self.entries
+            .sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.count.cmp(&b.count)));
+        let keep = MAX_ENTRIES - MAX_ENTRIES / 16;
+        self.entries.truncate(keep);
     }
+}
+
+/// 記録済みの直前語が、いまの文脈の末尾と一致するか。
+///
+/// 文頭（記録側が空文字）は文脈も空のときだけ一致する。
+fn previous_matches(context: &str, stored: &str) -> bool {
+    if stored.is_empty() {
+        context.is_empty()
+    } else {
+        context.ends_with(stored)
+    }
+}
+
+/// 文脈文字列から「直前の内容語」を作る（末尾 [`MAX_FIELD_CHARS`] 文字）。
+fn normalize_previous(context: &str) -> String {
+    let context = context.trim();
+    if context.is_empty() {
+        return String::new();
+    }
+    let count = context.chars().count();
+    // 直前語は「文脈末尾の 1 語」で足りるので、語境界は持たずに末尾 8 文字を使う。
+    const PREVIOUS_CHARS: usize = 8;
+    let skip = count.saturating_sub(PREVIOUS_CHARS.min(MAX_FIELD_CHARS));
+    context.chars().skip(skip).collect()
+}
+
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn phi() -> Vec<Vec<f32>> {
-        vec![vec![1.0, 0.0, -1.0, 0.5], vec![0.0, 1.0, 0.0, -0.5]]
-    }
-
     #[test]
-    fn sgd_moves_towards_chosen_candidate() {
-        let mut learner = OnlineLearner::new(4, None);
-        let features = phi();
-        let probs = [0.6_f32, 0.4];
-        let chosen = 1;
-        learner.update(&features, &probs, chosen).unwrap();
+    fn record_and_bonus_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("choice_learner.json");
+        let mut learner = ChoiceLearner::load(&path);
+        assert!(learner.is_empty());
+        assert_eq!(learner.bonus("", "きょう", "京"), 0.0);
+
+        learner.record("", "きょう", "京").unwrap();
         assert_eq!(learner.update_count(), 1);
+        assert!((learner.bonus("", "きょう", "京") - BONUS_PER_CHOICE).abs() < 1e-6);
+        assert_eq!(learner.bonus("", "きょう", "今日"), 0.0);
 
-        // grad[d] = sum_k ((k == chosen ? p - 1 : p) * phi[k][d]), computed independently.
-        let mut grad = [0.0_f32; 4];
-        for (k, row) in features.iter().enumerate() {
-            let coef = if k == chosen { probs[k] - 1.0 } else { probs[k] };
-            for (d, value) in row.iter().enumerate() {
-                grad[d] += coef * value;
-            }
+        // 同じ選択を重ねると回数が増え、上限で頭打ちになる。
+        for _ in 0..20 {
+            learner.record("", "きょう", "京").unwrap();
         }
-        for (d, expected_grad) in grad.iter().enumerate() {
-            let expected = (-LR * (expected_grad + WEIGHT_DECAY * 0.0)).clamp(-MAX_ABS, MAX_ABS);
-            assert!((learner.w()[d] - expected).abs() < 1e-6, "d={d}");
-        }
-        assert!(learner.w()[0] < 0.0);
-        assert!(learner.w()[2] > 0.0);
-        assert!((learner.w()[3] + LR * 0.6).abs() < 1e-6);
+        assert_eq!(learner.update_count(), 21);
+        assert_eq!(learner.bonus("", "きょう", "京"), BONUS_MAX);
+
+        // 読みそのままの確定は学習しない。
+        learner.record("", "すいせい", "すいせい").unwrap();
+        assert_eq!(learner.update_count(), 21);
+
+        // 永続化され、開き直しても同じ状態になる。
+        let reloaded = ChoiceLearner::load(&path);
+        assert_eq!(reloaded.len(), 1);
+        assert_eq!(reloaded.update_count(), 21);
+        assert_eq!(reloaded.bonus("", "きょう", "京"), BONUS_MAX);
     }
 
     #[test]
-    fn weights_are_clipped() {
-        let mut learner = OnlineLearner::new(2, None);
-        let huge = vec![vec![100.0_f32, -100.0]];
-        learner.update(&huge, &[0.0], 0).unwrap();
-        // grad = -phi for prob 0 / chosen 0, so w = +100 * LR / -100 * LR before clipping.
-        assert!((learner.w()[0] - MAX_ABS).abs() < 1e-6);
-        assert!((learner.w()[1] + MAX_ABS).abs() < 1e-6);
+    fn context_separates_choices() {
+        let mut learner = ChoiceLearner::new(None);
+        learner.record("きしゃ", "でんしゃ", "汽車").unwrap();
+        assert_eq!(learner.bonus("きしゃ", "でんしゃ", "汽車"), BONUS_PER_CHOICE);
+        assert_eq!(learner.bonus("", "でんしゃ", "汽車"), 0.0);
+        // 直前語は末尾 8 文字で作るので、長い文脈でも末尾一致で当たる。
+        assert_eq!(
+            learner.bonus("きょうはきしゃ", "でんしゃ", "汽車"),
+            BONUS_PER_CHOICE
+        );
     }
 
     #[test]
-    fn zero_coefficients_do_nothing() {
-        let mut learner = OnlineLearner::new(4, None);
-        let phi = vec![vec![1.0, 1.0, 1.0, 1.0]];
-        // chosen = 0, prob = 1 → coef 0 → no gradient.
-        learner.update(&phi, &[1.0], 0).unwrap();
-        assert!(learner.w().iter().all(|w| *w == 0.0));
-        // Out-of-range chosen / empty phi are ignored.
-        learner.update(&phi, &[0.5], 5).unwrap();
-        learner.update(&[], &[], 0).unwrap();
-        assert!(learner.w().iter().all(|w| *w == 0.0));
-    }
-
-    #[test]
-    fn json_round_trip_matches_android_format() {
-        let mut learner = OnlineLearner::new(3, None);
-        learner.w = vec![0.5, -0.25, 1.0];
-        let json = learner.to_json();
-        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(value["type"], "nayuta-online-learner");
-        assert_eq!(value["version"], 1);
-        assert_eq!(value["hidden"], 3);
-        assert_eq!(value["updateCount"], 0);
-        assert_eq!(value["w"][0], 0.5);
-
-        let mut other = OnlineLearner::new(3, None);
-        assert!(other.import_json(&json));
-        assert_eq!(other.w(), &[0.5_f32, -0.25, 1.0]);
-    }
-
-    #[test]
-    fn rejects_incompatible_json() {
-        let mut learner = OnlineLearner::new(2, None);
-        assert!(!learner.import_json("{}"));
-        assert!(!learner.import_json(
-            r#"{"type":"other","version":1,"hidden":2,"updateCount":0,"w":[1,2]}"#
-        ));
-        assert!(!learner.import_json(
-            r#"{"type":"nayuta-online-learner","version":1,"hidden":3,"updateCount":0,"w":[1,2,3]}"#
-        ));
-        assert_eq!(learner.w(), &[0.0_f32, 0.0]);
-    }
-
-    #[test]
-    fn saves_and_loads_atomically() {
+    fn reset_clears_state_and_persists() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("nested/online_learner.json");
-        let mut learner = OnlineLearner::new(2, Some(path.clone()));
-        learner.update(&[vec![1.0, -1.0]], &[0.0], 0).unwrap();
-        assert!(path.exists());
-        let loaded = OnlineLearner::load(&path, 2);
-        assert_eq!(loaded.update_count(), 1);
-        // grad = [-1, 1] → w = [LR, -LR]
-        assert!((loaded.w()[0] - LR).abs() < 1e-6);
-        assert!((loaded.w()[1] + LR).abs() < 1e-6);
-        // No stray temp files are left behind.
-        let entries: Vec<String> = std::fs::read_dir(path.parent().unwrap())
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(entries, vec!["online_learner.json".to_string()]);
-    }
-
-    #[test]
-    fn reset_zeroes_state() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("online_learner.json");
-        let mut learner = OnlineLearner::new(2, Some(path.clone()));
-        learner.update(&[vec![1.0, 1.0]], &[0.0], 0).unwrap();
+        let path = dir.path().join("choice_learner.json");
+        let mut learner = ChoiceLearner::load(&path);
+        learner.record("", "きょう", "京").unwrap();
         learner.reset().unwrap();
+        assert!(learner.is_empty());
         assert_eq!(learner.update_count(), 0);
-        assert!(learner.w().iter().all(|w| *w == 0.0));
-        let loaded = OnlineLearner::load(&path, 2);
-        assert_eq!(loaded.update_count(), 0);
+        assert!(ChoiceLearner::load(&path).is_empty());
     }
 
     #[test]
-    fn weights_from_an_older_generation_are_dropped_on_load() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("online_learner.json");
-        // A pre-v0.2.23 state: no `algoVersion`, LR=3.0 weights.
-        let legacy = r#"{"type":"nayuta-online-learner","version":1,"hidden":2,"updateCount":7,"w":[4.5,-4.5]}"#;
-        std::fs::write(&path, legacy).unwrap();
+    fn legacy_online_learner_json_is_rejected_without_touching_state() {
+        let mut learner = ChoiceLearner::new(None);
+        learner.record("", "きょう", "京").unwrap();
+        let legacy =
+            r#"{"type":"nayuta-online-learner","version":1,"hidden":2,"updateCount":7,"w":[1.0,2.0]}"#;
+        assert!(!learner.import_json(legacy));
+        assert_eq!(learner.len(), 1);
+        assert_eq!(learner.update_count(), 1);
 
-        let learner = OnlineLearner::load(&path, 2);
-        assert_eq!(learner.update_count(), 0);
-        assert!(learner.w().iter().all(|w| *w == 0.0));
-        // The reset is persisted, so the dropped weights never come back.
-        let rewritten = std::fs::read_to_string(&path).unwrap();
-        assert!(rewritten.contains("algoVersion"));
-        assert!(!rewritten.contains("4.5"));
-
-        // A current-generation state survives the load.
-        let mut current = OnlineLearner::new(2, Some(path.clone()));
-        current.update(&[vec![1.0, -1.0]], &[0.0], 0).unwrap();
-        let reloaded = OnlineLearner::load(&path, 2);
-        assert_eq!(reloaded.update_count(), 1);
-        assert!((reloaded.w()[0] - LR).abs() < 1e-6);
+        // 自分の形式は取り込める。
+        let json = learner.to_json();
+        assert!(json.contains("nayuta-choice-learner"));
+        let mut other = ChoiceLearner::new(None);
+        assert!(other.import_json(&json));
+        assert_eq!(other.len(), 1);
     }
 
     #[test]
-    fn changing_the_scorer_model_resets_the_learned_weights() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("online_learner.json");
-        let mut learner = OnlineLearner::new(2, Some(path.clone()));
-        learner.update(&[vec![1.0, 1.0]], &[0.0], 0).unwrap();
-        assert_eq!(learner.update_count(), 1);
-
-        // First signature: weights are attributed to this model, nothing is dropped.
-        learner.sync_model_signature("scorer-100").unwrap();
-        assert_eq!(learner.update_count(), 1);
-
-        // Same model (e.g. after a restart): still kept.
-        learner.sync_model_signature("scorer-100").unwrap();
-        assert_eq!(learner.update_count(), 1);
-
-        // Model swapped: weights learned in the old embedding space are discarded.
-        learner.sync_model_signature("scorer-200").unwrap();
-        assert_eq!(learner.update_count(), 0);
-        assert!(learner.w().iter().all(|w| *w == 0.0));
-        let reloaded = OnlineLearner::load(&path, 2);
-        assert_eq!(reloaded.update_count(), 0);
+    fn eviction_keeps_the_newest_entries() {
+        let mut learner = ChoiceLearner::new(None);
+        for i in 0..(MAX_ENTRIES + 512) {
+            learner
+                .record("", &format!("よみ{i}"), &format!("表記{i}"))
+                .unwrap();
+        }
+        assert!(learner.len() <= MAX_ENTRIES);
+        // 直近の記録は残っている。
+        let last = MAX_ENTRIES + 511;
+        assert!(learner
+            .entries()
+            .iter()
+            .any(|e| e.reading == format!("よみ{last}")));
     }
 
     #[test]
-    fn missing_file_yields_zero_weights() {
+    fn missing_file_yields_an_empty_learner() {
         let dir = tempfile::tempdir().unwrap();
-        let learner = OnlineLearner::load(dir.path().join("absent.json"), 4);
-        assert_eq!(learner.hidden(), 4);
-        assert!(learner.w().iter().all(|w| *w == 0.0));
+        let learner = ChoiceLearner::load(dir.path().join("absent.json"));
+        assert!(learner.is_empty());
+        assert_eq!(learner.update_count(), 0);
     }
 }

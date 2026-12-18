@@ -38,65 +38,40 @@ export PATH="$JAVA_HOME/bin:$PATH"
 mkdir -p "$GRADLE_USER_HOME"
 
 # ---------------------------------------------------------------------------
-# 辞書アセット（APK に同梱する読み→表記辞書）は生成物なので git 管理外。
-# 無ければ学習側のスクリプトで書き出す。
+# v2 変換バンドル（`.nv2b`）は APK に同梱する辞書そのもの。
 #
-# v2 変換エンジン（`V2HybridConverter`）は `dict/nayuta_v2_p6.nv2b` 1 本だけを
-# 辞書として使うため、v1 の `lexicon.ndict` / `model/scorer.onnx` が無くても
-# ビルドできる。旧アセットが残っている場合は従来どおりのチェックを行う。
+# Phase 3 以降、変換エンジンは Rust の `nayuta-engine`（`libnayuta_android.so`）と
+# `dict/nayuta_v2_p6.nv2b` の 1 組だけになった。旧 v1 の `lexicon.ndict` /
+# `bigram.bin` / `scorer.onnx` は使わない。アセットは生成物なので git 管理外で、
+# 取得は `scripts/android/fetch_assets.sh`（中身は scripts/desktop/fetch_assets.py）。
 # ---------------------------------------------------------------------------
 ASSET_DIR="$ANDROID_DIR/app/src/main/assets"
 V2_BUNDLE="$ASSET_DIR/dict/nayuta_v2_p6.nv2b"
-DICT_ASSET_BIN="$ASSET_DIR/dict/lexicon.ndict"
-DICT_ASSET_GZ="$ASSET_DIR/dict/lexicon.tsv.gz"
-DICT_ASSET_TSV="$ASSET_DIR/dict/lexicon.tsv"
+V2_BUNDLE_FALLBACK="$ASSET_DIR/dict/nayuta.nv2b"
 if [[ -f "$V2_BUNDLE" ]]; then
     echo "==> v2 バンドル ($(du -h "$V2_BUNDLE" | cut -f1)) を同梱してビルドします"
-    if [[ ! -f "$ANDROID_DIR/app/src/main/jniLibs/arm64-v8a/libnayuta_decoder.so" ]]; then
-        echo "warn: jniLibs/arm64-v8a/libnayuta_decoder.so がありません。" >&2
-        echo "      ネイティブ Stage 1 が読めず、かな入力のみのフォールバックになります。" >&2
-        echo "      bash scripts/android/build-decoder.sh で生成できます。" >&2
-    fi
-elif [[ ! -f "$DICT_ASSET_BIN" ]]; then
-    # 旧形式の TSV しか無いとき（= 前回リリースの APK から取り出した場合など）は
-    # ビルド時にパック形式へ変換し、旧 TSV は APK に同梱しない。
-    SRC=""
-    if [[ -f "$DICT_ASSET_GZ" ]]; then SRC="$DICT_ASSET_GZ"; elif [[ -f "$DICT_ASSET_TSV" ]]; then SRC="$DICT_ASSET_TSV"; fi
-    if [[ -n "$SRC" ]]; then
-        PY=python3
-        [[ -x "$REPO_ROOT/.venv/bin/python" ]] && PY="$REPO_ROOT/.venv/bin/python"
-        echo "==> 辞書を $SRC からパック形式 (lexicon.ndict) に変換します"
-        if ( cd "$REPO_ROOT" && "$PY" -m train.pack_dict_from_device --in "$SRC" --out "$DICT_ASSET_BIN" ); then
-            rm -f "$DICT_ASSET_GZ" "$DICT_ASSET_TSV"
-        else
-            echo "warn: ndict への変換に失敗。旧 TSV のままビルドします（初回ロードが遅くなります）" >&2
-        fi
-    elif [[ -x "$REPO_ROOT/.venv/bin/python" && -f "$REPO_ROOT/data/lexicon.tsv" ]]; then
-        echo "==> 辞書アセットが無いので生成します"
-        ( cd "$REPO_ROOT" && ./.venv/bin/python -m train.export_dict )
-    else
-        echo "error: $ASSET_DIR/dict/lexicon.ndict(.tsv.gz) がありません。" >&2
-        echo "  配布 APK から取り出す場合:" >&2
-        echo "    bash scripts/android/fetch_assets.sh" >&2
-        echo "  学習から作る場合:" >&2
-        echo "    python -m train.export_dict" >&2
-        exit 1
-    fi
-fi
-
-if [[ ! -f "$V2_BUNDLE" && ! -f "$ASSET_DIR/model/scorer.onnx" ]]; then
-    echo "warn: model/scorer.onnx がありません。BERT 再ランクなし（unigram のみ）でビルドします。" >&2
-fi
-
-# ---------------------------------------------------------------------------
-# ONNX Runtime は最小ビルドの .so を jniLibs に置き、Maven の AAR からは
-# 同じ名前の .so を抜いたものを libs/ に使う（無いと Gradle が落ちる）。
-# ---------------------------------------------------------------------------
-if [[ -f "$ANDROID_DIR/app/src/main/jniLibs/arm64-v8a/libonnxruntime.so" ]]; then
-    bash "$REPO_ROOT/scripts/android/prepare_ort_aar.sh"
+elif [[ -f "$V2_BUNDLE_FALLBACK" ]]; then
+    echo "==> v2 バンドル ($(du -h "$V2_BUNDLE_FALLBACK" | cut -f1)) を同梱してビルドします"
+    echo "    端末側は dict/nayuta.nv2b も読めます（新しい名前は dict/nayuta_v2_p6.nv2b）"
 else
+    echo "error: $V2_BUNDLE がありません。" >&2
+    echo "  取得:" >&2
+    echo "    bash scripts/android/fetch_assets.sh" >&2
+    exit 1
+fi
+
+# ネイティブ層（crates/nayuta-android-jni）が無いと変換・辞書・設定・更新判定が
+# すべて動かない。ビルド自体は通るので、警告に留めておく。
+if [[ ! -f "$ANDROID_DIR/app/src/main/jniLibs/arm64-v8a/libnayuta_android.so" ]]; then
+    echo "warn: jniLibs/arm64-v8a/libnayuta_android.so がありません。" >&2
+    echo "      Rust の変換・辞書・設定・更新判定が使えず、かな入力のみの動作になります。" >&2
+    echo "      bash scripts/android/build-rust.sh で生成できます。" >&2
+fi
+
+if [[ ! -f "$ANDROID_DIR/app/src/main/jniLibs/arm64-v8a/libonnxruntime.so" ]]; then
     echo "warn: jniLibs に libonnxruntime.so がありません。" >&2
-    echo "      scripts/android/build-ort.sh で最小ビルドを作ってください。" >&2
+    echo "      境界・表記 Refiner の ONNX が読めず、Stage 1 単体の変換になります。" >&2
+    echo "      bash scripts/android/build-ort.sh で最小ビルドを作ってください。" >&2
 fi
 
 if [[ $# -eq 0 ]]; then

@@ -169,17 +169,24 @@ install -m 0644 apps/nayuta-settings/icons/icon.png \
 # ---------------------------------------------------------------------------
 # Assets
 # ---------------------------------------------------------------------------
-[ -f "$ASSETS_DIR/dict/lexicon.ndict" ] ||
-  die "no dictionary at $ASSETS_DIR/dict/lexicon.ndict; run scripts/desktop/setup_assets.sh first"
+# v2 Hybrid の必須アセット。辞書は Stage 1 の全データを 1 本にまとめた .nv2b で、
+# 文字境界/カタカナ予測の boundary_katakana.onnx と組で動く（どちらも
+# scripts/desktop/fetch_assets.py が Android と共通の sha256 で取得する）。
+[ -f "$ASSETS_DIR/dict/nayuta_v2_p6.nv2b" ] ||
+  die "no v2 dictionary at $ASSETS_DIR/dict/nayuta_v2_p6.nv2b; run scripts/desktop/fetch_assets.py first"
+[ -f "$ASSETS_DIR/model/boundary_katakana.onnx" ] ||
+  die "assets/model/boundary_katakana.onnx is missing; run scripts/desktop/fetch_assets.py first"
 log "copying assets from $ASSETS_DIR"
 mkdir -p "$OUT_DIR/share/nayuta/assets"
 # Only what the engine loads: the rest of the Android asset tree is dead weight here.
 cp -RL "$ASSETS_DIR/dict" "$OUT_DIR/share/nayuta/assets/"
 cp -RL "$ASSETS_DIR/model" "$OUT_DIR/share/nayuta/assets/"
-[ -f "$OUT_DIR/share/nayuta/assets/model/scorer.onnx" ] ||
-  die "assets/model/scorer.onnx is missing; the engine cannot convert without it"
-[ -f "$OUT_DIR/share/nayuta/assets/model/vocab.txt" ] ||
-  die "assets/model/vocab.txt is missing"
+# 2 段目 表記 Refiner と英単語辞書は任意。無くても変換は動くので警告だけ出す
+# （--skip-refiner で取得しなかった構成もそのまま同梱できる）。
+for optional in model/surface_refiner.onnx model/unigram_vocab.tsv dict/english.tsv; do
+  [ -f "$OUT_DIR/share/nayuta/assets/$optional" ] ||
+    log "warning: assets/$optional is missing (optional)"
+done
 chmod -R u+rwX,go+rX,go-w "$OUT_DIR/share/nayuta/assets"
 
 # ---------------------------------------------------------------------------

@@ -1,21 +1,25 @@
-//! ONNX Runtime glue: stage-1 scorer, stage-2 surface refiner, online learner.
+//! ONNX Runtime まわり: 境界・カタカナ予測、Stage 2 表記 Refiner、確定履歴学習。
 
+mod boundary;
 mod learner;
 mod refiner;
-mod scorer;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-pub use learner::{OnlineLearner, OnlineLearnerState};
+pub use boundary::{
+    encode_chars, parse_vocab, BoundaryKatakanaModel, BoundaryPrediction, BOUNDARY_ASSET,
+    DEFAULT_PAD_ID, DEFAULT_UNK_ID,
+};
+pub use learner::{
+    ChoiceEntry, ChoiceLearner, ChoiceLearnerState, BONUS_MAX, BONUS_PER_CHOICE, MAX_ENTRIES,
+    STATE_KIND, STATE_VERSION,
+};
 pub use refiner::{
     collate_refiner_batch, encode_refiner_input, encode_refiner_input_full,
     encode_refiner_input_with_vocab, CollatedRefinerBatch, EncodedRefinerInput, RefinerInputOptions,
     RefinerOutput, RefinerPathRequest, RefinerVocab, SurfaceRefiner, VOCAB_TYPE_CHAR,
     VOCAB_TYPE_SUBWORD,
-};
-pub use scorer::{
-    BertScorer, PhiResult, SpanRequest, MAX_CANDIDATES, MAX_CTX, MAX_READ, MAX_SURF,
 };
 
 use ort::environment::{Environment, EnvironmentBuilder};
@@ -31,13 +35,18 @@ pub const DEFAULT_INTRA_THREADS: usize = 2;
 /// * Linux: `libonnxruntime.so`
 /// * Windows: `onnxruntime.dll`
 /// * macOS: `libonnxruntime.dylib`
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub const SYSTEM_DYLIB: &str = "libonnxruntime.so";
 #[cfg(target_os = "windows")]
 pub const SYSTEM_DYLIB: &str = "onnxruntime.dll";
 #[cfg(target_os = "macos")]
 pub const SYSTEM_DYLIB: &str = "libonnxruntime.dylib";
-#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "windows",
+    target_os = "macos"
+)))]
 pub const SYSTEM_DYLIB: &str = "onnxruntime";
 
 /// Absolute candidate locations searched before the executable directory.
@@ -84,13 +93,37 @@ fn existing_candidate(path: &std::path::Path) -> Option<PathBuf> {
     None
 }
 
+/// 明示指定された ONNX Runtime の動的ライブラリパス。
+///
+/// Android の `Application.onCreate()` が `nativeLibraryDir/libonnxruntime.so` を渡す。
+/// プロセスで最初の 1 回だけが採用される（[`set_ort_dylib_path_override`]）。
+static ORT_DYLIB_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
+
+/// ONNX Runtime の動的ライブラリ探索を明示パスで上書きする。
+///
+/// `ORT_DYLIB_PATH` より優先する。 `OnceLock` なので最初の呼び出しだけが通り、以降は
+/// 何もせず `false` を返す（2 回目以降の設定と、ライブラリの再ロードは行わない）。
+pub fn set_ort_dylib_path_override(path: impl AsRef<Path>) -> bool {
+    ORT_DYLIB_OVERRIDE.set(path.as_ref().to_path_buf()).is_ok()
+}
+
 /// Discovers the ONNX Runtime dynamic library.
 ///
-/// Order: `ORT_DYLIB_PATH` → platform package paths (Linux: `<prefix>/lib/nayuta/libonnxruntime.so`
+/// Order: [`set_ort_dylib_path_override`] (Android の `nativeLibraryDir/libonnxruntime.so`)
+/// → `ORT_DYLIB_PATH` → platform package paths (Linux: `<prefix>/lib/nayuta/libonnxruntime.so`
 /// for a prefix install, `/usr/lib/nayuta/libonnxruntime.so`,
 /// `/usr/lib/nayuta/libonnxruntime.so.1.31.1`) → executable directory → plain [`SYSTEM_DYLIB`]
 /// (resolved by the dynamic loader).
 pub fn onnx_runtime_library_path() -> Option<PathBuf> {
+    if let Some(explicit) = ORT_DYLIB_OVERRIDE.get() {
+        if explicit.is_file() {
+            return Some(explicit.clone());
+        }
+        tracing::warn!(
+            "ONNX Runtime override is not a readable file: {}",
+            explicit.display()
+        );
+    }
     if let Some(explicit) = std::env::var_os("ORT_DYLIB_PATH") {
         let path = PathBuf::from(explicit);
         if path.is_file() {
@@ -146,14 +179,6 @@ pub(crate) fn tail_chars(text: &str, max: usize) -> String {
         return text.to_string();
     }
     text.chars().skip(count - max).collect()
-}
-
-/// First `max` characters of `text`.
-pub(crate) fn head_chars(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        return text.to_string();
-    }
-    text.chars().take(max).collect()
 }
 
 #[cfg(test)]

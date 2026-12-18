@@ -4,7 +4,9 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use nayuta_engine::{Converter, EnglishWordList, Segment as EngineSegment};
-use nayuta_proto::{EngineStatus, InputMode, KeyCode, KeyEvent, Modifiers, PreeditStyle, UiUpdate};
+use nayuta_proto::{
+    EngineStatus, InputAction, InputMode, KeyCode, KeyEvent, Modifiers, PreeditStyle, UiUpdate,
+};
 use nayuta_session::{AutoEnglishMode, RomajiState, Session, SessionState};
 
 /// (context, reading, candidates, chosen) recorded by every `learn` call.
@@ -23,11 +25,13 @@ struct MockConverter {
     candidates: HashMap<String, Vec<String>>,
     /// reading → whole-sentence candidates
     sentences: HashMap<String, Vec<String>>,
-    english_words: Option<EnglishWordList>,
+    english_words: Mutex<Option<EnglishWordList>>,
     learned: Mutex<Vec<Learned>>,
     remembered: Mutex<Vec<(String, String)>>,
     /// Right contexts the session passed to the converter, in call order.
     right_contexts: Mutex<Vec<String>>,
+    /// Left contexts (cursor-before text plus the fixed prefix surfaces) in call order.
+    left_contexts: Mutex<Vec<String>>,
 }
 
 impl MockConverter {
@@ -45,7 +49,7 @@ impl MockConverter {
 
     fn with_english(words: &[&str]) -> Self {
         MockConverter {
-            english_words: Some(EnglishWordList::from_words(words)),
+            english_words: Mutex::new(Some(EnglishWordList::from_words(words))),
             ..MockConverter::default()
         }
     }
@@ -56,6 +60,10 @@ impl MockConverter {
 
     fn remembered(&self) -> Vec<(String, String)> {
         self.remembered.lock().unwrap().clone()
+    }
+
+    fn left_contexts(&self) -> Vec<String> {
+        self.left_contexts.lock().unwrap().clone()
     }
 }
 
@@ -83,6 +91,7 @@ impl Converter for MockConverter {
             .lock()
             .unwrap()
             .push(right_context.to_string());
+        self.left_contexts.lock().unwrap().push(context.to_string());
         self.segments(reading, context)
     }
 
@@ -154,6 +163,8 @@ impl Converter for MockConverter {
 
     fn english_word(&self, word: &str) -> Option<String> {
         self.english_words
+            .lock()
+            .unwrap()
             .as_ref()
             .and_then(|list| list.lookup(word))
             .map(str::to_string)
@@ -161,6 +172,8 @@ impl Converter for MockConverter {
 
     fn has_english_prefix(&self, prefix: &str) -> bool {
         self.english_words
+            .lock()
+            .unwrap()
             .as_ref()
             .is_some_and(|list| list.has_prefix(prefix))
     }
@@ -170,6 +183,21 @@ impl Converter for MockConverter {
             .lock()
             .unwrap()
             .push((reading.to_string(), surface.to_string()));
+    }
+
+    fn suggest_english_words(&self, prefix: &str, limit: usize) -> Vec<String> {
+        self.english_words
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|list| list.suggest(prefix, limit))
+            .unwrap_or_default()
+    }
+
+    fn record_accepted_english(&self, word: &str) {
+        if let Some(list) = self.english_words.lock().unwrap().as_mut() {
+            list.record_accepted(word);
+        }
     }
 }
 
@@ -186,6 +214,14 @@ fn send(
     status: EngineStatus,
 ) -> UiUpdate {
     session.process_key(&key, Some(""), None, converter, status)
+}
+
+fn send_action(
+    session: &mut Session,
+    action: InputAction,
+    converter: &MockConverter,
+) -> UiUpdate {
+    session.process_action(&action, Some(""), None, converter, READY)
 }
 
 fn send_with_shift(
@@ -1555,4 +1591,540 @@ fn composing_cursor_moves_and_edits_in_the_middle() {
     let u = send(&mut session, KeyEvent::plain(KeyCode::End), &converter, READY);
     assert_eq!(session.composing_cursor(), 3);
     assert_eq!(u.preedit_cursor, None);
+}
+
+// ------------------------------------------------------------- InputAction
+
+#[test]
+fn insert_kana_builds_the_reading_and_arms_the_live_timer() {
+    let converter = MockConverter::default();
+    let mut session = session();
+
+    let update = send_action(&mut session, InputAction::InsertKana("か".to_string()), &converter);
+    assert!(update.handled);
+    assert_eq!(session.state(), SessionState::Composing);
+    assert_eq!(session.reading(), "か");
+    assert_eq!(span_texts(&update), vec!["か"]);
+    assert_eq!(update.commit_text, None);
+    assert_eq!(update.live_convert_after_ms, Some(500));
+
+    send_action(&mut session, InputAction::InsertKana("ん".to_string()), &converter);
+    assert_eq!(session.reading(), "かん");
+    assert_eq!(session.composing_cursor(), 2);
+}
+
+#[test]
+fn insert_kana_commits_an_active_conversion_first() {
+    let converter = MockConverter::with_segments(
+        "きょう",
+        vec![(3, vec!["今日".to_string()], false)],
+    );
+    let mut session = session();
+    type_text(&mut session, "kyou", &converter, READY);
+    session.trigger_live_convert(Some(""), None, &converter, READY);
+    assert_eq!(session.state(), SessionState::LiveConverted);
+
+    let update = send_action(&mut session, InputAction::InsertKana("は".to_string()), &converter);
+    assert_eq!(update.commit_text.as_deref(), Some("今日"));
+    assert_eq!(session.state(), SessionState::Composing);
+    assert_eq!(session.reading(), "は");
+    assert_eq!(span_texts(&update), vec!["は"]);
+    assert_eq!(update.live_convert_after_ms, Some(500));
+}
+
+#[test]
+fn insert_kana_dakuten_and_handakuten_mark_the_previous_char() {
+    let converter = MockConverter::default();
+    let mut session = session();
+
+    send_action(&mut session, InputAction::InsertKana("か".to_string()), &converter);
+    let update = send_action(&mut session, InputAction::InsertKana("\u{309B}".to_string()), &converter);
+    assert_eq!(session.reading(), "が");
+    assert_eq!(span_texts(&update), vec!["が"]);
+
+    send_action(&mut session, InputAction::InsertKana("は".to_string()), &converter);
+    send_action(&mut session, InputAction::InsertKana("\u{309B}".to_string()), &converter);
+    assert_eq!(session.reading(), "がば");
+    send_action(&mut session, InputAction::InsertKana("\u{309C}".to_string()), &converter);
+    assert_eq!(session.reading(), "がぱ");
+
+    // 半濁点を持たない文字の後ろでは、単独文字として読みに入る（Android と同じ規則）。
+    send_action(&mut session, InputAction::InsertKana("\u{309C}".to_string()), &converter);
+    assert_eq!(session.reading(), "がぱ\u{309C}");
+}
+
+#[test]
+fn insert_kana_dakuten_without_a_previous_char_inserts_the_literal() {
+    // 読みが空なら単独の濁点 / 半濁点として入る。
+    let converter = MockConverter::default();
+    let mut literal = session();
+    send_action(&mut literal, InputAction::InsertKana("\u{309B}".to_string()), &converter);
+    assert_eq!(literal.reading(), "\u{309B}");
+
+    // 読みの先頭にカーソルがあるときは直前文字が無いので何もしない。
+    let mut at_start = session();
+    send_action(&mut at_start, InputAction::InsertKana("か".to_string()), &converter);
+    send_action(&mut at_start, InputAction::MoveComposingCursor(-1), &converter);
+    assert_eq!(at_start.composing_cursor(), 0);
+    send_action(&mut at_start, InputAction::InsertKana("\u{309B}".to_string()), &converter);
+    assert_eq!(at_start.reading(), "か");
+}
+
+#[test]
+fn cycle_kana_mark_walks_the_toggle_loop() {
+    let converter = MockConverter::default();
+    let mut session = session();
+    send_action(&mut session, InputAction::InsertKana("か".to_string()), &converter);
+
+    let update = send_action(&mut session, InputAction::CycleKanaMark, &converter);
+    assert_eq!(session.reading(), "が");
+    assert_eq!(span_texts(&update), vec!["が"]);
+    send_action(&mut session, InputAction::CycleKanaMark, &converter);
+    assert_eq!(session.reading(), "か");
+
+    // は→ば→ぱ→は
+    send_action(&mut session, InputAction::InsertKana("は".to_string()), &converter);
+    send_action(&mut session, InputAction::CycleKanaMark, &converter);
+    assert_eq!(session.reading(), "かば");
+    send_action(&mut session, InputAction::CycleKanaMark, &converter);
+    assert_eq!(session.reading(), "かぱ");
+    send_action(&mut session, InputAction::CycleKanaMark, &converter);
+    assert_eq!(session.reading(), "かは");
+
+    // Idle では何もしない（確定済みテキストは書き換えない）。
+    let update = send_action(&mut session, InputAction::Commit, &converter);
+    assert_eq!(update.commit_text.as_deref(), Some("かは"));
+    let update = send_action(&mut session, InputAction::CycleKanaMark, &converter);
+    assert!(!update.handled);
+}
+
+#[test]
+fn cycle_kana_mark_returns_to_composing_from_a_conversion() {
+    let converter = MockConverter::with_segments(
+        "きょう",
+        vec![(3, vec!["今日".to_string()], false)],
+    );
+    let mut session = session();
+    type_text(&mut session, "kyou", &converter, READY);
+    session.trigger_live_convert(Some(""), None, &converter, READY);
+    assert_eq!(session.state(), SessionState::LiveConverted);
+
+    let update = send_action(&mut session, InputAction::CycleKanaMark, &converter);
+    assert_eq!(session.state(), SessionState::Composing);
+    assert_eq!(session.reading(), "きょゔ");
+    assert_eq!(update.commit_text, None);
+    assert_eq!(span_texts(&update), vec!["きょゔ"]);
+}
+
+#[test]
+fn move_composing_cursor_walks_the_reading_and_disarms_the_timer() {
+    let converter = MockConverter::default();
+    let mut session = session();
+    send_action(&mut session, InputAction::InsertKana("きょうは".to_string()), &converter);
+    assert_eq!(session.composing_cursor(), 4);
+
+    let update = send_action(&mut session, InputAction::MoveComposingCursor(-2), &converter);
+    assert_eq!(session.composing_cursor(), 2);
+    assert_eq!(update.preedit_cursor, Some(2));
+    // 読みの途中にカーソルがある間はライブ変換を仕掛けない。
+    assert_eq!(update.live_convert_after_ms, None);
+
+    send_action(&mut session, InputAction::InsertKana("な".to_string()), &converter);
+    assert_eq!(session.reading(), "きょなうは");
+    assert_eq!(session.composing_cursor(), 3);
+
+    // 端を越える移動はクランプし、末尾ではタイマーが再び張られる。
+    let update = send_action(&mut session, InputAction::MoveComposingCursor(10), &converter);
+    assert_eq!(session.composing_cursor(), 5);
+    assert_eq!(update.preedit_cursor, None);
+    assert_eq!(update.live_convert_after_ms, Some(500));
+
+    let update = send_action(&mut session, InputAction::MoveComposingCursor(-99), &converter);
+    assert_eq!(session.composing_cursor(), 0);
+    assert_eq!(update.live_convert_after_ms, None);
+}
+
+#[test]
+fn select_segment_at_surface_offset_focuses_the_tapped_word() {
+    let converter = MockConverter::with_segments(
+        "きょうはあめ",
+        vec![
+            (2, vec!["今日".to_string()], false),
+            (2, vec!["はあ".to_string()], false),
+            (2, vec!["雨".to_string(), "飴".to_string()], true),
+        ],
+    );
+    let mut session = session();
+    // 曖昧文節への自動フォーカスは切って、タップ位置だけで注目文節が決まることを見る。
+    session.set_ambiguous_focus(false);
+    type_text(&mut session, "kyouhaame", &converter, READY);
+    send(&mut session, KeyEvent::plain(KeyCode::Space), &converter, READY);
+    assert_eq!(session.state(), SessionState::SegmentConverting);
+    assert_eq!(session.focused_segment(), 0);
+
+    // 「今日|はあ|雨」の 4 文字目は 3 番目の文節。
+    let update = send_action(
+        &mut session,
+        InputAction::SelectSegmentAtSurfaceOffset {
+            offset: 4,
+            include_trailing_end: false,
+        },
+        &converter,
+    );
+    assert_eq!(session.state(), SessionState::SegmentConverting);
+    assert_eq!(session.focused_segment(), 2);
+    let candidates = update.candidates.expect("candidate window");
+    assert_eq!(candidates.items[0].surface, "雨");
+
+    // 「今日はあ雨」は 5 文字。末尾ちょうどのタップは、指定が無ければ文節を動かさない。
+    send_action(&mut session, InputAction::FocusSegment(-1), &converter);
+    assert_eq!(session.focused_segment(), 1);
+    send_action(
+        &mut session,
+        InputAction::SelectSegmentAtSurfaceOffset {
+            offset: 5,
+            include_trailing_end: false,
+        },
+        &converter,
+    );
+    assert_eq!(session.focused_segment(), 1);
+    send_action(
+        &mut session,
+        InputAction::SelectSegmentAtSurfaceOffset {
+            offset: 5,
+            include_trailing_end: true,
+        },
+        &converter,
+    );
+    assert_eq!(session.focused_segment(), 2);
+}
+
+#[test]
+fn resize_segment_action_retransforms_the_tail_with_the_prefix_context() {
+    let mut converter = MockConverter::with_segments(
+        "きょうはあめ",
+        vec![
+            (3, vec!["今日".to_string()], false),
+            (3, vec!["はあめ".to_string()], false),
+        ],
+    );
+    converter
+        .candidates
+        .insert("きょ".to_string(), vec!["虚".to_string()]);
+    converter.segmentations.insert(
+        "うはあめ".to_string(),
+        vec![
+            (2, vec!["うは".to_string()], false),
+            (2, vec!["雨".to_string(), "飴".to_string()], true),
+        ],
+    );
+
+    let mut session = session();
+    type_text(&mut session, "kyouhaame", &converter, READY);
+    send(&mut session, KeyEvent::plain(KeyCode::Space), &converter, READY);
+    assert_eq!(session.segments().len(), 2);
+
+    // 縮める: 「きょう」→「きょ」で残り「うはあめ」を再分割する。
+    let update = send_action(&mut session, InputAction::ResizeSegment(-1), &converter);
+    assert_eq!(session.segments().len(), 3);
+    assert_eq!((session.segments()[0].start, session.segments()[0].end), (0, 2));
+    assert_eq!((session.segments()[1].start, session.segments()[1].end), (2, 4));
+    assert_eq!((session.segments()[2].start, session.segments()[2].end), (4, 6));
+    assert_eq!(span_texts(&update), vec!["虚", "うは", "雨"]);
+    assert!(session.segments()[2].ambiguous);
+    // 固定した先頭文節の表記がそのまま末尾再変換の直前文脈になる。
+    assert_eq!(converter.left_contexts().last().unwrap(), "虚");
+}
+
+#[test]
+fn resize_segment_action_extends_and_clamps() {
+    let converter = MockConverter::with_segments(
+        "きょうはあめ",
+        vec![
+            (3, vec!["今日".to_string()], false),
+            (3, vec!["はあめ".to_string()], false),
+        ],
+    );
+    let mut session = session();
+    type_text(&mut session, "kyouhaame", &converter, READY);
+    send(&mut session, KeyEvent::plain(KeyCode::Space), &converter, READY);
+    assert_eq!(session.segments().len(), 2);
+
+    // 伸ばす: 次の文節の先頭 1 文字を飲み込み、残り「あめ」だけを再変換する。
+    send_action(&mut session, InputAction::ResizeSegment(1), &converter);
+    assert_eq!((session.segments()[0].start, session.segments()[0].end), (0, 4));
+    assert_eq!((session.segments()[1].start, session.segments()[1].end), (4, 6));
+    assert_eq!(session.segments()[0].candidates, vec!["きょうは".to_string()]);
+    assert_eq!(converter.left_contexts().last().unwrap(), "きょうは");
+
+    // 読みの末尾を越える伸縮はそこで止まる（文節は読み全体を覆ったまま）。
+    send_action(&mut session, InputAction::ResizeSegment(5), &converter);
+    assert_eq!(session.segments().len(), 1);
+    assert_eq!((session.segments()[0].start, session.segments()[0].end), (0, 6));
+
+    // 1 文字より縮まない。
+    send_action(&mut session, InputAction::ResizeSegment(-99), &converter);
+    assert_eq!((session.segments()[0].start, session.segments()[0].end), (0, 1));
+    assert_eq!(session.segments().len(), 2);
+}
+
+#[test]
+fn convert_action_starts_segment_mode_and_advances_candidates() {
+    let converter = MockConverter::with_segments(
+        "きょうは",
+        vec![
+            (2, vec!["今日".to_string(), "京".to_string()], false),
+            (2, vec!["歯".to_string()], false),
+        ],
+    );
+    let mut session = session();
+    type_text(&mut session, "kyouha", &converter, READY);
+
+    let update = send_action(&mut session, InputAction::Convert, &converter);
+    assert_eq!(session.state(), SessionState::SegmentConverting);
+    assert_eq!(session.focused_segment(), 0);
+    assert_eq!(update.candidates.expect("candidate window").cursor, 0);
+
+    // 文節変換中の「変換」は次候補。
+    let update = send_action(&mut session, InputAction::Convert, &converter);
+    assert_eq!(session.selected_candidate(0), 1);
+    assert_eq!(update.candidates.expect("candidate window").cursor, 1);
+
+    // 注目文節の移動は端でクランプする。
+    send_action(&mut session, InputAction::FocusSegment(1), &converter);
+    assert_eq!(session.focused_segment(), 1);
+    send_action(&mut session, InputAction::FocusSegment(1), &converter);
+    assert_eq!(session.focused_segment(), 1);
+    send_action(&mut session, InputAction::FocusSegment(-9), &converter);
+    assert_eq!(session.focused_segment(), 0);
+
+    let update = send_action(&mut session, InputAction::Commit, &converter);
+    assert_eq!(update.commit_text.as_deref(), Some("京歯"));
+    assert_eq!(session.state(), SessionState::Idle);
+}
+
+#[test]
+fn convert_action_from_live_conversion_opens_the_segment_window() {
+    let converter = MockConverter::with_segments(
+        "きょう",
+        vec![(3, vec!["今日".to_string(), "京".to_string()], true)],
+    );
+    let mut session = session();
+    type_text(&mut session, "kyou", &converter, READY);
+    session.trigger_live_convert(Some(""), None, &converter, READY);
+    assert_eq!(session.state(), SessionState::LiveConverted);
+
+    let update = send_action(&mut session, InputAction::Convert, &converter);
+    assert_eq!(session.state(), SessionState::SegmentConverting);
+    let candidates = update.candidates.expect("candidate window");
+    assert_eq!(candidates.items.len(), 2);
+}
+
+#[test]
+fn commit_action_commits_the_reading_and_passes_through_when_idle() {
+    let converter = MockConverter::default();
+    let mut session = session();
+
+    let update = send_action(&mut session, InputAction::Commit, &converter);
+    assert!(!update.handled);
+    assert_eq!(update.commit_text, None);
+
+    send_action(&mut session, InputAction::InsertKana("かん".to_string()), &converter);
+    let update = send_action(&mut session, InputAction::Commit, &converter);
+    assert_eq!(update.commit_text.as_deref(), Some("かん"));
+    assert_eq!(session.state(), SessionState::Idle);
+    assert!(update.preedit.is_empty());
+}
+
+#[test]
+fn backspace_action_edits_the_reading_and_defers_when_idle() {
+    let converter = MockConverter::default();
+    let mut session = session();
+
+    let update = send_action(&mut session, InputAction::Backspace, &converter);
+    assert!(!update.handled);
+    assert!(update.preedit.is_empty());
+
+    send_action(&mut session, InputAction::InsertKana("かん".to_string()), &converter);
+    let update = send_action(&mut session, InputAction::Backspace, &converter);
+    assert_eq!(session.reading(), "か");
+    assert!(update.handled);
+    assert_eq!(span_texts(&update), vec!["か"]);
+}
+
+#[test]
+fn backspace_action_releases_a_conversion_without_committing() {
+    let converter = MockConverter::with_segments(
+        "きょう",
+        vec![(3, vec!["今日".to_string()], false)],
+    );
+    let mut session = session();
+    type_text(&mut session, "kyou", &converter, READY);
+    session.trigger_live_convert(Some(""), None, &converter, READY);
+    assert_eq!(session.state(), SessionState::LiveConverted);
+
+    let update = send_action(&mut session, InputAction::Backspace, &converter);
+    assert_eq!(session.state(), SessionState::Composing);
+    assert_eq!(session.reading(), "きょう");
+    assert_eq!(update.commit_text, None);
+}
+
+#[test]
+fn suggest_english_queries_converter_and_records_accepted_words_even_in_alphanumeric_mode() {
+    let converter = MockConverter::with_english(&["hello", "help"]);
+    let mut session = session();
+    session.set_input_mode(InputMode::Alphanumeric);
+
+    // 前方一致が複数返る（英字モードでも動作する）。
+    let update = send_action(
+        &mut session,
+        InputAction::SuggestEnglish {
+            prefix: "hel".to_string(),
+            limit: 5,
+        },
+        &converter,
+    );
+    let candidates = update.candidates.expect("candidate list");
+    let surfaces: Vec<&str> = candidates.items.iter().map(|c| c.surface.as_str()).collect();
+    assert_eq!(surfaces, vec!["hello", "help"]);
+    // 予測クエリはキー入力ではないので、消費済みとしては報告しない。
+    assert!(!update.handled);
+
+    // 空文字・0 件指定・未登録接頭辞では候補を返さない。
+    for (prefix, limit) in [("", 5usize), ("hel", 0usize), ("zzz", 5usize)] {
+        let update = send_action(
+            &mut session,
+            InputAction::SuggestEnglish {
+                prefix: prefix.to_string(),
+                limit,
+            },
+            &converter,
+        );
+        assert!(update.candidates.is_none());
+    }
+
+    // 採用記録した新しい語が次回以降の予測に現れる。
+    let update = send_action(
+        &mut session,
+        InputAction::RecordAcceptedEnglish("helix".to_string()),
+        &converter,
+    );
+    assert!(!update.handled);
+    let update = send_action(
+        &mut session,
+        InputAction::SuggestEnglish {
+            prefix: "heli".to_string(),
+            limit: 5,
+        },
+        &converter,
+    );
+    let candidates = update.candidates.expect("learned candidate");
+    assert_eq!(candidates.items[0].surface, "helix");
+    assert_eq!(session.state(), SessionState::Idle);
+
+    // 設定 `english_prediction = false` で予測も学習記録も止まる。
+    let cfg = nayuta_proto::NayutaConfig {
+        english_prediction: false,
+        ..Default::default()
+    };
+    session.apply_config(&cfg);
+    let update = send_action(
+        &mut session,
+        InputAction::SuggestEnglish {
+            prefix: "hel".to_string(),
+            limit: 5,
+        },
+        &converter,
+    );
+    assert!(update.candidates.is_none());
+}
+
+#[test]
+fn apply_small_action_shrinks_kana_directly() {
+    let converter = MockConverter::default();
+    let mut session = session();
+    send_action(
+        &mut session,
+        InputAction::InsertKana("つ".to_string()),
+        &converter,
+    );
+    let update = send_action(&mut session, InputAction::ApplySmall, &converter);
+    assert_eq!(update.preedit[0].text, "っ");
+    // すでに小書きなら変化しない。
+    let update = send_action(&mut session, InputAction::ApplySmall, &converter);
+    assert_eq!(update.preedit[0].text, "っ");
+}
+
+#[test]
+fn key_actions_delegate_to_the_key_handlers_with_both_contexts() {
+    let converter = MockConverter::default();
+    let mut session = session();
+
+    let update = send_action(&mut session, InputAction::SelectCandidate(0), &converter);
+    assert!(!update.handled);
+
+    let update = session.process_action(
+        &InputAction::Key(KeyEvent::ch('k')),
+        Some("あ"),
+        Some("い"),
+        &converter,
+        READY,
+    );
+    assert!(update.handled);
+    assert_eq!(session.pending_romaji(), "k");
+    // カーソル後のテキストは右文脈として保持される。
+    assert_eq!(session.right_context(), "い");
+}
+
+#[test]
+fn kana_actions_pass_through_in_alphanumeric_mode() {
+    let converter = MockConverter::default();
+    let mut session = session();
+    session.set_input_mode(InputMode::Alphanumeric);
+
+    let update = send_action(&mut session, InputAction::InsertKana("か".to_string()), &converter);
+    assert!(!update.handled);
+    assert_eq!(session.reading(), "");
+    let update = send_action(&mut session, InputAction::CycleKanaMark, &converter);
+    assert!(!update.handled);
+    let update = send_action(&mut session, InputAction::Commit, &converter);
+    assert!(!update.handled);
+}
+
+#[test]
+fn replace_segment_candidate_edits_without_committing_even_when_confident() {
+    let converter = MockConverter::with_segments(
+        "あしたのてんき",
+        vec![
+            (3, vec!["明日".to_string(), "あした".to_string()], false),
+            (1, vec!["の".to_string()], false),
+            (3, vec!["天気".to_string(), "てんき".to_string()], false),
+        ],
+    );
+    let mut session = session();
+    session.set_ambiguous_focus(true);
+    send_action(&mut session, InputAction::InsertKana("あしたのてんき".to_string()), &converter);
+    session.trigger_live_convert(Some(""), None, &converter, READY);
+
+    // 文節 0 をタップ選択して ReplaceSegmentCandidate しても、勝手に全文確定されない。
+    send_action(
+        &mut session,
+        InputAction::SelectSegmentAtSurfaceOffset {
+            offset: 0,
+            include_trailing_end: true,
+        },
+        &converter,
+    );
+    let updated = send_action(&mut session, InputAction::ReplaceSegmentCandidate(1), &converter);
+    assert_eq!(session.state(), SessionState::SegmentConverting);
+    assert_eq!(session.focused_segment(), 0);
+    assert_eq!(span_texts(&updated), vec!["あした", "の", "天気"]);
+
+    // 続けて別文節を選んで差し替え、明示的な Commit で全体を確定できる。
+    send_action(&mut session, InputAction::FocusSegment(2), &converter);
+    send_action(&mut session, InputAction::ReplaceSegmentCandidate(1), &converter);
+    assert_eq!(session.state(), SessionState::SegmentConverting);
+    let committed = send_action(&mut session, InputAction::Commit, &converter);
+    assert_eq!(session.state(), SessionState::Idle);
+    assert_eq!(committed.commit_text.as_deref(), Some("あしたのてんき"));
 }

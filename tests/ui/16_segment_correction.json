@@ -12,7 +12,7 @@
     {"expect": {"segment_active": true, "segment_index": 0, "segment_count": {"gte": 3}}},
 
     {"select": 0},
-    {"expect": {"segment_active": true, "state": "COMPOSING"}},
+    {"expect": {"segment_active": true, "state": "CONVERTING"}},
 
     {"segment": {"tap_offset": 8}},
     {"expect": {"segment_active": true, "segment_index": {"gte": 1}}},

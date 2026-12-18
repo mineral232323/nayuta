@@ -27,20 +27,20 @@
           <svg class="nav-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
             <path d="M4 5.5h12M4 10h8M4 14.5h10" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
           </svg>
-          <span>変換・学習</span>
+          <span data-catalog-category-title="conversion">変換・学習</span>
         </button>
         <button class="nav-item" role="tab" aria-selected="false" data-tab="english">
           <svg class="nav-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
             <path d="M4.5 15L8 5l3.5 10M5.7 12h4.6M13.5 9.5c.4-.5 1-.8 1.7-.8 1.2 0 2 .8 2 2v4.3M17.2 12.2h-2.1c-1 0-1.7.6-1.7 1.4s.7 1.4 1.7 1.4c1 0 2.1-.6 2.1-1.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
           </svg>
-          <span>英字入力</span>
+          <span data-catalog-category-title="english">英字入力</span>
         </button>
         <button class="nav-item" role="tab" aria-selected="false" data-tab="keymap">
           <svg class="nav-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
             <rect x="2.5" y="5" width="15" height="10" rx="2" stroke="currentColor" stroke-width="1.6" />
             <path d="M5.5 8h.01M8.5 8h.01M11.5 8h.01M14.5 8h.01M5.5 12h9" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
           </svg>
-          <span>キー割り当て</span>
+          <span data-catalog-category-title="keyboard">キーボード・操作</span>
         </button>
         <button class="nav-item" role="tab" aria-selected="false" data-tab="apps">
           <svg class="nav-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
@@ -55,7 +55,7 @@
           <svg class="nav-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
             <path d="M5 3.5h9a1.5 1.5 0 011.5 1.5v10a1.5 1.5 0 01-1.5 1.5H5A1.5 1.5 0 013.5 15V5A1.5 1.5 0 015 3.5zM7 7.5h6M7 10.5h6M7 13.5h4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
           </svg>
-          <span>ユーザー辞書</span>
+          <span data-catalog-category-title="user_dict">ユーザー辞書</span>
           <span class="nav-count" id="nav-dict-count">0</span>
         </button>
         <button class="nav-item" role="tab" aria-selected="false" data-tab="status">
@@ -63,7 +63,7 @@
             <circle cx="10" cy="10" r="6.5" stroke="currentColor" stroke-width="1.6" />
             <path d="M10 9.5v4M10 6.8h.01" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
           </svg>
-          <span>ステータス</span>
+          <span data-catalog-category-title="status">ステータス</span>
         </button>
       </nav>
 
@@ -102,14 +102,14 @@
       <!-- Tab 1: Conversion & Learning -->
       <section class="panel is-active" id="panel-conversion" role="tabpanel">
         <header class="panel-header">
-          <h1>変換・学習</h1>
-          <p class="panel-desc">ライブ変換のタイミング、端末内の変換学習、推論スレッド数を調整します。変更は即時反映されます。</p>
+          <h1 data-catalog-category-title="conversion">変換・学習</h1>
+          <p class="panel-desc" data-catalog-category-desc="conversion">ライブ変換のタイミング、端末内の変換学習、推論スレッド数を調整します。変更は即時反映されます。</p>
         </header>
 
         <div class="card">
           <div class="setting-row">
             <div class="setting-copy">
-              <label for="opt-live-conversion" class="setting-title">ライブ変換</label>
+              <label for="opt-live-conversion" class="setting-title" data-catalog-title="live_conversion">ライブ変換</label>
               <p class="setting-help">入力が止まったあと自動で漢字へ変換します。<kbd>Space</kbd> で文節修正に入れます。</p>
             </div>
             <label class="switch">
@@ -120,7 +120,7 @@
 
           <div class="setting-row" id="row-live-ms">
             <div class="setting-copy">
-              <label for="opt-live-ms" class="setting-title">ライブ変換までの待機時間</label>
+              <label for="opt-live-ms" class="setting-title" data-catalog-title="live_conversion_ms">ライブ変換までの待機時間</label>
               <p class="setting-help">短くすると即座に変換され、長くすると入力完了を待ってから変換します。</p>
             </div>
             <div class="range-control">
@@ -134,7 +134,7 @@
 
           <div class="setting-row">
             <div class="setting-copy">
-              <label for="opt-ambiguous-focus" class="setting-title">変換時に曖昧な語へ自動でフォーカス</label>
+              <label for="opt-ambiguous-focus" class="setting-title" data-catalog-title="ambiguous_focus">変換時に曖昧な語へ自動でフォーカス</label>
               <p class="setting-help"><kbd>Space</kbd> などで変換に入ったとき、誤変換の可能性がある文節を最初に選んで候補を表示します。</p>
             </div>
             <label class="switch">
@@ -145,7 +145,7 @@
 
           <div class="setting-row" id="row-live-ambiguous-candidates">
             <div class="setting-copy">
-              <label for="opt-live-ambiguous-candidates" class="setting-title">ライブ変換時に曖昧な語の候補を自動表示</label>
+              <label for="opt-live-ambiguous-candidates" class="setting-title" data-catalog-title="live_ambiguous_candidates">ライブ変換時に曖昧な語の候補を自動表示</label>
               <p class="setting-help">ライブ変換の結果に曖昧な文節があるとき、変換キーを押さなくてもその文節の候補ウィンドウを自動で開きます。</p>
             </div>
             <label class="switch">
@@ -156,7 +156,7 @@
 
           <div class="setting-row">
             <div class="setting-copy">
-              <label for="opt-english-conversion" class="setting-title">カタカナ語を英語に変換</label>
+              <label for="opt-english-conversion" class="setting-title" data-catalog-title="english_conversion">カタカナ語を英語に変換</label>
               <p class="setting-help">英単語辞書を使って日本語の読みから英語表記（例: あぷり → app）を候補に出します。</p>
             </div>
             <label class="switch">
@@ -167,7 +167,7 @@
 
           <div class="setting-row">
             <div class="setting-copy">
-              <label for="opt-surface-refiner" class="setting-title">表記文 AI 補正（2 段目 Refiner）</label>
+              <label for="opt-surface-refiner" class="setting-title" data-catalog-title="surface_refiner">表記文 AI 補正（2 段目 Refiner）</label>
               <p class="setting-help">文脈を見て接戦の誤変換を自動補正する 2 段目モデルを有効にします。</p>
             </div>
             <label class="switch">
@@ -180,7 +180,7 @@
         <div class="card">
           <div class="setting-row">
             <div class="setting-copy">
-              <label for="opt-auto-user-dict" class="setting-title">手動で直した変換をユーザー辞書に自動登録</label>
+              <label for="opt-auto-user-dict" class="setting-title" data-catalog-title="auto_user_dict">手動で直した変換をユーザー辞書に自動登録</label>
               <p class="setting-help">文節変換で別の候補を選び直して確定すると、その「読み → 表記」をユーザー辞書に覚えて次回から優先します。</p>
             </div>
             <label class="switch">
@@ -191,8 +191,23 @@
 
           <div class="setting-row">
             <div class="setting-copy">
-              <label for="opt-online-learning" class="setting-title">変換結果の自動パーソナライズ</label>
-              <p class="setting-help">選んだ変換候補をこの PC 内にだけ保存し、次回の変換順位に反映します（外部には送信されません）。既定はオフです。オンにすると学習が進むほど AI の判断より選んだ表記が優先されるため、誤変換が続く場合はオフに戻してください。</p>
+              <label for="opt-user-dict-prefer-top" class="setting-title" data-catalog-title="user_dict_prefer_top">登録語を先頭に固定</label>
+              <p class="setting-help" data-catalog-desc="user_dict_prefer_top">オン: すべての登録語を最優先します。オフ: 固有名詞・人名・地名だけを先頭に固定し、名詞・その他は文脈で並べ替えます。</p>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="opt-user-dict-prefer-top" />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-copy">
+              <label for="opt-online-learning" class="setting-title" data-catalog-title="online_learning">変換結果の自動パーソナライズ</label>
+              <p class="setting-help">
+                「どの文脈で・どの読みに・どの表記を選んだか」だけを <code class="mono">choice_learner.json</code> に数え、
+                次回の変換でその候補に小幅なボーナスを与えます（外部には送信されません）。
+                旧 v1 の <code class="mono">scorer.onnx</code> を書き換える方式ではないため、AI の判断を丸ごと上書きすることはありません。既定はオフです。
+              </p>
             </div>
             <label class="switch">
               <input type="checkbox" id="opt-online-learning" />
@@ -203,7 +218,7 @@
           <div class="setting-row">
             <div class="setting-copy">
               <span class="setting-title">学習データのバックアップ・リセット</span>
-              <p class="setting-help">現在のローカル学習回数: <strong id="learning-count" class="mono">0</strong> 回。Android 版の学習 JSON とも相互インポートできます。</p>
+              <p class="setting-help">現在の学習回数: <strong id="learning-count" class="mono">0</strong> 回。書き出すのは <code class="mono">choice_learner.json</code> そのもので、Android 版の学習 JSON とも相互インポートできます。</p>
             </div>
             <div class="inline-actions" id="reset-learning-controls">
               <button type="button" class="btn btn-secondary" id="btn-export-learning">エクスポート</button>
@@ -219,7 +234,7 @@
         <div class="card">
           <div class="setting-row">
             <div class="setting-copy">
-              <label for="opt-intra-threads" class="setting-title">ONNX 推論スレッド数</label>
+              <label for="opt-intra-threads" class="setting-title" data-catalog-title="intra_threads">ONNX 推論スレッド数</label>
               <p class="setting-help">変換モデルの CPU スレッド数です（デフォルト 2）。変更後はデーモン再起動で反映されます。</p>
             </div>
             <div class="thread-control">
@@ -249,14 +264,25 @@
       <!-- Tab 2: English Input -->
       <section class="panel" id="panel-english" role="tabpanel" hidden>
         <header class="panel-header">
-          <h1>英字入力</h1>
-          <p class="panel-desc">日本語モードのまま英単語やコードを自然に混ぜて打つための挙動を設定します。</p>
+          <h1 data-catalog-category-title="english">英字入力</h1>
+          <p class="panel-desc" data-catalog-category-desc="english">日本語モードのまま英単語やコードを自然に混ぜて打つための挙動を設定します。</p>
         </header>
 
         <div class="card">
           <div class="setting-row">
             <div class="setting-copy">
-              <label for="opt-shift-latin" class="setting-title">Shift + 英字で一時英字モード</label>
+              <label for="opt-english-prediction" class="setting-title" data-catalog-title="english_prediction">英単語予測・スペル補完</label>
+              <p class="setting-help" data-catalog-desc="english_prediction">英字入力中に入力済みの綴りから候補を出します。</p>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="opt-english-prediction" />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-copy">
+              <label for="opt-shift-latin" class="setting-title" data-catalog-title="shift_latin">Shift + 英字で一時英字モード</label>
               <p class="setting-help"><kbd>Shift</kbd> + 英字で一時的に英字入力へ入り、<kbd>Enter</kbd> または <kbd>Space</kbd> で確定すると自動で日本語へ戻ります。</p>
             </div>
             <label class="switch">
@@ -291,7 +317,7 @@
 
           <div class="setting-row" id="row-auto-return">
             <div class="setting-copy">
-              <label for="opt-auto-return" class="setting-title">かなが続いたら自動で日本語へ戻る</label>
+              <label for="opt-auto-return" class="setting-title" data-catalog-title="auto_return_to_japanese">かなが続いたら自動で日本語へ戻る</label>
               <p class="setting-help">自動切替された英単語の直後にかなを続けると（例: <code class="mono">rustnobenkyouhou</code>）、英単語を確定して日本語入力へ戻ります。</p>
             </div>
             <label class="switch">
@@ -322,9 +348,23 @@
       <!-- Tab 3: Keymap -->
       <section class="panel" id="panel-keymap" role="tabpanel" hidden>
         <header class="panel-header">
-          <h1>キー割り当て</h1>
-          <p class="panel-desc">日本語入力の ON/OFF を切り替えるキーを自由に決められます。上にある行ほど優先されます。</p>
+          <h1 data-catalog-category-title="keyboard">キーボード・操作</h1>
+          <p class="panel-desc" data-catalog-category-desc="keyboard">日本語入力の ON/OFF を切り替えるキーを自由に決められます。上にある行ほど優先されます。</p>
         </header>
+
+        <div class="card">
+          <div class="setting-row">
+            <div class="setting-copy">
+              <label for="opt-theme" class="setting-title" data-catalog-title="theme">外観テーマ</label>
+              <p class="setting-help" data-catalog-desc="theme">設定画面とキーボードの配色。</p>
+            </div>
+            <select class="select-control" id="opt-theme" aria-label="外観テーマ">
+              <option value="system">端末の設定に合わせる</option>
+              <option value="light">明るい</option>
+              <option value="dark">暗い</option>
+            </select>
+          </div>
+        </div>
 
         <div class="card">
           <div class="card-head">
@@ -419,8 +459,8 @@
       <!-- Tab 5: User Dictionary -->
       <section class="panel" id="panel-dict" role="tabpanel" hidden>
         <header class="panel-header">
-          <h1>ユーザー辞書</h1>
-          <p class="panel-desc">独自の読みと変換候補を登録できます。登録した単語は即座に変換候補の先頭へ反映されます。</p>
+          <h1 data-catalog-category-title="user_dict">ユーザー辞書</h1>
+          <p class="panel-desc" data-catalog-category-desc="user_dict">読みと表記の組を登録できます。登録した単語は変換で優先されます。</p>
         </header>
 
         <div class="card">
@@ -432,6 +472,16 @@
             <div class="field">
               <label for="dict-surface">単語（変換後の表記）</label>
               <input type="text" id="dict-surface" placeholder="例: 那由他" autocomplete="off" required />
+            </div>
+            <div class="field field-pos">
+              <label for="dict-pos" data-catalog-title="user_dict_pos">品詞</label>
+              <select class="select-control" id="dict-pos">
+                <option value="noun">名詞</option>
+                <option value="proper_noun">固有名詞</option>
+                <option value="person">人名</option>
+                <option value="place">地名</option>
+                <option value="other">その他</option>
+              </select>
             </div>
             <button type="submit" class="btn btn-primary">追加</button>
           </form>
@@ -456,21 +506,23 @@
                 <tr>
                   <th>読み</th>
                   <th>単語</th>
+                  <th class="col-pos">品詞</th>
                   <th class="col-action"></th>
                 </tr>
               </thead>
               <tbody id="dict-tbody">
-                <tr><td colspan="3" class="empty-cell">登録されている単語はありません</td></tr>
+                <tr><td colspan="4" class="empty-cell">登録されている単語はありません</td></tr>
               </tbody>
             </table>
           </div>
+          <p class="setting-help dict-pos-help">登録する語の品詞です。一覧のバッジを押すと 名詞 → 固有名詞 → 人名 → 地名 → その他 の順に切り替わります。名詞は TSV の 3 列目を省略します。</p>
         </div>
       </section>
 
       <!-- Tab 6: Status -->
       <section class="panel" id="panel-status" role="tabpanel" hidden>
         <header class="panel-header">
-          <h1>ステータス</h1>
+          <h1 data-catalog-category-title="status">ステータス</h1>
           <p class="panel-desc">バックグラウンドで動作中の <code class="mono">nayuta-daemon</code> の状態と設定ファイルの場所を確認できます。</p>
         </header>
 
@@ -521,7 +573,7 @@
         <div class="card">
           <div class="setting-row">
             <div class="setting-copy">
-              <label for="opt-auto-update-check" class="setting-title">起動時にアップデートを自動確認</label>
+              <label for="opt-auto-update-check" class="setting-title" data-catalog-title="auto_update_check">起動時にアップデートを自動確認</label>
               <p class="setting-help">設定画面を開いたときに GitHub Releases から新しいバージョンを確認します。</p>
             </div>
             <label class="switch">
@@ -532,7 +584,7 @@
 
           <div class="setting-row">
             <div class="setting-copy">
-              <label for="opt-include-prereleases" class="setting-title">プレリリース版も含める</label>
+              <label for="opt-include-prereleases" class="setting-title" data-catalog-title="include_prereleases">プレリリース版も含める</label>
               <p class="setting-help"><code class="mono">-pre</code> が付くテスト版リリースも更新対象にします。</p>
             </div>
             <label class="switch">

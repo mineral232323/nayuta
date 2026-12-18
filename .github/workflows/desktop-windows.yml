@@ -155,14 +155,22 @@ jobs:
           $ErrorActionPreference = 'Stop'
           # 辞書・モデルは Android と共通の取得元・sha256 固定値を持つ fetch_assets.py で揃える。
           # CI のクリーンチェックアウトには android\app\src\main\assets が無いため、
-          # --no-local-android でベースリリース APK から english.tsv / vocab.txt を抜き出す。
+          # --no-local-android でベースリリース APK から english.tsv を抜き出す。
           python scripts/desktop/fetch_assets.py --no-local-android
           if ($LASTEXITCODE -ne 0) {
             throw "fetch_assets.py failed with exit code $LASTEXITCODE"
           }
-          $lexicon = 'assets/dict/lexicon.ndict'
-          if (-not (Test-Path -LiteralPath $lexicon)) {
-            throw "$lexicon is missing after fetching the assets"
+          # v2 Hybrid の必須アセット: 辞書バンドル（Stage 1）とカタカナ境界モデル
+          foreach ($required in @('assets\dict\nayuta_v2_p6.nv2b', 'assets\model\boundary_katakana.onnx')) {
+            if (-not (Test-Path -LiteralPath $required)) {
+              throw "$required is missing after fetching the assets"
+            }
+          }
+          # 任意アセット（無くても変換は動く。--skip-refiner 相当の構成も許す）
+          foreach ($optional in @('assets\model\surface_refiner.onnx', 'assets\model\unigram_vocab.tsv', 'assets\dict\english.tsv')) {
+            if (-not (Test-Path -LiteralPath $optional)) {
+              Write-Warning "$optional is missing (optional)"
+            }
           }
           Get-ChildItem -LiteralPath 'assets' -Recurse -File |
             Select-Object FullName, Length | Format-Table -AutoSize

@@ -27,12 +27,18 @@ bash scripts/android/build.sh lintDebug
 JDK と SDK はリポジトリ内（`.cache/jdk21` / `.android-sdk`）にある。
 `scripts/android/build.sh` が環境変数を設定するので、直接 `gradlew` を叩かなくてよい。
 
-v2 Stage 1 のネイティブデコーダ（`crates/nayuta-decoder`）を触ったときは `.so` を作り直す:
+Android のネイティブ層は `crates/nayuta-android-jni`（`libnayuta_android.so`）1 本に統合済みで、
+変換エンジン（`crates/nayuta-decoder` / `crates/nayuta-engine`）・セッション・ユーザー辞書・
+英単語予測・更新判定コアが静的リンクされている。Rust を触ったときは `.so` を作り直す:
 
 ```bash
-cargo test -p nayuta_decoder                       # ホストの x86_64 でも通る（37 件）
-bash scripts/android/build-decoder.sh              # jniLibs/arm64-v8a/libnayuta_decoder.so を再生成
+cargo test -p nayuta_decoder                       # ホストの x86_64 でも通る
+bash scripts/android/build-rust.sh                 # jniLibs/arm64-v8a/libnayuta_android.so を再生成
+bash scripts/android/build-rust.sh --check         # ビルドのみ（jniLibs へ配置しない）
 ```
+
+`scripts/android/build-decoder.sh` は引数をそのまま `build-rust.sh` へ渡す互換ラッパとして
+残っている（旧 `jniLibs/arm64-v8a/libnayuta_decoder.so` は Phase 3 で廃止）。
 
 ### Desktop
 
@@ -91,14 +97,22 @@ cargo run -p nayuta-cli -- convert --text きょうはいいてんき
 
 - コードコメントとドキュメントは日本語で書く（`frontends/windows/README.md` は英語のまま）
 - キーボード配列は `keyboard/KeyboardLayouts.kt` の表だけを触る
-- 変換エンジンの差し替え点は `converter/Converters.kt` の 1 箇所
-- 入力・変換の状態遷移は `NayutaImeService` に閉じる
+- 変換エンジンの差し替え点は `converter/Converters.kt` の 1 箇所（実体は `RustConverter`
+  → `libnayuta_android.so`）
+- 入力・変換の状態遷移は `crates/nayuta-session`（Android の `NayutaImeService` は
+  `nayuta-android-jni` を呼ぶ薄いアダプタ）
 - 新しい UI 挙動を足したら `tests/ui/` にケースを足す
-- 変換アルゴリズムを変えるときは Android（Kotlin）と Desktop（Rust）の両方を直す。
-  仕様の基準は [docs/desktop/ENGINE_SPEC.md](docs/desktop/ENGINE_SPEC.md)
+- 変換アルゴリズムを変えるときは Rust（`crates/nayuta-engine` / `crates/nayuta-decoder`）だけを
+  直す。仕様の基準は [docs/desktop/ENGINE_SPEC.md](docs/desktop/ENGINE_SPEC.md)
 
 ### モノレポ統合後のルール
 
+- **エンジン・セッション・設定・更新判定の正は Rust**。`crates/nayuta-engine`（変換）、
+  `crates/nayuta-decoder`（v2 Stage 1）、`crates/nayuta-session`（入力状態機械）、
+  `crates/nayuta-runtime`（ランタイム）、`crates/nayuta-proto`（プロトコル型・`NayutaConfig`）、
+  `crates/nayuta-updater`（更新判定）、`crates/nayuta-android-jni`（Android JNI）に集約済み。
+  Kotlin 側は UI と OS 接続（`NayutaImeService` / `SettingsActivity` / `keyboard/`）だけを持ち、
+  変換・状態遷移・辞書・設定の複製実装を置かない
 - **バージョンは 5 箇所を同時に上げる**: `Cargo.toml`（`[workspace.package] version`）、
   `apps/nayuta-settings/Cargo.toml`、`apps/nayuta-settings/tauri.conf.json`、
   `android/app/build.gradle.kts`（`versionName` / `versionCode`）、
@@ -116,14 +130,21 @@ cargo run -p nayuta-cli -- convert --text きょうはいいてんき
   語彙を剪定する。どれも再学習なしで変換結果はビット一致（FP16 化のみ数値誤差あり）。
   手で assets を差し替えたときは同じスクリプトを通すこと。`NAYUTA_SLIM_ASSETS=0` で省略できる
   （CI の release では使わない）
-- **ONNX Runtime は最小ビルドを追跡している**。`jniLibs/arm64-v8a/libonnxruntime.so`
-  （6.6 MB、同梱 ONNX の 42 op だけ）は `scripts/android/build-ort.sh` の成果物で、
-  Maven の AAR からは同じ名前の .so を抜いた `libs/onnxruntime-android-slim.aar` を
-  `prepare_ort_aar.sh` が作る。**同梱 ONNX を足したら op 設定を作り直して .so を更新する**
-  こと（足りない op はセッション作成時に落ちる）
-- **v2 Stage 1 のデコーダは `crates/nayuta-decoder`**。`jniLibs/arm64-v8a/libnayuta_decoder.so`
-  はそのビルド成果物なので、Rust を変えたら `scripts/android/build-decoder.sh` で作り直して
-  同じコミットに含める（ソースと .so がずれると端末の挙動だけが古いまま残る）
+- **ONNX Runtime は 42 op 限定ビルドを追跡している**。`jniLibs/arm64-v8a/libonnxruntime.so`
+  （約 11.6 MB、`.onnx` 形式対応のまま同梱 ONNX の 42 op だけに絞ったもの）は `scripts/android/build-ort.sh` の成果物。
+  Java 版 AAR（`libs/onnxruntime-android-slim.aar` / `prepare_ort_aar.sh` /
+  `libonnxruntime4j_jni.so`）は廃止し、Rust の `ort` クレートが
+  `nativeLibraryDir/libonnxruntime.so` を `ort::init_from` で直接ロードする（Java JNI の
+  未定義シンボルを埋める必要が無いので `--use_nnapi` も付けない）。
+  `jniLibs/arm64-v8a/` に置くのは `libnayuta_android.so` とこの `libonnxruntime.so` の 2 本だけ。
+  **同梱 ONNX を足したら op 設定を作り直して .so を更新する**こと（足りない op は
+  セッション作成時に落ちる）
+- **Android のネイティブライブラリは `crates/nayuta-android-jni`（`libnayuta_android.so`）1 本**。
+  v2 Stage 1 のデコーダ（`crates/nayuta-decoder`）は純粋コアとして静的リンクされ、
+  `jniLibs/arm64-v8a/` に `libnayuta_decoder.so` は置かない。Rust を変えたら
+  `scripts/android/build-rust.sh` で作り直して同じコミットに含める（ソースと .so がずれると
+  端末の挙動だけが古いまま残る）。JNI エントリポイントは
+  `android/app/src/main/java/com/nayuta/ime/rust/NayutaRustBridge.kt` の `external fun` 38 本
 - **`.gitignore` の `!android/app/src/main/jniLibs/**/*.so` を残す**。`/assets` や `/dist/`
   の除外に巻き込むと、追跡済みの .so が消える
 - Desktop の成果物名（`nayuta-linux-x64.tar.gz` / `nayuta_<version>_amd64.deb` /

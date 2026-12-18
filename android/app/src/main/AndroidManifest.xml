@@ -16,8 +16,9 @@
 
     <!--
       onnxruntime-android が足す ACCESS_NETWORK_STATE は、同ライブラリの
-      テレメトリ（端末情報の送信）でしか使わない。下の provider ごと外すので
-      権限も宣言しない（docs/in-app-update.md §7.1）。
+      テレメトリ（端末情報の送信）でしか使わない。Phase 3 で Java 版の AAR は
+      依存から外したが、将来だれかが戻したときに権限だけ増えないよう、
+      ここで明示的に落としておく（docs/in-app-update.md §7.1）。
     -->
     <uses-permission
         android:name="android.permission.ACCESS_NETWORK_STATE"
@@ -91,11 +92,13 @@
           onnxruntime-android は起動時に ai.onnxruntime.TelemetryInitializer
           （ContentProvider）を登録し、端末情報を Microsoft へ送る HTTP クライアントを
           初期化する。完全オフラインを掲げる IME では不要なので、マージ後に取り除く。
-          推論そのもの（OrtEnvironment / OrtSession）はこの Provider に依存しない。
+          推論は Rust（`ort` クレート）が .so を直接ロードして行うため、この
+          Provider には依存しない（ManifestPermissionsTest が残留を検出する）。
         -->
         <provider
             android:name="ai.onnxruntime.TelemetryInitializer"
             android:authorities="${applicationId}.onnxruntime_telemetry_initializer"
+            tools:ignore="MissingClass"
             tools:node="remove" />
 
         <!--

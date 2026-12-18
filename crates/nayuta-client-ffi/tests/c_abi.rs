@@ -28,12 +28,22 @@ fn assets_dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("NAYUTA_ASSETS_DIR") {
         candidates.push(PathBuf::from(dir));
     }
-    for relative in ["assets", "../assets", "../../assets"] {
+    for relative in [
+        "assets",
+        "../assets",
+        "../../assets",
+        "android/app/src/main/assets",
+        "../../android/app/src/main/assets",
+    ] {
         candidates.push(PathBuf::from(relative));
     }
     candidates
         .into_iter()
-        .find(|dir| dir.join("dict/lexicon.ndict").is_file())
+        .find(|dir| {
+            ["nayuta_v2_p6.nv2b", "nayuta.nv2b"]
+                .iter()
+                .any(|name| dir.join("dict").join(name).is_file())
+        })
 }
 
 /// Everything a frontend can read from an update, copied out before freeing it.

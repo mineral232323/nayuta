@@ -3,29 +3,20 @@ package com.nayuta.ime
 import android.inputmethodservice.InputMethodService
 import android.os.Build
 import android.os.Handler
+import android.os.Looper
 import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.style.BackgroundColorSpan
 import android.text.style.UnderlineSpan
-import android.os.Looper
+import android.util.Log
 import android.view.KeyEvent
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.ExtractedTextRequest
-import android.view.inputmethod.InputConnection
 import android.widget.FrameLayout
 import android.widget.LinearLayout
-import com.nayuta.ime.converter.Converter
-import com.nayuta.ime.converter.Converters
-import com.nayuta.ime.converter.Segment
-import com.nayuta.ime.converter.dict.UserDictionary
-import com.nayuta.ime.converter.dict.buildPrefixContext
-import com.nayuta.ime.converter.dict.initialSegmentIndex
-import com.nayuta.ime.converter.dict.normalizeTailSegments
-import com.nayuta.ime.converter.dict.segmentIndexForSurfaceOffset
-import com.nayuta.ime.converter.english.EnglishWordPredictor
 import com.nayuta.ime.keyboard.AlphabetArrangement
 import com.nayuta.ime.keyboard.AlphabetInputController
 import com.nayuta.ime.keyboard.AlphabetSettingsSnapshot
@@ -35,49 +26,62 @@ import com.nayuta.ime.keyboard.EditorContext
 import com.nayuta.ime.keyboard.EditorPort
 import com.nayuta.ime.keyboard.FlickDirection
 import com.nayuta.ime.keyboard.FlickKeyboardView
+import com.nayuta.ime.keyboard.KanaMarks
 import com.nayuta.ime.keyboard.KeyboardColors
 import com.nayuta.ime.keyboard.KeyboardLayout
 import com.nayuta.ime.keyboard.KeyboardLayouts
 import com.nayuta.ime.keyboard.KeyboardMode
-import com.nayuta.ime.keyboard.KanaMarks
 import com.nayuta.ime.keyboard.ShiftState
+import com.nayuta.ime.rust.MiniJson
+import com.nayuta.ime.rust.NayutaRustBridge
+import com.nayuta.ime.rust.NayutaRustBridge.InputActions
+import com.nayuta.ime.rust.NayutaRustBridge.InputMode
+import com.nayuta.ime.rust.NayutaRustBridge.KanaTransform
+import com.nayuta.ime.rust.NayutaRustBridge.PreeditStyle
+import com.nayuta.ime.rust.NayutaRustBridge.SessionSnapshot
+import com.nayuta.ime.rust.NayutaRustBridge.SessionState
+import com.nayuta.ime.rust.NayutaRustBridge.UiUpdate
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 
-/** 変換中の状態。 */
-private enum class ComposingState {
-    /** 何も入力していない。 */
-    IDLE,
-
-    /** 読みを入力中。 */
-    COMPOSING,
-
-    /** 候補を表示中（変換キー / 空白キーで入る）。 */
-    CONVERTING,
-}
-
 /**
- * Nayuta の IME 本体。
+ * Nayuta の IME 本体。**入力の状態機械は持たない薄いアダプタ**。
  *
- * 入力ビューは「候補バー + 12 キーフリックキーボード」の 2 段。
- * 変換ロジックは [Converter] の向こう側だけにあり、このクラスは
- * 「読みを貯める → convert() に渡す → 候補を出す → 確定する」の状態遷移だけを持つ。
+ * `docs/rust-unification.md` Phase 4 で、かな直接入力・文節編集・ライブ変換・
+ * `゛゜小` の循環・タップ位置の文節逆引き・物理キーの写像は
+ * `crates/nayuta-session`（`libnayuta_android.so` の `nativeProcessActionJson`）へ移った。
+ * このクラスがやることは 3 つだけ:
  *
- * 状態遷移:
+ * 1. キーボード View のイベントを [InputActions] の JSON へ写して Rust へ流す
+ * 2. 戻ってきた [UiUpdate] を `InputConnection` / [CandidateView] / タイマーへ適用する
+ * 3. 英字直接入力（Shift / CapsLock / 自動大文字化 / 単語削除）を
+ *    [AlphabetInputController] に任せる
+ *
+ * ```text
+ * View イベント → InputAction JSON → 単一ワーカー → Rust Session → UiUpdate
+ *                                                              ↓（メインスレッド）
+ *                                        InputConnection / 候補バー / ライブ変換タイマー
  * ```
- * IDLE --かな入力--> COMPOSING --変換/空白--> CONVERTING --タップ/確定--> IDLE
- *   ^                    |                        |
- *   +------- 削除で空 -----+--- 削除で読みに戻る ----+
- * ```
- * 変換はメインスレッドを塞がないよう単一スレッドの executor で実行し、
- * 結果だけメインスレッドに戻す（将来の ONNX 推論を見越した作り）。
+ *
+ * 変換はメインスレッドを塞がないよう単一スレッドで実行し、戻り値の適用だけを
+ * [uiHandler] に戻す。適用は世代番号（[actionGeneration]）で順序を守るため、
+ * 古いライブ変換の結果が後から画面を巻き戻すことはない。
  */
 class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
 
-    private var converter: Converter? = null
-    private var convertExecutor: ExecutorService? = null
+    /** UiUpdate の適用先（メインスレッド）。 */
     private val uiHandler = Handler(Looper.getMainLooper())
+
+    /** Rust セッションへの入力と変換を直列に流す単一スレッド。 */
+    private var sessionExecutor: ExecutorService? = null
+
+    /** [sessionExecutor] の実スレッド（自分自身から同期呼び出ししたときのデッドロック回避用）。 */
+    @Volatile
+    private var sessionThread: Thread? = null
 
     private var keyboardView: FlickKeyboardView? = null
     private var candidateView: CandidateView? = null
@@ -94,67 +98,40 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
      */
     private lateinit var alphabetController: AlphabetInputController
 
-    /** 英単語予測。辞書の読み込みが重いので初回の英字入力まで遅延させる。 */
-    private var englishPredictor: EnglishWordPredictor? = null
+    /** Rust 側のセッション ID（[NayutaRustBridge.INVALID_HANDLE] は未作成）。 */
+    private var sessionId: Long = NayutaRustBridge.INVALID_HANDLE
 
-    /** 現在表示中の英語予測候補（[CandidateView] に出しているものと同じ並び）。 */
-    private var englishCandidates: List<String> = emptyList()
-
-    /** 未確定の読み（ひらがな）。 */
-    private val reading = StringBuilder()
-
-    /** 未確定の読みの中でのカーソル位置（0..reading.length）。 */
-    private var cursor = 0
-
-    private var candidates: List<String> = emptyList()
-
-    /**
-     * ライブ変換のプレビュー。読みは [reading] に貯めたまま、表示だけ変換結果にする。
-     * null のときは読み（かな）をそのまま表示する。
-     */
-    private var livePreview: String? = null
-
-    /** ライブ変換で得た文節一覧。テキスト欄の直接タップ訂正や「変換」の即時突入に使う。 */
-    private var liveSegments: List<Segment> = emptyList()
-    private var liveSegmentsReading: String = ""
-    private var liveSegmentsContext: String = ""
-
-    /** ライブ変換の setComposingText による末尾カーソル移動エコーを 1 回だけ無視するためのフラグ。 */
-    private var awaitingLiveSelectionEcho = false
-
-    /** 入力が止まってから変換を発火するまでの待ち時間。 */
-    private var liveJob: Runnable? = null
-
-    // ---- 単語ごとの変換モード ----
-    private var segMode = false
-    private var segReading = ""
-    private var segBaseContext = ""
-    private val segBounds = ArrayList<Int>()
-    private val segCands = ArrayList<List<String>>()
-    private val segSel = ArrayList<Int>()
-    private val segTouched = ArrayList<Boolean>()
-
-    /** 各語が「曖昧（接戦）」と判定されたか（ベータ機能用）。 */
-    private val segAmbiguous = ArrayList<Boolean>()
-
-    /** 各語の曖昧さスコア（大きいほど迷っている。`-Infinity` は自信あり）。 */
-    private val segAmbiguityScores = ArrayList<Float>()
-    private var segActive = 0
-    private var segGeneration = 0
-
-    /** 非同期で末尾を再変換している対象の開始文節インデックス（実行中でなければ -1）。 */
-    private var segResplitTailIndex = -1
-
-    /** 自前の setComposingText による末尾カーソル移動エコーを 1 回だけ無視するためのフラグ。 */
-    private var awaitingSegmentSelectionEcho = false
-
-    /** 直前に確定した語（訂正の対象）。 */
-    private var selectedIndex = 0
-    private var state: ComposingState = ComposingState.IDLE
+    /** 現在のキーボードモード。 */
     private var mode: KeyboardMode = KeyboardMode.KANA
 
-    /** 変換要求の世代番号。古い非同期結果を捨てるために使う。 */
-    private var convertGeneration = 0
+    /** 直近に適用した `/snapshot`（タップ判定とデバッグ表示に使う）。 */
+    private var lastSnapshot: SessionSnapshot = SessionSnapshot()
+
+    /** 直近に `InputConnection` へ書いた未確定テキスト（文脈から差し引くため）。 */
+    private var lastPreeditText: String = ""
+
+    /** 英語予測候補（[CandidateView] に出しているものと同じ並び）。 */
+    private var englishCandidates: List<String> = emptyList()
+
+    /**
+     * 入力の世代番号。アクションを流すたびに増える。
+     *
+     * ライブ変換の結果は「発火時点の世代」と現在値が一致するときだけ適用し、
+     * 古いプレビューで画面を巻き戻さない。
+     */
+    private var actionGeneration: Long = 0L
+
+    /** 最後に画面へ適用した世代（古い結果を捨てるための番兵）。 */
+    private var appliedGeneration: Long = 0L
+
+    /** ライブ変換タイマー。 */
+    private var liveJob: Runnable? = null
+
+    /** `setComposingText` によるカーソル移動エコーを 1 回だけ無視するフラグ。 */
+    private var awaitingSelectionEcho: Boolean = false
+
+    /** 候補バーに出しているページの先頭インデックス（タップ位置の補正に使う）。 */
+    private var candidatePageStart: Int = 0
 
     // ------------------------------------------------------------------
     // ライフサイクル
@@ -167,6 +144,10 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
      * 一方、フリックのヒントは描画時の文字サイズだけなので再描画で足りる。
      * ここで毎回作り直すと、インセット補正が付く前の一瞬ができたり、
      * 端末によっては下の余白が消えたりする（issue #2）。
+     *
+     * 変換エンジンの設定（ライブ変換の待ち時間・曖昧フォーカス等）は
+     * `NayutaSettings` が直接 `config.toml` を書き換えるので、ここでは
+     * 見た目の追従だけを行う。
      */
     private val prefListener =
         android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
@@ -175,17 +156,17 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
                     NayutaSettings.KEY_FLICK_HINT -> keyboardView?.invalidate()
                     NayutaSettings.KEY_VIBRATE,
                     NayutaSettings.KEY_LIVE_DELAY,
-                    NayutaSettings.KEY_ENGLISH,
                     NayutaSettings.KEY_SURFACE_RERANK,
                     NayutaSettings.KEY_AMBIGUOUS_FOCUS_BETA,
                     NayutaSettings.KEY_FLICK_SENSITIVITY,
-                    // 英字 UX のうち、ロジック参照だけで足りるものは再構築しない
                     NayutaSettings.KEY_AUTO_CAPITALIZE,
                     NayutaSettings.KEY_DOUBLE_SPACE_PERIOD,
                     NayutaSettings.KEY_SPACE_SWIPE_CURSOR,
                     NayutaSettings.KEY_DELETE_SWIPE_WORD,
-                    NayutaSettings.KEY_ENGLISH_PREDICTION,
                     NayutaSettings.KEY_AUTO_SWITCH_INPUT_TYPE -> Unit
+                    // 予測候補の中身が変わるので出し直す
+                    NayutaSettings.KEY_ENGLISH,
+                    NayutaSettings.KEY_ENGLISH_PREDICTION -> updateEnglishPredictions()
                     // 上部バーの中身だけが変わるのでキーボードは作り直さない
                     NayutaSettings.KEY_ALPHABET_TOOLBAR -> updateTopBar()
                     NayutaSettings.KEY_ALPHABET_LAYOUT -> refreshKeyboardLayout()
@@ -203,9 +184,11 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         // 入力内容を含むログを debug ビルドだけに出す（release では出さない）
         Logging.init(this)
         com.nayuta.ime.NayutaSettings.register(this, prefListener)
-        converter = Converters.get(this)
-        convertExecutor = Executors.newSingleThreadExecutor { runnable ->
-            Thread(runnable, "nayuta-convert")
+        sessionExecutor = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "nayuta-session").apply {
+                isDaemon = true
+                sessionThread = this
+            }
         }
         alphabetController = AlphabetInputController(inputConnectionPort())
         com.nayuta.ime.debug.DebugHooks.attachService(this)
@@ -252,17 +235,15 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         autoSwitchInputType = NayutaSettings.autoSwitchInputTypeEnabled,
     )
 
-    /** 英単語予測を初回利用時に読み込む（起動時間を増やさないための遅延生成）。 */
-    private fun getEnglishPredictor(): EnglishWordPredictor {
-        englishPredictor?.let { return it }
-        val loaded = EnglishWordPredictor.get(this)
-        englishPredictor = loaded
-        return loaded
-    }
-
     override fun onDestroy() {
-        convertExecutor?.shutdownNow()
-        convertExecutor = null
+        val session = sessionId
+        sessionId = NayutaRustBridge.INVALID_HANDLE
+        if (session != NayutaRustBridge.INVALID_HANDLE) {
+            runCatching { NayutaRustBridge.destroySession(session) }
+        }
+        sessionExecutor?.shutdownNow()
+        sessionExecutor = null
+        sessionThread = null
         uiHandler.removeCallbacksAndMessages(null)
         com.nayuta.ime.NayutaSettings.unregister(prefListener)
         com.nayuta.ime.debug.DebugHooks.detachService(this)
@@ -417,14 +398,19 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
-        resetComposing(finishComposing = true)
+        // 入力欄が変わったら、前の未確定は確定せずに捨てる
+        submitSessionReset()
         // 入力欄の種類（メール / URL / パスワード / 数値）からモードと自動大文字化を決める
         val ctx = EditorContext.from(info)
         mode = alphabetController.onStartInput(ctx, mode, currentAlphabetSettings())
+        // パスワード欄・シークレット欄は日本語入力を持ち込まない
+        // （未確定読みを残さず、周辺文脈もエンジンへ渡さない）
+        if (ctx.privateOrNoSuggestions) mode = KeyboardMode.ALPHABET
         alphabetToolbarView?.setFieldKind(ctx.fieldKind)
         // 入力欄が変わったので押下中・ダブルタップ履歴を持ち越さない
         keyboardView?.resetInputState()
         refreshKeyboardLayout()
+        syncInputMode()
         updateEnglishPredictions()
         // 表示のたびにインセットを取り直す（ウィンドウの高さが変わることがある）
         keyboardView?.rootView?.requestApplyInsets()
@@ -432,14 +418,25 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
 
     override fun onFinishInput() {
         super.onFinishInput()
-        resetComposing(finishComposing = true)
+        // フォーカスを外したら未確定は確定する（Rust 側の `focus_out`）
+        val session = sessionId
+        if (session != NayutaRustBridge.INVALID_HANDLE) {
+            val generation = ++actionGeneration
+            runOnWorker {
+                val update = NayutaRustBridge.focusOut(session)
+                val snapshot = NayutaRustBridge.sessionSnapshot(session)
+                uiHandler.post { applyResult(generation, listOf(update), snapshot) }
+            }
+        }
+        cancelLiveConvert()
+        currentInputConnection?.finishComposingText()
+        lastPreeditText = ""
     }
 
     /**
      * ユーザーがテキスト欄を直接タップしてカーソルを動かしたときの追従処理。
      *
-     * - 単語ごとの変換モード中: 未確定テキスト内のタップ位置から該当文節を逆引きして選択する
-     *   （アプリ側が未確定状態を保ってくれる入力欄でのベストエフォート対応）
+     * - ライブ変換 / 文節変換の最中: 未確定テキスト内のタップ位置から該当文節を選ぶ
      * - 英字直接入力モード中: 予測候補と自動大文字化を追従させる
      */
     override fun onUpdateSelection(
@@ -458,68 +455,95 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
             candidatesStart,
             candidatesEnd,
         )
-        if (segMode && segCands.isNotEmpty()) {
-            handleSegmentSelectionTap(
-                oldSelStart = oldSelStart,
-                oldSelEnd = oldSelEnd,
-                newSelStart = newSelStart,
-                newSelEnd = newSelEnd,
-                candidatesStart = candidatesStart,
-                candidatesEnd = candidatesEnd,
-            )
-            return
-        }
-        if (!mode.isDirectInput &&
-            state == ComposingState.COMPOSING &&
-            livePreview != null &&
-            liveSegments.isNotEmpty()
-        ) {
-            handleLiveSelectionTap(
-                oldSelStart = oldSelStart,
-                oldSelEnd = oldSelEnd,
-                newSelStart = newSelStart,
-                newSelEnd = newSelEnd,
-                candidatesStart = candidatesStart,
-                candidatesEnd = candidatesEnd,
-            )
-            return
-        }
-        if (!mode.isDirectInput || state != ComposingState.IDLE) return
-        if (oldSelStart == newSelStart && oldSelEnd == newSelEnd) return
-        if (::alphabetController.isInitialized) {
+        if (::alphabetController.isInitialized && mode.isDirectInput) {
+            if (oldSelStart == newSelStart && oldSelEnd == newSelEnd) return
             // ダブルスペース時刻などを壊さず、自動大文字化と予測候補だけを追従させる
             if (alphabetController.syncAutoCapitalize(currentAlphabetSettings())) {
                 refreshKeyboardLayout()
             }
             updateEnglishPredictions()
+            return
         }
+        val snapshot = lastSnapshot
+        if (!snapshot.isLiveConverted && !snapshot.isSegmentConverting) return
+        if (candidatesStart < 0 || candidatesEnd <= candidatesStart) return
+
+        val totalLength = candidatesEnd - candidatesStart
+        val relative = newSelStart - candidatesStart
+        if (awaitingSelectionEcho) {
+            awaitingSelectionEcho = false
+            // 自分の `setComposingText` が末尾へ置いたカーソルのエコーは無視する
+            if (newSelStart == newSelEnd && relative == totalLength) return
+        }
+        if (oldSelStart == newSelStart && oldSelEnd == newSelEnd) return
+        if (newSelStart !in candidatesStart..candidatesEnd) return
+        if (relative < 0) return
+        Logging.d("NayutaTap") { "selectSegment rel=$relative len=$totalLength" }
+        submitSessionAction(InputActions.selectSegmentAtSurfaceOffset(relative, true))
     }
 
     /** 横画面でも全画面抽出モードにはしない（キーボードのみ表示）。 */
     override fun onEvaluateFullscreenMode(): Boolean = false
 
+    /**
+     * 物理キーボード（Bluetooth / USB / 折りたたみ端末）のキーを Rust の
+     * `InputAction::Key` へ写す。
+     *
+     * セッションが握った（`handled == true`）ときだけ消費し、それ以外は
+     * アプリへそのまま渡す。Ctrl / Alt / Meta 付きのショートカットには触れない。
+     */
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
-        // 入力中に戻るキー: まず未確定入力を消す。空なら通常どおり閉じる。
-        if (keyCode == KeyEvent.KEYCODE_BACK && state != ComposingState.IDLE) {
-            resetComposing(finishComposing = true)
-            return true
+        if (event.isCtrlPressed || event.isAltPressed || event.isMetaPressed) {
+            return super.onKeyDown(keyCode, event)
         }
-        // 入力中の矢印キー: アプリ側に渡すと変換が確定してしまうため、
-        // キーボードの ◀▶ と同じカーソル処理に流す（#5）
-        if (state != ComposingState.IDLE) {
-            val direction = when (keyCode) {
-                KeyEvent.KEYCODE_DPAD_LEFT -> FlickDirection.LEFT
-                KeyEvent.KEYCODE_DPAD_RIGHT -> FlickDirection.RIGHT
-                KeyEvent.KEYCODE_DPAD_UP -> FlickDirection.UP
-                KeyEvent.KEYCODE_DPAD_DOWN -> FlickDirection.DOWN
-                else -> null
-            }
-            if (direction != null) {
-                onCursorMove(direction)
-                return true
-            }
+        // 戻るキー: 未確定があればまずそれを捨てる。空なら通常どおり閉じる。
+        if (keyCode == KeyEvent.KEYCODE_BACK) {
+            if (!lastSnapshot.isComposing) return super.onKeyDown(keyCode, event)
+            return processActionSync(InputActions.key("Escape"))?.handled == true
         }
-        return super.onKeyDown(keyCode, event)
+        val action = keyAction(event) ?: return super.onKeyDown(keyCode, event)
+        return processActionSync(action)?.handled == true
+    }
+
+    /** Android のキーイベントを `KeyEvent`（`KeyCode` + `Modifiers`）の JSON へ写す。 */
+    private fun keyAction(event: KeyEvent): String? {
+        val shift = event.isShiftPressed
+        val code = when (event.keyCode) {
+            KeyEvent.KEYCODE_SPACE -> "Space"
+            KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> "Enter"
+            KeyEvent.KEYCODE_DEL -> "Backspace"
+            KeyEvent.KEYCODE_FORWARD_DEL -> "Delete"
+            KeyEvent.KEYCODE_ESCAPE -> "Escape"
+            KeyEvent.KEYCODE_TAB -> "Tab"
+            KeyEvent.KEYCODE_DPAD_LEFT -> "Left"
+            KeyEvent.KEYCODE_DPAD_RIGHT -> "Right"
+            KeyEvent.KEYCODE_DPAD_UP -> "Up"
+            KeyEvent.KEYCODE_DPAD_DOWN -> "Down"
+            KeyEvent.KEYCODE_PAGE_UP -> "PageUp"
+            KeyEvent.KEYCODE_PAGE_DOWN -> "PageDown"
+            KeyEvent.KEYCODE_MOVE_HOME -> "Home"
+            KeyEvent.KEYCODE_MOVE_END -> "End"
+            KeyEvent.KEYCODE_F6 -> "F6"
+            KeyEvent.KEYCODE_F7 -> "F7"
+            KeyEvent.KEYCODE_F8 -> "F8"
+            KeyEvent.KEYCODE_F9 -> "F9"
+            KeyEvent.KEYCODE_F10 -> "F10"
+            KeyEvent.KEYCODE_MUHENKAN -> "Muhenkan"
+            KeyEvent.KEYCODE_HENKAN -> "Henkan"
+            KeyEvent.KEYCODE_KATAKANA_HIRAGANA -> "HiraganaKatakana"
+            KeyEvent.KEYCODE_EISU -> "Eisu"
+            else -> null
+        }
+        if (code != null) return InputActions.key(code, shift = shift)
+
+        val unicode = event.unicodeChar
+        if (unicode == 0) return null
+        val raw = unicode.toChar()
+        if (raw.isISOControl()) return null
+        // Shift + 英字は「大文字の指定」ではなく英字入力の合図なので、
+        // Desktop と同じく小文字 + `shift` で渡す（Rust 側の判定と揃える）。
+        val ch = if (shift && raw.isUpperCase()) raw.lowercaseChar() else raw
+        return InputActions.keyChar(ch, shift = shift)
     }
 
     // ------------------------------------------------------------------
@@ -532,24 +556,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
             commitDirectText(text)
             return
         }
-        if (segMode) commitSegments()
-        if (state == ComposingState.CONVERTING) commitCurrent()
-
-        when (text) {
-            KanaMarks.DAKUTEN -> applyMark(DAKUTEN_MAP, KanaMarks.DAKUTEN_CHAR)
-            KanaMarks.HANDAKUTEN -> applyMark(HANDAKUTEN_MAP, KanaMarks.HANDAKUTEN_CHAR)
-            else -> {
-                reading.insert(cursor, text)
-                cursor += text.length
-            }
-        }
-
-        candidates = emptyList()
-        selectedIndex = 0
-        clearLivePreview()
-        state = if (reading.isEmpty()) ComposingState.IDLE else ComposingState.COMPOSING
-        render()
-        scheduleLiveConversion()
+        submitSessionAction(InputActions.insertKana(text))
     }
 
     /**
@@ -568,285 +575,125 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
     /**
      * 直接入力モード（英字・記号・数字）での 1 文字入力。
      *
-     * 未確定の読みが残っていれば先に確定し、[text] をそのままコミットする。
-     * ライブ変換・候補表示は行わない。Shift・自動大文字化は
-     * [AlphabetInputController] が判断する。
+     * Shift・自動大文字化は [AlphabetInputController] が判断する。
      */
     private fun commitDirectText(text: String) {
-        if (segMode) commitSegments()
-        if (state != ComposingState.IDLE || reading.isNotEmpty()) commitCurrent()
         if (alphabetController.onDirectText(text, currentAlphabetSettings())) {
             refreshKeyboardLayout()
         }
         updateEnglishPredictions()
     }
 
-    /** 入力が 500ms 止まったら変換を走らせる（ライブ変換）。 */
-    private fun scheduleLiveConversion() {
-        cancelLiveConversion()
-        if (segMode) return
-        if (reading.isEmpty()) return
-        // 読みの途中にカーソルがあるときは、勝手に変換結果へ差し替えない
-        if (cursor != reading.length) return
-        val target = reading.toString()
-        val delay = NayutaSettings.liveDelayMs
-        if (delay <= 0) return
-        val job = Runnable { startLiveConversion(target) }
-        liveJob = job
-        uiHandler.postDelayed(job, delay.toLong())
-    }
-
-    private fun cancelLiveConversion() {
-        liveJob?.let { uiHandler.removeCallbacks(it) }
-        liveJob = null
-    }
-
     /**
-     * ライブ変換。読みは保持したまま、表示だけ変換結果に差し替える。
+     * ダブルタップ（例: 、 → 。）。
      *
-     * `engine.segments()` の結果を保持しておくことで、変換キーを押さなくても
-     * テキスト欄の文字を直接タップした瞬間に 0ms で文節訂正へ入れる。
+     * Rust の未確定読みのカーソル前が [removeLast] と一致するときだけ、
+     * `Backspace` を [removeLast] の長さぶん送ってから [insert] を入れ直す。
      */
-    private fun startLiveConversion(target: String) {
-        if (state != ComposingState.COMPOSING) return
-        if (reading.toString() != target) return
-        val engine = converter ?: return
-        val executor = convertExecutor ?: return
-        val generation = ++convertGeneration
-        val contextBefore = contextBeforeCursor()
-        val contextAfter = contextAfterCursor()
-
-        executor.execute {
-            val segs = try {
-                engine.segments(target, contextBefore, contextAfter)
-            } catch (e: Exception) {
-                // 例外そのものは常に残すが、入力中の読みは debug ビルドだけに出す
-                android.util.Log.e("NayutaIme", "live segments failed", e)
-                Logging.d("NayutaIme") { "live segments failed: $target" }
-                emptyList()
-            }
-            val preview = if (segs.isNotEmpty()) {
-                segs.joinToString("") { sg ->
-                    sg.candidates.firstOrNull() ?: target.substring(
-                        sg.start.coerceIn(0, target.length),
-                        sg.end.coerceIn(0, target.length),
-                    )
-                }.ifEmpty { target }
-            } else {
-                val fallback = try {
-                    engine.convert(target, contextBefore, contextAfter)
-                } catch (e: Exception) {
-                    android.util.Log.e("NayutaIme", "live convert failed", e)
-                    Logging.d("NayutaIme") { "live convert failed: $target" }
-                    emptyList()
-                }
-                fallback.firstOrNull() ?: target
-            }
-            uiHandler.post {
-                if (generation != convertGeneration) return@post
-                if (reading.toString() != target) return@post
-                if (state != ComposingState.COMPOSING) return@post
-                if (cursor != reading.length) return@post
-                livePreview = preview
-                liveSegments = segs
-                liveSegmentsReading = target
-                liveSegmentsContext = contextBefore
-                render(candidatesChanged = false)
-            }
-        }
-    }
-
-    private fun clearLivePreview() {
-        livePreview = null
-        liveSegments = emptyList()
-        liveSegmentsReading = ""
-        liveSegmentsContext = ""
-        awaitingLiveSelectionEcho = false
+    override fun onDoubleTapText(removeLast: String, insert: String) {
+        if (mode.isDirectInput) return
+        val len = removeLast.length
+        if (len == 0) return
+        val snapshot = lastSnapshot
+        if (snapshot.cursor < len || snapshot.cursor > snapshot.reading.length) return
+        val start = snapshot.cursor - len
+        if (snapshot.reading.substring(start, snapshot.cursor) != removeLast) return
+        val actions = ArrayList<String>(len + 1)
+        repeat(len) { actions.add(InputActions.backspace) }
+        actions.add(InputActions.insertKana(insert))
+        submitSessionActionChain(actions)
     }
 
     override fun onDelete() {
-        // 直接入力モード（英字・記号・数字）のアイドル状態では、自動大文字化を見直しながら 1 文字消す
-        if (mode.isDirectInput && state == ComposingState.IDLE) {
+        // 直接入力モード（英字・記号・数字）では、自動大文字化を見直しながら 1 文字消す
+        if (mode.isDirectInput) {
             if (alphabetController.onDirectDelete(currentAlphabetSettings())) {
                 refreshKeyboardLayout()
             }
             updateEnglishPredictions()
             return
         }
-        if (segMode) exitSegmentMode()
-        when (state) {
-            ComposingState.CONVERTING -> {
-                // 変換中に削除 → 読みの編集に戻る
-                candidates = emptyList()
-                selectedIndex = 0
-                clearLivePreview()
-                if (reading.isEmpty()) {
-                    endComposingWithEmpty()
-                    return
-                }
-                state = ComposingState.COMPOSING
-                render()
-                scheduleLiveConversion()
-            }
+        // 未確定があれば Rust が読み / 文節を削り、無ければハンドラで 1 文字消す
+        submitSessionAction(InputActions.backspace, onUnhandled = { deleteOneCharBeforeCursor() })
+    }
 
-            ComposingState.COMPOSING -> {
-                if (cursor > 0) {
-                    reading.deleteCharAt(cursor - 1)
-                    cursor--
-                }
-                clearLivePreview()
-                if (reading.isEmpty()) {
-                    endComposingWithEmpty()
-                    return
-                }
-                render()
-                scheduleLiveConversion()
-            }
-
-            ComposingState.IDLE -> deleteOneCharBeforeCursor()
+    /** `⌫` の左スワイプによる単語削除（英字のみ。かなは 1 文字削除へ委譲する）。 */
+    override fun onDeleteWord() {
+        if (mode.isDirectInput) {
+            val result = alphabetController.onDeleteWord(currentAlphabetSettings())
+            if (result.layoutChanged) refreshKeyboardLayout()
+            updateEnglishPredictions()
+            return
         }
+        submitSessionAction(InputActions.backspace, onUnhandled = { deleteOneCharBeforeCursor() })
     }
 
     override fun onConvert() {
-        if (segMode) {
-            cycleSegmentCandidate()
+        // 英字・記号では変換キーはスペースとして働く（未確定の読みは持ち込まない）
+        if (mode.isDirectInput) {
+            commitDirectSpace()
             return
         }
-        when (state) {
-            ComposingState.CONVERTING -> {
-                if (candidates.size > 1) {
-                    selectedIndex = (selectedIndex + 1) % candidates.size
-                    render(candidatesChanged = false)
-                }
-            }
-
-            ComposingState.COMPOSING -> startSegmentMode()
-            ComposingState.IDLE -> Unit
-        }
+        submitSessionAction(InputActions.convert)
     }
 
     override fun onSpace() {
         // 英字・記号では未確定の読みを確定してから半角スペースを直接入れる（数字には元々スペースキーが無い）
-        // （文節変換モードには入らない）。2 回目のスペースは「. 」になる。
         if (mode.isDirectInput) {
-            if (state != ComposingState.IDLE || reading.isNotEmpty()) commitCurrent()
-            if (alphabetController.onDirectSpace(currentAlphabetSettings())) {
-                refreshKeyboardLayout()
-            }
-            updateEnglishPredictions()
+            commitDirectSpace()
             return
         }
-        if (segMode) {
-            cycleSegmentCandidate()
-            return
-        }
-        when (state) {
-            ComposingState.CONVERTING -> {
-                commitCurrent()
-                insertText(spaceForMode())
-            }
-
-            // かな入力中は空白キー = 変換（単語ごとの変換モードに入る）
-            ComposingState.COMPOSING -> startSegmentMode()
-            ComposingState.IDLE -> insertText(spaceForMode())
-        }
+        // かな入力中は空白キー = 変換（文節ごとの変換へ入る）。Rust 側が同じ規則で扱う。
+        submitSessionAction(InputActions.convert)
     }
 
-    override fun onCursorMove(direction: FlickDirection) {
-        if (segMode) {
-            when (direction) {
-                FlickDirection.LEFT -> adjustSegmentBoundary(left = true)
-                FlickDirection.RIGHT -> adjustSegmentBoundary(left = false)
-                // 上下は語の移動。ベータ機能で自信のある語を飛ばしていても、
-                // 手で前後の語へ戻れる逃げ道を必ず残す。
-                FlickDirection.UP -> if (segActive > 0) {
-                    segActive--
-                    renderSegmentMode()
-                }
+    private fun commitDirectSpace() {
+        if (alphabetController.onDirectSpace(currentAlphabetSettings())) {
+            refreshKeyboardLayout()
+        }
+        updateEnglishPredictions()
+    }
 
-                FlickDirection.DOWN -> if (segActive < segCands.size - 1) {
-                    segActive++
-                    renderSegmentMode()
-                }
+    /**
+     * カーソル・文節伸縮。
+     *
+     * - 文節変換中: 左右は区切りの伸縮、上下は注目文節の移動
+     * - 読み入力 / ライブ変換中: 左右は読みの中のカーソル移動、上下は確定してアプリへ
+     * - それ以外: アプリへ矢印キーを送る
+     */
+    override fun onCursorMove(direction: FlickDirection) {
+        if (direction == FlickDirection.CENTER) return
+        if (mode.isDirectInput) {
+            sendCursorKey(direction)
+            return
+        }
+        val snapshot = lastSnapshot
+        if (snapshot.isSegmentConverting) {
+            when (direction) {
+                FlickDirection.LEFT -> submitSessionAction(InputActions.resizeSegment(-1))
+                FlickDirection.RIGHT -> submitSessionAction(InputActions.resizeSegment(1))
+                FlickDirection.UP -> submitSessionAction(InputActions.focusSegment(-1))
+                FlickDirection.DOWN -> submitSessionAction(InputActions.focusSegment(1))
+                FlickDirection.CENTER -> Unit
+            }
+            return
+        }
+        if (snapshot.isComposing) {
+            when (direction) {
+                FlickDirection.LEFT -> submitSessionAction(InputActions.moveComposingCursor(-1))
+                FlickDirection.RIGHT -> submitSessionAction(InputActions.moveComposingCursor(1))
+                // 読みを離れるので、かなのまま確定してからアプリ側のカーソルを動かす
+                FlickDirection.UP,
+                FlickDirection.DOWN -> submitSessionAction(
+                    InputActions.commit,
+                    onApplied = { sendCursorKey(direction) },
+                )
 
                 FlickDirection.CENTER -> Unit
             }
             return
         }
-        when (state) {
-            ComposingState.IDLE -> sendCursorKey(direction)
-
-            // 入力中: 左右は確定せず読みの中を移動、上下は読みを確定して移動（#5, #6）
-            // 端にいても矢印操作でライブ変換のプレビューは解除する
-            ComposingState.COMPOSING -> handleComposingMove(direction, forceRender = true)
-
-            ComposingState.CONVERTING -> {
-                // 候補を確定せず、読みの編集に戻してカーソルを動かす（#5）
-                candidates = emptyList()
-                selectedIndex = 0
-                clearLivePreview()
-                state = if (reading.isEmpty()) ComposingState.IDLE else ComposingState.COMPOSING
-                if (state == ComposingState.COMPOSING) {
-                    handleComposingMove(direction, forceRender = true)
-                } else {
-                    render()
-                    sendCursorKey(direction)
-                }
-            }
-        }
-    }
-
-    private fun handleComposingMove(direction: FlickDirection, forceRender: Boolean = false) {
-        when (direction) {
-            FlickDirection.LEFT,
-            FlickDirection.RIGHT -> moveComposingCursor(direction, forceRender)
-
-            FlickDirection.UP,
-            FlickDirection.DOWN -> commitReadingAndMove(direction)
-
-            FlickDirection.CENTER -> Unit
-        }
-    }
-
-    /**
-     * 上下移動は読みの行を離れるため、読みをそのまま（変換せずに）確定してから動かす。
-     * 左右のように読みの中へ留まることはできない。
-     */
-    private fun commitReadingAndMove(direction: FlickDirection) {
-        val ic = currentInputConnection ?: return
-        val raw = reading.toString()
-        if (raw.isNotEmpty()) ic.commitText(raw, 1)
-        resetComposing(finishComposing = false)
         sendCursorKey(direction)
-    }
-
-    /**
-     * 未確定の読みの中のカーソルを動かす。左右のみ。
-     * 端にいるときは何もしない（勝手に確定しない）。
-     */
-    private fun moveComposingCursor(direction: FlickDirection, forceRender: Boolean = false) {
-        val moved = when (direction) {
-            FlickDirection.LEFT -> if (cursor > 0) {
-                cursor--
-                true
-            } else {
-                false
-            }
-
-            FlickDirection.RIGHT -> if (cursor < reading.length) {
-                cursor++
-                true
-            } else {
-                false
-            }
-
-            else -> false
-        }
-        if (!moved && !forceRender) return
-        // 読みの途中ではライブ変換のプレビューを出さない
-        cancelLiveConversion()
-        clearLivePreview()
-        render()
     }
 
     /** 確定済みテキストのカーソルを上下左右に動かす。 */
@@ -866,23 +713,21 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
     /**
      * ✓ / Enter。
      *
-     * - 未確定（入力中・変換中・ライブ変換のプレビュー中）なら **確定だけ** 行う。
-     *   ここで改行まで入れてしまうと「変換したら改行された」ことになる。
-     * - 何も未確定でないときだけ Enter。単一行の入力欄（検索・送信など）は
-     *   エディタアクションを実行し、複数行なら改行する。
+     * - 日本語の未確定があれば **確定だけ** 行う（`InputAction::Commit`）。
+     *   Rust が `handled == false` を返したときだけ、通常の Enter として振る舞う。
+     * - 直接入力なら通常どおり Enter（単一行の入力欄はエディタアクション）。
      */
     override fun onEnter() {
-        if (segMode) {
-            commitSegments()
+        if (mode.isDirectInput) {
+            enterAction()
             return
         }
+        submitSessionAction(InputActions.commit, onUnhandled = { enterAction() })
+    }
+
+    /** アプリ側の Enter（エディタアクション or 改行）。 */
+    private fun enterAction() {
         val ic = currentInputConnection ?: return
-
-        if (state != ComposingState.IDLE) {
-            commitCurrent()
-            return
-        }
-
         val imeOptions = currentInputEditorInfo?.imeOptions ?: 0
         // 複数行の入力欄は IME_FLAG_NO_ENTER_ACTION が立っていて、
         // Enter は「送信」ではなく「改行」として扱う必要がある。
@@ -894,519 +739,149 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         ) {
             ic.performEditorAction(action)
             if (mode.isDirectInput) updateEnglishPredictions()
-        } else {
-            ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
-            ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER))
-            // 改行後は新しい行の文頭なので、英字の自動大文字化を評価し直す。
-            // sendKeyEvent はエディタ側で非同期に処理されるため、次フレームでも再評価する。
-            if (mode.isDirectInput) {
+            return
+        }
+        ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
+        ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER))
+        // 改行後は新しい行の文頭なので、英字の自動大文字化を評価し直す。
+        // sendKeyEvent はエディタ側で非同期に処理されるため、次フレームでも再評価する。
+        if (mode.isDirectInput) {
+            if (alphabetController.onAfterEnter(currentAlphabetSettings())) {
+                refreshKeyboardLayout()
+            }
+            updateEnglishPredictions()
+            uiHandler.post {
+                if (!mode.isDirectInput) return@post
                 if (alphabetController.onAfterEnter(currentAlphabetSettings())) {
                     refreshKeyboardLayout()
                 }
                 updateEnglishPredictions()
-                uiHandler.post {
-                    if (!mode.isDirectInput) return@post
-                    if (alphabetController.onAfterEnter(currentAlphabetSettings())) {
-                        refreshKeyboardLayout()
-                    }
-                    updateEnglishPredictions()
-                }
             }
         }
     }
 
-    // ------------------------------------------------------------------
-    // 単語ごとの変換モード
-    // ------------------------------------------------------------------
+    /** Shift 単押し（1 文字だけ大文字 → もう一度で解除）。 */
+    override fun onShift() {
+        alphabetController.onShiftTap()
+        refreshKeyboardLayout()
+    }
 
-    /** 保留中の読みを単語に区切り、編集対象を選択状態にする。 */
-    private fun startSegmentMode() {
-        val target = reading.toString()
-        Logging.d("NayutaSeg") { "start target=$target state=$state" }
-        if (target.isEmpty()) return
-        cancelLiveConversion()
+    /** Shift ダブルタップによる CapsLock の切り替え。 */
+    override fun onCapsLock() {
+        alphabetController.onCapsLockToggle()
+        refreshKeyboardLayout()
+    }
 
-        // ライブ変換で同じ読みの文節がすでに手元にあれば 0ms でそのまま入る
-        if (livePreview != null && liveSegments.isNotEmpty() && liveSegmentsReading == target) {
-            enterSegmentModeFromSegments(
-                target = target,
-                ctx = liveSegmentsContext,
-                segs = liveSegments,
-                focusIndex = null,
-            )
-            return
+    /** スペースバーの左右スワイプによるカーソル移動（負=左、正=右）。 */
+    override fun onSpaceSwipeCursor(steps: Int) {
+        if (!mode.isDirectInput) return
+        if (alphabetController.onSpaceSwipeCursor(steps, currentAlphabetSettings())) {
+            refreshKeyboardLayout()
         }
-
-        val engine = converter ?: return
-        val executor = convertExecutor ?: return
-        val gen = ++segGeneration
-        val ctx = contextBeforeCursor()
-        val rightCtx = contextAfterCursor()
-
-        executor.execute {
-            val segs = try {
-                engine.segments(target, ctx, rightCtx)
-            } catch (e: Exception) {
-                emptyList()
-            }
-            uiHandler.post {
-                if (gen != segGeneration) return@post
-                if (reading.toString() != target) return@post
-                enterSegmentModeFromSegments(
-                    target = target,
-                    ctx = ctx,
-                    segs = segs,
-                    focusIndex = null,
-                )
-            }
-        }
+        updateEnglishPredictions()
     }
 
     /**
-     * 取得済みの [segs] から単語ごとの変換モードへ入る共通処理。
+     * 記号 1 ページ目 ⇄ 2 ページ目の切替。
      *
-     * [focusIndex] が指定されていればその文節へ直接フォーカスし（テキスト欄タップ時）、
-     * `null` なら設定に応じた既定位置（先頭または最初の曖昧語）に置く。
+     * 記号ページ同士の往復では [AlphabetInputController.onUserModeChanged] を
+     * 呼ばない（呼ぶと Shift と「最後に選んだ英字/かな」が潰れるため）。
      */
-    private fun enterSegmentModeFromSegments(
-        target: String,
-        ctx: String,
-        segs: List<Segment>,
-        focusIndex: Int?,
-    ) {
-        segBounds.clear()
-        segBounds.add(0)
-        for (sg in segs) {
-            if (sg.start == segBounds.last() && sg.end > sg.start) segBounds.add(sg.end)
-        }
-        if (segBounds.last() != target.length) segBounds.add(target.length)
-        Logging.d("NayutaSeg") { "enter segs=${segs.size} bounds=$segBounds focus=$focusIndex" }
-        if (segBounds.size < 2) return
-
-        segReading = target
-        segBaseContext = ctx
-        segResplitTailIndex = -1
-        segCands.clear(); segSel.clear(); segTouched.clear()
-        segAmbiguous.clear(); segAmbiguityScores.clear()
-        for (i in 0 until segBounds.size - 1) {
-            // 変換器が返した候補をそのまま使う（0 番目 = ライブ変換の採用表記）。
-            // ここで candidatesOf() に上書きすると、押した瞬間に文が崩れる。
-            val sg = segs.getOrNull(i)
-                ?.takeIf { it.start == segBounds[i] && it.end == segBounds[i + 1] }
-            val fromSeg = sg?.candidates.orEmpty()
-            segCands.add(if (fromSeg.isNotEmpty()) fromSeg else candidatesOf(target, i))
-            segSel.add(0)
-            segTouched.add(false)
-            segAmbiguous.add(sg?.ambiguous == true)
-            segAmbiguityScores.add(sg?.ambiguityScore ?: Float.NEGATIVE_INFINITY)
-        }
-        segActive = focusIndex?.coerceIn(0, segCands.lastIndex) ?: initialSegmentIndex(
-            segAmbiguous,
-            segAmbiguityScores,
-            NayutaSettings.ambiguousFocusBetaEnabled,
-        )
-        segMode = true
-        clearLivePreview()
-        renderSegmentMode()
+    override fun onSymbolPage2Toggle() {
+        mode = if (mode == KeyboardMode.SYMBOL_2) KeyboardMode.SYMBOL else KeyboardMode.SYMBOL_2
+        refreshKeyboardLayout()
+        updateEnglishPredictions()
     }
 
-    private fun candidatesOf(target: String, i: Int): List<String> {
-        val part = target.substring(segBounds[i], segBounds[i + 1])
-        val c = converter?.candidatesFor(part).orEmpty()
-        return if (c.isEmpty()) listOf(part) else c
+    override fun onNumberToggle() {
+        mode = if (mode == KeyboardMode.NUMBER) KeyboardMode.KANA else KeyboardMode.NUMBER
+        applyUserMode()
     }
 
-    private fun currentSegmentSurface(i: Int): String {
-        if (i !in segCands.indices) return ""
-        return segCands[i].getOrNull(segSel[i])
-            ?: segReading.substring(segBounds[i], segBounds[i + 1])
+    /** 英字 → 数字・記号ページ。 */
+    override fun onSymbolToggle() {
+        mode = KeyboardMode.SYMBOL
+        applyUserMode()
     }
 
-    private fun currentSegmentSurfaces(): List<String> =
-        segCands.indices.map { currentSegmentSurface(it) }
+    /** 数字・記号ページ → 英字。 */
+    override fun onAlphabetToggle() {
+        mode = KeyboardMode.ALPHABET
+        applyUserMode()
+    }
 
-    /** 編集対象の文節を指定インデックスへ切り替える（テキスト欄タップ用）。 */
-    private fun focusSegment(index: Int) {
-        if (!segMode || segCands.isEmpty()) return
-        val target = index.coerceIn(0, segCands.size - 1)
-        if (target == segActive) return
-        segActive = target
-        renderSegmentMode()
+    override fun onKanaToggle() {
+        mode = KeyboardMode.KANA
+        applyUserMode()
+    }
+
+    override fun onModeToggle() {
+        mode = mode.toggled()
+        applyUserMode()
     }
 
     /**
-     * ライブ変換プレビュー表示中にテキスト欄を直接タップしたとき、
-     * 「変換」キーを押さずにタップした文節の訂正モードへ即座に入る。
+     * ユーザーが手動でモードを切り替えた後の共通処理。
+     *
+     * コントローラへ通知して Shift / 最後に選んだモードを整合させ、
+     * Rust セッションの入力モードも切り替える（未確定は Rust が確定する）。
      */
-    private fun handleLiveSelectionTap(
-        oldSelStart: Int,
-        oldSelEnd: Int,
-        newSelStart: Int,
-        newSelEnd: Int,
-        candidatesStart: Int,
-        candidatesEnd: Int,
-    ) {
-        val targetReading = reading.toString()
-        val preview = livePreview ?: return
-        if (liveSegments.isEmpty() || liveSegmentsReading != targetReading) return
-        if (candidatesStart < 0 || candidatesEnd <= candidatesStart) return
-
-        val rel = newSelStart - candidatesStart
-        android.util.Log.d(
-            "NayutaSeg",
-            "liveTap old=$oldSelStart..$oldSelEnd new=$newSelStart..$newSelEnd " +
-                "cand=$candidatesStart..$candidatesEnd rel=$rel echo=$awaitingLiveSelectionEcho",
-        )
-        if (awaitingLiveSelectionEcho && rel == preview.length && newSelStart == newSelEnd) {
-            awaitingLiveSelectionEcho = false
-            return
-        }
-        awaitingLiveSelectionEcho = false
-
-        if (oldSelStart == newSelStart && oldSelEnd == newSelEnd) return
-        if (newSelStart !in candidatesStart..candidatesEnd) return
-
-        val liveSurfaces = liveSegments.map { sg ->
-            sg.candidates.firstOrNull() ?: targetReading.substring(
-                sg.start.coerceIn(0, targetReading.length),
-                sg.end.coerceIn(0, targetReading.length),
-            )
-        }
-        val targetIdx = segmentIndexForSurfaceOffset(
-            surfaces = liveSurfaces,
-            offset = rel,
-            includeTrailingEnd = true,
-        ) ?: return
-        enterSegmentModeFromSegments(
-            target = targetReading,
-            ctx = liveSegmentsContext,
-            segs = liveSegments,
-            focusIndex = targetIdx,
-        )
+    private fun applyUserMode() {
+        alphabetController.onUserModeChanged(mode, currentAlphabetSettings())
+        refreshKeyboardLayout()
+        syncInputMode()
+        updateEnglishPredictions()
     }
+
+    // ------------------------------------------------------------------
+    // ゛゜小
+    // ------------------------------------------------------------------
+
+    override fun onTransformPrevious() =
+        transformKana(KanaTransform.CYCLE, InputActions.cycleKanaMark)
+
+    override fun onSmallPrevious() =
+        transformKana(KanaTransform.SMALL, InputActions.applySmall)
+
+    override fun onDakutenPrevious() =
+        transformKana(KanaTransform.DAKUTEN, InputActions.insertKana(KanaMarks.DAKUTEN))
+
+    override fun onHandakutenPrevious() =
+        transformKana(KanaTransform.HANDAKUTEN, InputActions.insertKana(KanaMarks.HANDAKUTEN))
 
     /**
-     * テキスト欄を直接タップしたときの選択変化から、未確定テキスト内の該当文節へ移動する。
+     * 「゛゜小」キーの共通処理。
+     *
+     * 未確定があればセッションへアクションを流し、`handled == false`（＝確定済み
+     * テキストしか無い）なら [InputConnection] の直前 1 文字を Rust の
+     * `nativeTransformKanaChar` で置き換える。これで確定済みの文字も連打で巡回する。
      */
-    private fun handleSegmentSelectionTap(
-        oldSelStart: Int,
-        oldSelEnd: Int,
-        newSelStart: Int,
-        newSelEnd: Int,
-        candidatesStart: Int,
-        candidatesEnd: Int,
-    ) {
-        if (candidatesStart < 0 || candidatesEnd <= candidatesStart) return
-        val surfaces = currentSegmentSurfaces()
-        val totalLen = surfaces.sumOf { it.length }
-        if (totalLen <= 0) return
-
-        val rel = newSelStart - candidatesStart
-        android.util.Log.d(
-            "NayutaSeg",
-            "segTap old=$oldSelStart..$oldSelEnd new=$newSelStart..$newSelEnd " +
-                "cand=$candidatesStart..$candidatesEnd rel=$rel echo=$awaitingSegmentSelectionEcho",
-        )
-        if (awaitingSegmentSelectionEcho && rel == totalLen && newSelStart == newSelEnd) {
-            awaitingSegmentSelectionEcho = false
+    private fun transformKana(kind: KanaTransform, action: String) {
+        if (mode.isDirectInput) {
+            transformCommittedChar(kind)
             return
         }
-        awaitingSegmentSelectionEcho = false
-
-        if (oldSelStart == newSelStart && oldSelEnd == newSelEnd) return
-        if (newSelStart !in candidatesStart..candidatesEnd) return
-
-        val target = segmentIndexForSurfaceOffset(
-            surfaces = surfaces,
-            offset = rel,
-            includeTrailingEnd = true,
-        ) ?: return
-        if (target != segActive) {
-            focusSegment(target)
+        if (!lastSnapshot.isComposing) {
+            transformCommittedChar(kind)
+            return
         }
+        submitSessionAction(action, onUnhandled = { transformCommittedChar(kind) })
     }
 
-    /** 選択中の語を青ハイライト＋下線、曖昧な他文節を薄いオレンジでハイライトして出力する。 */
-    private fun renderSegmentMode() {
+    /** 確定済みテキストの直前 1 文字を [kind] で置き換える。 */
+    private fun transformCommittedChar(kind: KanaTransform) {
         val ic = currentInputConnection ?: return
-        if (!segMode || segCands.isEmpty()) return
-        val sb = SpannableStringBuilder()
-        for (i in segCands.indices) {
-            val surface = currentSegmentSurface(i)
-            val ambiguous = segAmbiguous.getOrElse(i) { false }
-            val start = sb.length
-            sb.append(surface)
-            if (sb.length > start) {
-                when {
-                    i == segActive -> {
-                        sb.setSpan(
-                            BackgroundColorSpan(0x330B57D0),
-                            start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
-                        )
-                        sb.setSpan(UnderlineSpan(), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                    }
-
-                    ambiguous -> {
-                        sb.setSpan(
-                            BackgroundColorSpan(0x26D96500),
-                            start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
-                        )
-                    }
-                }
-            }
-        }
-        awaitingSegmentSelectionEcho = true
-        ic.setComposingText(sb, 1)
-        val cur = segCands[segActive]
-        candidateView?.submit(cur, segSel[segActive].coerceIn(0, cur.size - 1))
-        updateTopBar()
+        val before = ic.getTextBeforeCursor(1, 0)?.toString().orEmpty()
+        if (before.length != 1) return
+        val next = NayutaRustBridge.transformKanaChar(before, kind)
+        if (next.isEmpty() || next == before) return
+        ic.deleteSurroundingText(1, 0)
+        ic.commitText(next, 1)
     }
 
-    /**
-     * 選択中の語の長さ（区切り）を 1 文字単位で変える。
-     *
-     * 区切りを変えた直後は `i` と直後を即座に仮反映して体感を保ちつつ、
-     * バックグラウンドで `i + 1` 以降の残りの読みを文脈付きで再変換（末尾リスプリット）し、
-     * 後ろの文字が連鎖して崩れるのを防ぐ。
-     */
-    private fun adjustSegmentBoundary(left: Boolean) {
-        Logging.d("NayutaSeg") { "adjust left=$left segMode=$segMode active=$segActive" }
-        if (!segMode || segCands.isEmpty()) return
-        val i = segActive
-        if (left) {
-            if (segBounds[i + 1] - segBounds[i] > 1) {
-                segBounds[i + 1] -= 1
-                // 最後の語を縮めたときは、はみ出した分を新しい語として足す
-                if (i == segCands.size - 1 && segBounds[i + 1] < segReading.length) {
-                    segBounds.add(segReading.length)
-                    segCands.add(emptyList())
-                    segSel.add(0)
-                    segTouched.add(false)
-                    segAmbiguous.add(false)
-                    segAmbiguityScores.add(Float.NEGATIVE_INFINITY)
-                }
-                refreshSegment(i)
-                if (i + 1 < segCands.size) refreshSegment(i + 1)
-                segTouched[i] = true
-                renderSegmentMode()
-                resplitSuffixAfter(i)
-            } else if (i > 0) {
-                focusSegment(i - 1)
-            }
-        } else {
-            if (segBounds[i + 1] < segReading.length) {
-                segBounds[i + 1] += 1
-                // 飲み込まれた後続の空文節を先に詰める
-                while (i + 1 < segCands.size && segBounds[i + 2] <= segBounds[i + 1]) {
-                    removeSegmentAt(i + 1)
-                }
-                refreshSegment(i)
-                if (i + 1 < segCands.size) refreshSegment(i + 1)
-                segTouched[i] = true
-                renderSegmentMode()
-                resplitSuffixAfter(i)
-            } else if (i < segCands.size - 1) {
-                focusSegment(i + 1)
-            }
-        }
-    }
-
-    private fun removeSegmentAt(index: Int) {
-        if (index !in segCands.indices) return
-        segBounds.removeAt(index)
-        segCands.removeAt(index)
-        segSel.removeAt(index)
-        segTouched.removeAt(index)
-        segAmbiguous.removeAt(index)
-        segAmbiguityScores.removeAt(index)
-    }
-
-    /**
-     * [prefixIndex] までの文節を固定したまま、その後ろの読みを文脈付きで再変換する。
-     *
-     * 区切り調整を連打しても [segGeneration] で古い結果を捨てるため、
-     * 最後の区切り位置に対する結果だけが反映される。
-     */
-    private fun resplitSuffixAfter(prefixIndex: Int) {
-        if (!segMode || prefixIndex !in segCands.indices) return
-        val tailStart = segBounds.getOrNull(prefixIndex + 1) ?: return
-        val targetReading = segReading
-        if (tailStart >= targetReading.length) {
-            segGeneration++
-            segResplitTailIndex = -1
-            return
-        }
-        val engine = converter ?: return
-        val executor = convertExecutor ?: return
-        val gen = ++segGeneration
-        segResplitTailIndex = prefixIndex + 1
-
-        val suffixReading = targetReading.substring(tailStart)
-        val prefixSurfaces = (0..prefixIndex).map { currentSegmentSurface(it) }
-        val prefixContext = buildPrefixContext(
-            baseContext = segBaseContext,
-            prefixSurfaces = prefixSurfaces,
-            maxLength = CONTEXT_MAX_LENGTH,
-        )
-        val rightCtx = contextAfterCursor()
-
-        executor.execute {
-            val tailSegs = try {
-                engine.segments(suffixReading, prefixContext, rightCtx)
-            } catch (e: Exception) {
-                android.util.Log.e("NayutaSeg", "resplit suffix failed", e)
-                Logging.d("NayutaSeg") { "resplit suffix failed: $suffixReading" }
-                emptyList()
-            }
-            uiHandler.post {
-                if (gen != segGeneration) return@post
-                if (!segMode || segReading != targetReading) return@post
-                if (prefixIndex !in segCands.indices) return@post
-                if (segBounds.getOrNull(prefixIndex + 1) != tailStart) return@post
-
-                val entries = normalizeTailSegments(
-                    fullReading = targetReading,
-                    tailStart = tailStart,
-                    tailSegments = tailSegs,
-                    fallbackCandidates = { part ->
-                        val c = converter?.candidatesFor(part).orEmpty()
-                        if (c.isEmpty()) listOf(part) else c
-                    },
-                )
-                if (entries.isEmpty()) {
-                    segResplitTailIndex = -1
-                    return@post
-                }
-
-                val tailIndex = prefixIndex + 1
-                while (segCands.size > tailIndex) {
-                    segCands.removeAt(segCands.lastIndex)
-                    segSel.removeAt(segSel.lastIndex)
-                    segTouched.removeAt(segTouched.lastIndex)
-                    segAmbiguous.removeAt(segAmbiguous.lastIndex)
-                    segAmbiguityScores.removeAt(segAmbiguityScores.lastIndex)
-                }
-                while (segBounds.size > tailIndex + 1) {
-                    segBounds.removeAt(segBounds.lastIndex)
-                }
-                for (entry in entries) {
-                    segBounds.add(entry.end)
-                    segCands.add(entry.candidates)
-                    segSel.add(entry.selected)
-                    segTouched.add(entry.touched)
-                    segAmbiguous.add(entry.ambiguous)
-                    segAmbiguityScores.add(entry.ambiguityScore)
-                }
-                segResplitTailIndex = -1
-                segActive = segActive.coerceIn(0, segCands.lastIndex)
-                renderSegmentMode()
-            }
-        }
-    }
-
-    private fun cycleSegmentCandidate() {
-        if (segCands.isEmpty()) return
-        val cur = segCands[segActive]
-        if (cur.size > 1) {
-            if (segResplitTailIndex in 0..segActive) {
-                segGeneration++
-                segResplitTailIndex = -1
-            }
-            segSel[segActive] = (segSel[segActive] + 1) % cur.size
-            segTouched[segActive] = true
-            setSegmentAmbiguity(segActive, false, Float.NEGATIVE_INFINITY)
-        }
-        renderSegmentMode()
-    }
-
-    private fun refreshSegment(i: Int) {
-        if (i < 0 || i >= segCands.size) return
-        segCands[i] = candidatesOf(segReading, i)
-        segSel[i] = 0
-        // 区切りを手で変えた語は変換器の判定が当てはまらないので「自信あり」に戻す。
-        setSegmentAmbiguity(i, false, Float.NEGATIVE_INFINITY)
-    }
-
-    /** [segAmbiguous] / [segAmbiguityScores] を要素数に合わせて安全に更新する。 */
-    private fun setSegmentAmbiguity(i: Int, ambiguous: Boolean, score: Float) {
-        if (i < 0 || i >= segCands.size) return
-        while (segAmbiguous.size <= i) segAmbiguous.add(false)
-        while (segAmbiguityScores.size <= i) segAmbiguityScores.add(Float.NEGATIVE_INFINITY)
-        segAmbiguous[i] = ambiguous
-        segAmbiguityScores[i] = score
-    }
-
-    private fun commitSegments() {
-        val ic = currentInputConnection
-        // 変換開始前に控えた確定済み文脈をオンライン学習へ渡す
-        val ctx = segBaseContext
-        val snapshot = segCands.indices.map { i ->
-            Triple(
-                segReading.substring(segBounds[i], segBounds[i + 1]),
-                segCands[i],
-                segSel[i],
-            )
-        }
-        val out = buildString {
-            for (i in segCands.indices) append(segCands[i].getOrNull(segSel[i]) ?: "")
-        }
-        if (ic != null && out.isNotEmpty()) ic.commitText(out, 1)
-
-        // パスワード欄・シークレットモードでは一切学習しない。
-        //
-        // 英字側は privateOrNoSuggestions で止めているが、日本語はここを通るので
-        // 別に見る必要がある（パスワード欄でも「かな」キーで KANA モードに切り替えられる）。
-        val learnable = !alphabetController.editorContext.privateOrNoSuggestions
-
-        // 1) 辞書に無い未知語・独自表記を手で選んだ場合だけユーザー辞書に覚える
-        //    （システム辞書に既存の同音異義語は丸暗記せず、AI の文脈判定を残す）
-        //    設定で自動登録をオフにしているときは何もしない（#37）。
-        if (learnable && NayutaSettings.userDictAutoLearnEnabled) {
-            val ud = UserDictionary.get(applicationContext)
-            for (i in segCands.indices) {
-                if (!segTouched.getOrElse(i) { false }) continue
-                val r = segReading.substring(segBounds[i], segBounds[i + 1])
-                val s = segCands[i].getOrNull(segSel[i]) ?: continue
-                if (r.isNotEmpty() && s.isNotEmpty() && converter?.shouldAutoLearnUserWord(r, s) != false) {
-                    ud.add(r, s)
-                }
-            }
-        }
-
-        // 2) 薄い層のオンライン更新（設定で有効なときだけ LatticeConverter 側で反映）。
-        //    先行文節の確定表記を逐次コンテキストへ足しながら渡す。
-        val engine = converter
-        val executor = convertExecutor
-        if (learnable && engine != null && executor != null) {
-            executor.execute {
-                var runCtx = ctx
-                for ((r, cands, chosen) in snapshot) {
-                    try {
-                        engine.learn(runCtx, r, cands, chosen)
-                    } catch (e: Exception) {
-                        android.util.Log.e("NayutaOnline", "learn failed", e)
-                    }
-                    val chosenSurf = cands.getOrNull(chosen).orEmpty()
-                    if (chosenSurf.isNotEmpty()) {
-                        runCtx = (runCtx + chosenSurf).takeLast(CONTEXT_MAX_LENGTH)
-                    }
-                }
-            }
-        }
-
-        exitSegmentMode()
-        resetComposing(finishComposing = true)
-    }
-
-    private fun exitSegmentMode() {
-        segMode = false
-        segBaseContext = ""
-        segResplitTailIndex = -1
-        awaitingSegmentSelectionEcho = false
-        segCands.clear(); segBounds.clear(); segSel.clear(); segTouched.clear()
-        segAmbiguous.clear(); segAmbiguityScores.clear()
-        segActive = 0
-    }
+    // ------------------------------------------------------------------
+    // 表示（レイアウト・上部バー）
+    // ------------------------------------------------------------------
 
     /**
      * 現在のモードに応じたレイアウト。
@@ -1432,366 +907,6 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
     /** 現在のモード・Shift 状態でキーボードを作り直す。 */
     private fun refreshKeyboardLayout() {
         keyboardView?.setLayout(layoutFor(mode))
-    }
-
-    /**
-     * ダブルタップ（例: 、 → 。）。
-     * 1 回目のタップは読みのカーソル直前に入っているので、直前が [removeLast] なら
-     * それを取り消して [insert] を入れ直す。
-     */
-    override fun onDoubleTapText(removeLast: String, insert: String) {
-        val len = removeLast.length
-        if (len == 0 || cursor < len || cursor > reading.length) return
-        val start = cursor - len
-        if (reading.substring(start, cursor) != removeLast) return
-        reading.delete(start, cursor)
-        cursor = start
-        onText(insert)
-    }
-
-    /** Shift 単押し（1 文字だけ大文字 → もう一度で解除）。 */
-    override fun onShift() {
-        alphabetController.onShiftTap()
-        refreshKeyboardLayout()
-    }
-
-    /** Shift ダブルタップによる CapsLock の切り替え。 */
-    override fun onCapsLock() {
-        alphabetController.onCapsLockToggle()
-        refreshKeyboardLayout()
-    }
-
-    /** スペースバーの左右スワイプによるカーソル移動（負=左、正=右）。 */
-    override fun onSpaceSwipeCursor(steps: Int) {
-        if (!mode.isDirectInput) return
-        if (alphabetController.onSpaceSwipeCursor(steps, currentAlphabetSettings())) {
-            refreshKeyboardLayout()
-        }
-        updateEnglishPredictions()
-    }
-
-    /** `⌫` の左スワイプによる単語削除。 */
-    override fun onDeleteWord() {
-        if (!mode.isDirectInput) return
-        val result = alphabetController.onDeleteWord(currentAlphabetSettings())
-        if (result.layoutChanged) refreshKeyboardLayout()
-        updateEnglishPredictions()
-    }
-
-    /**
-     * 記号 1 ページ目 ⇄ 2 ページ目の切替。
-     *
-     * 記号ページ同士の往復では [AlphabetInputController.onUserModeChanged] を
-     * 呼ばない（呼ぶと Shift と「最後に選んだ英字/かな」が潰れるため）。
-     */
-    override fun onSymbolPage2Toggle() {
-        mode = if (mode == KeyboardMode.SYMBOL_2) KeyboardMode.SYMBOL else KeyboardMode.SYMBOL_2
-        refreshKeyboardLayout()
-        updateEnglishPredictions()
-    }
-
-    private fun toast(message: String) {
-        android.widget.Toast.makeText(this, message, android.widget.Toast.LENGTH_SHORT).show()
-    }
-
-    override fun onNumberToggle() {
-        if (state != ComposingState.IDLE) commitCurrent()
-        mode = if (mode == KeyboardMode.NUMBER) KeyboardMode.KANA else KeyboardMode.NUMBER
-        applyUserMode()
-    }
-
-    /** 英字 → 数字・記号ページ。 */
-    override fun onSymbolToggle() {
-        if (state != ComposingState.IDLE) commitCurrent()
-        mode = KeyboardMode.SYMBOL
-        applyUserMode()
-    }
-
-    /** 数字・記号ページ → 英字。 */
-    override fun onAlphabetToggle() {
-        if (state != ComposingState.IDLE) commitCurrent()
-        mode = KeyboardMode.ALPHABET
-        applyUserMode()
-    }
-
-    override fun onKanaToggle() {
-        if (state != ComposingState.IDLE) commitCurrent()
-        mode = KeyboardMode.KANA
-        applyUserMode()
-    }
-
-    override fun onModeToggle() {
-        if (state != ComposingState.IDLE) commitCurrent()
-        mode = mode.toggled()
-        applyUserMode()
-    }
-
-    /**
-     * ユーザーが手動でモードを切り替えた後の共通処理。
-     *
-     * コントローラへ通知して Shift / 最後に選んだモードを整合させ、レイアウトと
-     * 予測候補を作り直す。
-     */
-    private fun applyUserMode() {
-        alphabetController.onUserModeChanged(mode, currentAlphabetSettings())
-        refreshKeyboardLayout()
-        updateEnglishPredictions()
-    }
-
-    // ------------------------------------------------------------------
-    // 変換
-    // ------------------------------------------------------------------
-
-    /**
-     * 変換を開始する。実エンジン（単語ラティス + BERT）は重いので
-     * 別スレッドに投げ、戻ってきたら世代番号で古い結果を捨てる。
-     */
-    private fun startConversion() {
-        cancelLiveConversion()
-        clearLivePreview()
-        val target = reading.toString()
-        if (target.isEmpty()) return
-
-        val executor = convertExecutor ?: return
-        val engine = converter ?: return
-        val generation = ++convertGeneration
-        val contextBefore = contextBeforeCursor()
-        val contextAfter = contextAfterCursor()
-
-        executor.execute {
-            val result = try {
-                engine.convert(target, contextBefore, contextAfter)
-            } catch (e: Exception) {
-                android.util.Log.e("NayutaIme", "convert() failed", e)
-                Logging.d("NayutaIme") { "convert() failed: $target" }
-                emptyList()
-            }
-            uiHandler.post {
-                if (generation != convertGeneration) return@post
-                if (reading.toString() != target) return@post
-                candidates = if (result.isEmpty()) listOf(target) else result
-                selectedIndex = 0
-                state = ComposingState.CONVERTING
-                render()
-            }
-        }
-    }
-
-    private fun selectCandidate(index: Int) {
-        // 英字・記号: 予測候補のタップは、入力中の単語の置換＋学習
-        if (mode.isDirectInput && englishCandidates.isNotEmpty()) {
-            val chosen = englishCandidates.getOrNull(index) ?: return
-            alphabetController.replaceCurrentWord(
-                replacement = chosen,
-                appendSpace = true,
-                settings = currentAlphabetSettings(),
-            )
-            if (!alphabetController.editorContext.privateOrNoSuggestions) {
-                getEnglishPredictor().recordAccepted(chosen)
-            }
-            refreshKeyboardLayout()
-            updateEnglishPredictions()
-            return
-        }
-        // 単語モード: 候補をタップしたらその語の表記だけ差し替え、勝手に全文確定はしない
-        if (segMode) {
-            if (segCands.isEmpty()) return
-            val cur = segCands[segActive]
-            if (cur.isEmpty()) return
-            if (segResplitTailIndex in 0..segActive) {
-                segGeneration++
-                segResplitTailIndex = -1
-            }
-            segSel[segActive] = index.coerceIn(0, cur.size - 1)
-            segTouched[segActive] = true
-            setSegmentAmbiguity(segActive, false, Float.NEGATIVE_INFINITY)
-            renderSegmentMode()
-            return
-        }
-        if (state != ComposingState.CONVERTING) return
-        if (candidates.isEmpty()) return
-        selectedIndex = index.coerceIn(0, candidates.size - 1)
-        commitCurrent()
-    }
-
-    /** 選択中の候補（未変換なら読み）を確定する。 */
-    private fun commitCurrent() {
-        if (segMode) {
-            commitSegments()
-            return
-        }
-        val ic = currentInputConnection
-        val text = candidates.getOrNull(selectedIndex) ?: livePreview ?: reading.toString()
-        if (ic != null && text.isNotEmpty()) {
-            ic.commitText(text, 1)
-            if (reading.isNotEmpty()) {
-            }
-        }
-        resetComposing(finishComposing = ic == null)
-    }
-
-    /** 変換対象より前の文脈。COMPSING の読みは文脈から除く。 */
-    private fun contextBeforeCursor(maxLength: Int = CONTEXT_MAX_LENGTH): String {
-        val ic = currentInputConnection ?: return ""
-        val readingText = livePreview ?: reading.toString()
-        val before = ic.getTextBeforeCursor(maxLength + readingText.length, 0)?.toString() ?: return ""
-        return if (readingText.isNotEmpty() && before.endsWith(readingText)) {
-            before.dropLast(readingText.length).takeLast(maxLength)
-        } else {
-            before.takeLast(maxLength)
-        }
-    }
-
-    /** カーソル直後の確定済み右文脈（改行まで・機密入力欄では空文字）。 */
-    private fun contextAfterCursor(maxLength: Int = RIGHT_CONTEXT_MAX_LENGTH): String {
-        if (alphabetController.editorContext.privateOrNoSuggestions) return ""
-        val ic = currentInputConnection ?: return ""
-        val after = ic.getTextAfterCursor(maxLength, 0)?.toString() ?: return ""
-        return after.substringBefore('\n').substringBefore('\r').take(maxLength)
-    }
-
-    // ------------------------------------------------------------------
-    // 表示
-    // ------------------------------------------------------------------
-
-    private fun render(candidatesChanged: Boolean = true) {
-        if (segMode) {
-            renderSegmentMode()
-            return
-        }
-        val ic = currentInputConnection
-        when (state) {
-            ComposingState.IDLE -> {
-                ic?.finishComposingText()
-                if (candidatesChanged) candidateView?.clear()
-            }
-
-            ComposingState.COMPOSING -> {
-                val text = livePreview ?: reading.toString()
-                if (livePreview != null) awaitingLiveSelectionEcho = true
-                ic?.setComposingText(text, 1)
-                // 読みの途中にカーソルがあるときは、その位置に戻す
-                if (livePreview == null) placeComposingCursor(ic, text.length, cursor)
-                if (candidatesChanged) candidateView?.clear()
-            }
-
-            ComposingState.CONVERTING -> {
-                val shown = candidates.getOrNull(selectedIndex) ?: reading.toString()
-                ic?.setComposingText(shown, 1)
-                if (candidatesChanged) {
-                    candidateView?.submit(candidates, selectedIndex)
-                } else {
-                    candidateView?.updateSelection(selectedIndex)
-                }
-            }
-        }
-        updateTopBar()
-    }
-
-    /**
-     * `setComposingText(text, 1)` はカーソルを末尾に置くので、読みの途中に
-     * カーソルがある場合だけ、その位置へ戻す。
-     */
-    private fun placeComposingCursor(ic: InputConnection?, textLength: Int, pos: Int) {
-        if (ic == null || pos == textLength) return
-        val et = ic.getExtractedText(ExtractedTextRequest(), 0) ?: return
-        val end = et.startOffset + et.selectionStart
-        val start = end - textLength
-        if (start < 0) return
-        val absolute = (start + pos).coerceIn(start, start + textLength)
-        ic.setSelection(absolute, absolute)
-        Logging.d("NayutaCursor") { "len=$textLength pos=$pos start=$start abs=$absolute" }
-    }
-
-    /**
-     * 未確定テキストをエディタから取り除く（確定させずに消す）。
-     *
-     * `finishComposingText()` だけでは未確定だった文字が「確定」として残るため、
-     * 空の未確定テキストを書いてから終了する。1 文字だけ入力して ⌫ を押すと
-     * 「確定 → もう一度押して削除」の 2 段階になっていた不具合（issue #28）の修正。
-     */
-    private fun clearComposingText() {
-        val ic = currentInputConnection ?: return
-        ic.setComposingText("", 1)
-        ic.finishComposingText()
-    }
-
-    /**
-     * 読みが空になったときの後始末。状態を IDLE に戻し、エディタ側にも
-     * 未確定文字を残さない（[clearComposingText]）。
-     */
-    private fun endComposingWithEmpty() {
-        cursor = 0
-        candidates = emptyList()
-        selectedIndex = 0
-        state = ComposingState.IDLE
-        cancelLiveConversion()
-        clearComposingText()
-        candidateView?.clear()
-        updateTopBar()
-    }
-
-    private fun resetComposing(finishComposing: Boolean) {
-        convertGeneration++
-        segGeneration++
-        exitSegmentMode()
-        cancelLiveConversion()
-        clearLivePreview()
-        reading.setLength(0)
-        cursor = 0
-        candidates = emptyList()
-        selectedIndex = 0
-        state = ComposingState.IDLE
-        candidateView?.clear()
-        if (finishComposing) {
-            currentInputConnection?.finishComposingText()
-        }
-        updateTopBar()
-    }
-
-    // ------------------------------------------------------------------
-    // 英単語予測と上部バー
-    // ------------------------------------------------------------------
-
-    /**
-     * 英語予測候補を作り直す。
-     *
-     * - かな/数字モード・予測オフ・パスワード等の欄では候補を出さない
-     * - カーソル直前に入力中の英単語があれば、その予測・簡易スペル補完を最大 5 件出す
-     *
-     * 候補が出せないときはクイック記号ツールバー（設定でオンなら）に切り替わる。
-     */
-    private fun updateEnglishPredictions() {
-        // かな/数字モードでは日本語の候補を消さない（英字用の候補だけ片付ける）。
-        // 数字テンキーは数字を英単語として補完しないので、予測は作らない（#35）。
-        if (!mode.isDirectInput || mode == KeyboardMode.NUMBER) {
-            if (englishCandidates.isNotEmpty()) {
-                englishCandidates = emptyList()
-                candidateView?.clear()
-            }
-            updateTopBar()
-            return
-        }
-        if (!NayutaSettings.englishPredictionEnabled ||
-            alphabetController.editorContext.privateOrNoSuggestions
-        ) {
-            englishCandidates = emptyList()
-            candidateView?.clear()
-            updateTopBar()
-            return
-        }
-        val word = alphabetController.currentWordBeforeCursor()
-        if (word == null) {
-            englishCandidates = emptyList()
-            candidateView?.clear()
-            updateTopBar()
-            return
-        }
-        val suggestions = getEnglishPredictor().suggest(word, limit = 5)
-        englishCandidates = suggestions
-        // 選択ハイライトは出さない（予測候補は変換候補ではないので -1）
-        candidateView?.submit(suggestions, -1)
-        updateTopBar()
     }
 
     /**
@@ -1839,131 +954,469 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
     }
 
     /** 候補バーに今まさに出ている候補があるか（[CandidateView] に問い合わせる代わりの判定）。 */
-    private fun candidateBarHasItems(): Boolean = if (segMode) {
-        segCands.getOrNull(segActive)?.isNotEmpty() == true
+    private fun candidateBarHasItems(): Boolean = if (mode.isDirectInput) {
+        englishCandidates.isNotEmpty()
     } else {
-        state == ComposingState.CONVERTING && candidates.isNotEmpty()
+        val snapshot = lastSnapshot
+        (snapshot.isSegmentConverting || snapshot.isLiveConverted) &&
+            snapshot.focusedCandidates.isNotEmpty()
+    }
+
+    // ------------------------------------------------------------------
+    // 英単語予測
+    // ------------------------------------------------------------------
+
+    /**
+     * 英語予測候補を作り直す（Rust の `InputAction::SuggestEnglish`）。
+     *
+     * - かな/数字モード・予測オフ・パスワード等の欄では候補を出さない
+     * - カーソル直前に入力中の英単語があれば、その予測・簡易スペル補完を最大 5 件出す
+     */
+    private fun updateEnglishPredictions() {
+        if (!mode.isDirectInput || mode == KeyboardMode.NUMBER) {
+            clearEnglishPredictions()
+            return
+        }
+        if (!NayutaSettings.englishPredictionEnabled || isSensitiveField()) {
+            clearEnglishPredictions()
+            return
+        }
+        val word = alphabetController.currentWordBeforeCursor()
+        if (word == null) {
+            clearEnglishPredictions()
+            return
+        }
+        val session = ensureSession()
+        if (session == NayutaRustBridge.INVALID_HANDLE) {
+            clearEnglishPredictions()
+            return
+        }
+        val action = InputActions.suggestEnglish(word, ENGLISH_CANDIDATE_LIMIT)
+        runOnWorker {
+            val update = NayutaRustBridge.processAction(session, action)
+            val items = update.candidates?.surfaces.orEmpty()
+            uiHandler.post {
+                englishCandidates = items
+                candidatePageStart = 0
+                if (items.isEmpty()) candidateView?.clear() else candidateView?.submit(items, -1)
+                updateTopBar()
+            }
+        }
+    }
+
+    private fun clearEnglishPredictions() {
+        if (englishCandidates.isEmpty()) {
+            updateTopBar()
+            return
+        }
+        englishCandidates = emptyList()
+        candidateView?.clear()
+        updateTopBar()
+    }
+
+    // ------------------------------------------------------------------
+    // 候補の選択
+    // ------------------------------------------------------------------
+
+    private fun selectCandidate(index: Int) {
+        // 英字・記号: 予測候補のタップは、入力中の単語の置換＋学習
+        if (mode.isDirectInput) {
+            val chosen = englishCandidates.getOrNull(index) ?: return
+            alphabetController.replaceCurrentWord(
+                replacement = chosen,
+                appendSpace = true,
+                settings = currentAlphabetSettings(),
+            )
+            if (!isSensitiveField()) {
+                submitSessionAction(InputActions.recordAcceptedEnglish(chosen))
+            }
+            refreshKeyboardLayout()
+            updateEnglishPredictions()
+            return
+        }
+        // 日本語: Rust が注目文節の表記を差し替える（勝手に全文確定はしない）
+        submitSessionAction(InputActions.replaceSegmentCandidate(candidatePageStart + index))
+    }
+
+    // ------------------------------------------------------------------
+    // Rust セッションの駆動
+    // ------------------------------------------------------------------
+
+    /** セッションを必要なら作り、ID を返す（作れなければ [NayutaRustBridge.INVALID_HANDLE]）。 */
+    private fun ensureSession(): Long {
+        sessionId.takeIf { it != NayutaRustBridge.INVALID_HANDLE }?.let { return it }
+        val handle = NayutaRustBridge.initialize(this)
+        if (handle == NayutaRustBridge.INVALID_HANDLE) return NayutaRustBridge.INVALID_HANDLE
+        val created = NayutaRustBridge.createSession(handle)
+        sessionId = created
+        return created
+    }
+
+    /** 入力モード（かな / 英数）を Rust セッションへ反映する。 */
+    private fun syncInputMode() {
+        val session = ensureSession()
+        if (session == NayutaRustBridge.INVALID_HANDLE) return
+        val target = if (mode.isDirectInput) InputMode.ALPHANUMERIC else InputMode.HIRAGANA
+        val generation = ++actionGeneration
+        runOnWorker {
+            val update = NayutaRustBridge.setInputMode(session, target)
+            val snapshot = NayutaRustBridge.sessionSnapshot(session)
+            uiHandler.post { applyResult(generation, listOf(update), snapshot) }
+        }
+    }
+
+    /** ワーカーへ 1 タスクを積む（例外は握りつぶして IME を落とさない）。 */
+    private fun runOnWorker(block: () -> Unit) {
+        val executor = sessionExecutor ?: return
+        executor.execute {
+            try {
+                block()
+            } catch (e: Exception) {
+                Log.e("NayutaIme", "session task failed", e)
+                Logging.d("NayutaIme") { "session task failed: ${e.message}" }
+            }
+        }
+    }
+
+    /** 論理アクションを 1 つ流し、結果をメインスレッドで適用する。 */
+    private fun submitSessionAction(
+        action: String,
+        live: Boolean = false,
+        onApplied: ((UiUpdate) -> Unit)? = null,
+        onUnhandled: ((UiUpdate) -> Unit)? = null,
+    ) {
+        submitSessionActionChain(listOf(action), live, onApplied, onUnhandled)
+    }
+
+    /**
+     * 論理アクションをまとめて流す（ダブルタップの `Backspace` × n + 挿入など）。
+     *
+     * 1 つのワーカータスクで順に実行するので、途中に別の入力が割り込まない。
+     */
+    private fun submitSessionActionChain(
+        actions: List<String>,
+        live: Boolean = false,
+        onApplied: ((UiUpdate) -> Unit)? = null,
+        onUnhandled: ((UiUpdate) -> Unit)? = null,
+    ) {
+        if (actions.isEmpty()) return
+        val session = ensureSession()
+        if (session == NayutaRustBridge.INVALID_HANDLE) return
+        val generation = ++actionGeneration
+        // 周辺文脈はメインスレッドでしか読めないので、積む前に控える
+        val left = leftContext()
+        val right = rightContext()
+        runOnWorker {
+            val updates = actions.map { NayutaRustBridge.processAction(session, it, left, right) }
+            val snapshot = NayutaRustBridge.sessionSnapshot(session)
+            uiHandler.post {
+                // ライブ変換の結果は、より新しい入力が積まれていたら捨てる
+                if (live && generation != actionGeneration) return@post
+                applyResult(generation, updates, snapshot, false, onApplied, onUnhandled)
+            }
+        }
+    }
+
+    /** セッションを初期状態へ戻す（未確定は破棄する）。 */
+    private fun submitSessionReset(eraseComposing: Boolean = false) {
+        val session = sessionId
+        if (session == NayutaRustBridge.INVALID_HANDLE) return
+        val generation = ++actionGeneration
+        cancelLiveConvert()
+        runOnWorker {
+            val update = NayutaRustBridge.resetSession(session)
+            val snapshot = NayutaRustBridge.sessionSnapshot(session)
+            uiHandler.post {
+                applyResult(generation, listOf(update), snapshot, eraseComposing)
+            }
+        }
+    }
+
+    /** ワーカーのキューを待ってアクションを実行し、その結果を返す（物理キー用）。 */
+    private fun processActionSync(action: String): UiUpdate? {
+        val session = ensureSession()
+        if (session == NayutaRustBridge.INVALID_HANDLE) return null
+        if (Thread.currentThread() === sessionThread) {
+            // ワーカー自身から呼ばれたら積まずに実行する（デッドロック回避）
+            return NayutaRustBridge.processAction(session, action, leftContext(), rightContext())
+        }
+        val executor = sessionExecutor ?: return null
+        val generation = ++actionGeneration
+        val left = leftContext()
+        val right = rightContext()
+        val updateRef = AtomicReference<UiUpdate?>(null)
+        val snapshotRef = AtomicReference<SessionSnapshot?>(null)
+        val latch = CountDownLatch(1)
+        executor.execute {
+            try {
+                updateRef.set(NayutaRustBridge.processAction(session, action, left, right))
+                snapshotRef.set(NayutaRustBridge.sessionSnapshot(session))
+            } finally {
+                latch.countDown()
+            }
+        }
+        if (!latch.await(WORKER_TIMEOUT_MS, TimeUnit.MILLISECONDS)) return null
+        val update = updateRef.get() ?: return null
+        applyResult(generation, listOf(update), snapshotRef.get() ?: lastSnapshot)
+        return update
+    }
+
+    /** セッションのスナップショットを同期的に読む（タップ判定・デバッグ用）。 */
+    private fun sessionSnapshotSync(): SessionSnapshot {
+        val session = sessionId
+        if (session == NayutaRustBridge.INVALID_HANDLE) return lastSnapshot
+        if (Thread.currentThread() === sessionThread) {
+            return NayutaRustBridge.sessionSnapshot(session)
+        }
+        val executor = sessionExecutor ?: return lastSnapshot
+        val ref = AtomicReference<SessionSnapshot?>(null)
+        val latch = CountDownLatch(1)
+        executor.execute {
+            try {
+                ref.set(NayutaRustBridge.sessionSnapshot(session))
+            } finally {
+                latch.countDown()
+            }
+        }
+        if (!latch.await(WORKER_TIMEOUT_MS, TimeUnit.MILLISECONDS)) return lastSnapshot
+        return ref.get() ?: lastSnapshot
+    }
+
+    /**
+     * 結果をメインスレッドで適用する。
+     *
+     * [generation] が適用済みより古ければ何もしない（後から届いた古い結果で
+     * 画面を巻き戻さないため）。
+     */
+    private fun applyResult(
+        generation: Long,
+        updates: List<UiUpdate>,
+        snapshot: SessionSnapshot,
+        eraseComposing: Boolean = false,
+        onApplied: ((UiUpdate) -> Unit)? = null,
+        onUnhandled: ((UiUpdate) -> Unit)? = null,
+    ) {
+        if (generation < appliedGeneration) return
+        appliedGeneration = generation
+        lastSnapshot = snapshot
+        for (update in updates) {
+            applyUiUpdate(update, eraseComposing)
+        }
+        val last = updates.lastOrNull() ?: return
+        onApplied?.invoke(last)
+        if (!last.handled) onUnhandled?.invoke(last)
+    }
+
+    /**
+     * [UiUpdate] を `InputConnection` / 候補バー / ライブ変換タイマーへ適用する。
+     *
+     * 未確定テキストは文節ごとの下線・ハイライトを組み立てて `setComposingText` し、
+     * `preedit_cursor` が末尾以外を指していれば `setSelection` で途中へ戻す
+     * （そのエコーは [onUpdateSelection] で 1 回だけ無視する）。
+     */
+    private fun applyUiUpdate(update: UiUpdate, eraseComposing: Boolean = false) {
+        val ic = currentInputConnection
+        update.commitText?.takeIf { it.isNotEmpty() }?.let { ic?.commitText(it, 1) }
+
+        if (update.preedit.isEmpty()) {
+            // 未確定を「確定せずに捨てた」更新（削除・リセット）では、空の未確定を
+            // 書いてから終える。`finishComposingText()` だけだと未確定文字が
+            // 確定済みとしてエディタに残ってしまう（issue #28）。
+            val dropped = lastPreeditText.isNotEmpty() && update.commitText.isNullOrEmpty()
+            if (eraseComposing || dropped) ic?.setComposingText("", 1)
+            ic?.finishComposingText()
+            lastPreeditText = ""
+        } else {
+            val builder = SpannableStringBuilder()
+            for (span in update.preedit) {
+                val start = builder.length
+                builder.append(span.text)
+                if (builder.length == start) continue
+                when (span.style) {
+                    PreeditStyle.SELECTED -> {
+                        builder.setSpan(
+                            BackgroundColorSpan(COLOR_FOCUSED_SEGMENT),
+                            start,
+                            builder.length,
+                            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                        )
+                        builder.setSpan(
+                            UnderlineSpan(),
+                            start,
+                            builder.length,
+                            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                        )
+                    }
+
+                    PreeditStyle.AMBIGUOUS -> builder.setSpan(
+                        BackgroundColorSpan(COLOR_AMBIGUOUS_SEGMENT),
+                        start,
+                        builder.length,
+                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                    )
+
+                    PreeditStyle.UNDERLINE,
+                    PreeditStyle.PLAIN -> builder.setSpan(
+                        UnderlineSpan(),
+                        start,
+                        builder.length,
+                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                    )
+                }
+            }
+            val total = builder.length
+            val cursor = (update.preeditCursor ?: total).coerceIn(0, total)
+            awaitingSelectionEcho = true
+            ic?.setComposingText(builder, 1)
+            if (cursor != total) placeComposingCursor(ic, total, cursor)
+            lastPreeditText = builder.toString()
+        }
+
+        val candidates = update.candidates
+        if (candidates != null) {
+            // 1 ページ分だけ出し、タップされた候補を全体のインデックスへ戻せるようにする
+            val pageSize = candidates.pageSize.coerceAtLeast(1)
+            val pageStart = (candidates.cursor / pageSize) * pageSize
+            val page = candidates.surfaces.drop(pageStart).take(pageSize)
+            candidatePageStart = pageStart
+            val selected = (candidates.cursor - pageStart).coerceIn(0, (page.size - 1).coerceAtLeast(0))
+            candidateView?.submit(page, if (page.isEmpty()) -1 else selected)
+        } else if (!mode.isDirectInput) {
+            candidatePageStart = 0
+            candidateView?.clear()
+        }
+
+        update.mode?.let { target ->
+            val keyboard = if (target == InputMode.ALPHANUMERIC) {
+                if (mode.isDirectInput) null else KeyboardMode.ALPHABET
+            } else {
+                if (mode.isDirectInput) KeyboardMode.KANA else null
+            }
+            if (keyboard != null) {
+                mode = keyboard
+                refreshKeyboardLayout()
+            }
+        }
+
+        val delay = update.liveConvertAfterMs
+        if (delay != null && delay > 0) scheduleLiveConvert(delay) else cancelLiveConvert()
+
+        updateTopBar()
+    }
+
+    /**
+     * `setComposingText(text, 1)` はカーソルを末尾に置くので、読みの途中に
+     * カーソルがある場合だけ、その位置へ戻す。
+     */
+    private fun placeComposingCursor(
+        ic: android.view.inputmethod.InputConnection?,
+        textLength: Int,
+        pos: Int,
+    ) {
+        if (ic == null || pos == textLength) return
+        val et = ic.getExtractedText(ExtractedTextRequest(), 0) ?: return
+        val end = et.startOffset + et.selectionStart
+        val start = end - textLength
+        if (start < 0) return
+        val absolute = (start + pos).coerceIn(start, start + textLength)
+        ic.setSelection(absolute, absolute)
+        Logging.d("NayutaCursor") { "len=$textLength pos=$pos start=$start abs=$absolute" }
+    }
+
+    /** ライブ変換タイマーを張り直す。 */
+    private fun scheduleLiveConvert(delayMs: Int) {
+        cancelLiveConvert()
+        val job = Runnable { triggerLiveConvert() }
+        liveJob = job
+        uiHandler.postDelayed(job, delayMs.toLong())
+    }
+
+    private fun cancelLiveConvert() {
+        liveJob?.let { uiHandler.removeCallbacks(it) }
+        liveJob = null
+    }
+
+    /** ライブ変換を 1 回走らせる（`nativeTriggerLiveConvertJson`）。 */
+    private fun triggerLiveConvert() {
+        liveJob = null
+        val session = sessionId
+        if (session == NayutaRustBridge.INVALID_HANDLE) return
+        val generation = ++actionGeneration
+        val left = leftContext()
+        val right = rightContext()
+        runOnWorker {
+            val update = NayutaRustBridge.triggerLiveConvert(session, left, right)
+            val snapshot = NayutaRustBridge.sessionSnapshot(session)
+            uiHandler.post {
+                if (generation != actionGeneration) return@post
+                applyResult(generation, listOf(update), snapshot)
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 周辺文脈
+    // ------------------------------------------------------------------
+
+    /** パスワード・シークレット欄か（周辺文脈も予測も渡さない）。 */
+    private fun isSensitiveField(): Boolean =
+        ::alphabetController.isInitialized && alphabetController.editorContext.privateOrNoSuggestions
+
+    /**
+     * カーソル前の確定済みテキスト（最大 [CONTEXT_MAX_LENGTH] 文字）。
+     *
+     * 入力中の未確定テキストは文脈に含めない（二重に数えると変換の精度が落ちる）。
+     * 機密入力欄では `null` を返し、Rust 側にも文字を渡さない。
+     */
+    private fun leftContext(): String? {
+        if (isSensitiveField()) return null
+        val ic = currentInputConnection ?: return null
+        val preedit = lastPreeditText
+        val before = ic.getTextBeforeCursor(CONTEXT_MAX_LENGTH + preedit.length, 0)
+            ?.toString()
+            ?: return null
+        val text = if (preedit.isNotEmpty() && before.endsWith(preedit)) {
+            before.dropLast(preedit.length)
+        } else {
+            before
+        }
+        return text.takeLast(CONTEXT_MAX_LENGTH)
+    }
+
+    /** カーソル直後の確定済みテキスト（改行手前まで・機密入力欄では `null`）。 */
+    private fun rightContext(): String? {
+        if (isSensitiveField()) return null
+        val ic = currentInputConnection ?: return null
+        val after = ic.getTextAfterCursor(RIGHT_CONTEXT_MAX_LENGTH, 0)?.toString() ?: return null
+        return after.substringBefore('\n').substringBefore('\r').take(RIGHT_CONTEXT_MAX_LENGTH)
     }
 
     // ------------------------------------------------------------------
     // ヘルパ
     // ------------------------------------------------------------------
 
-    /**
-     * 中央（と下フリック）: 文字種に応じて小文字・濁点・半濁点を巡回する。
-     *
-     * - あ/や/わ行 → 小文字（あ→ぁ）。もう一度で元に戻る
-     * - つ → っ → づ → つ と巡回する（#38）。左フリックの濁点（つ→づ）に
-     *   連打だけで到達できるようにするため、小文字を経てから濁点へ進む
-     * - か/さ/た行（つ を除く）→ 濁点（か→が）。もう一度で元に戻る
-     * - は行 → 濁点 → 半濁点 → 元（は→ば→ぱ→は）
-     */
-    private fun autoTransform(ch: Char): Char? {
-        // つ は 小文字 → 濁点 の順に巡回する。っ をここで拾わないと
-        // [SMALL_INVERSE] が つ へ戻してしまい、づ に到達できない
-        if (ch == 'っ') return 'づ'
-        SMALL_INVERSE[ch]?.let { return it }
-        HANDAKUTEN_INVERSE[ch]?.let { return it }
-        DAKUTEN_INVERSE[ch]?.let { base ->
-            return HANDAKUTEN_MAP[base] ?: base
-        }
-        if (ch in SMALL_MAP) return SMALL_MAP[ch]
-        if (ch != 'つ' && ch != 'ツ') DAKUTEN_MAP[ch]?.let { return it }
-        return null
-    }
-
-    /** 上フリック: 小文字化（すでに小文字なら変化なし）。 */
-    private fun smallTarget(ch: Char): Char? = SMALL_MAP[ch]
-
-    /** 左フリック: 濁点化（つ→づ も含む。すでに濁点なら変化なし）。 */
-    private fun dakutenTarget(ch: Char): Char? = DAKUTEN_MAP[ch]
-
-    /** 右フリック: 半濁点化（ば→ぱ も含む。すでに半濁点なら変化なし）。 */
-    private fun handakutenTarget(ch: Char): Char? {
-        DAKUTEN_INVERSE[ch]?.let { base -> HANDAKUTEN_MAP[base]?.let { return it } }
-        return HANDAKUTEN_MAP[ch]
-    }
-
-    override fun onTransformPrevious() = transformPrevious(::autoTransform)
-
-    override fun onSmallPrevious() = transformPrevious(::smallTarget)
-
-    override fun onDakutenPrevious() = transformPrevious(::dakutenTarget)
-
-    override fun onHandakutenPrevious() = transformPrevious(::handakutenTarget)
-
-    /** 直前の 1 文字を [transform] で置き換える。変化しなければ何もしない。 */
-    private fun transformPrevious(transform: (Char) -> Char?) {
-        if (segMode) {
-            commitSegments()
-            transformCommitted(transform)
-            return
-        }
-        when (state) {
-            ComposingState.COMPOSING -> {
-                if (reading.isEmpty() || cursor == 0) return
-                val index = cursor - 1
-                val next = transform(reading[index]) ?: return
-                reading.setCharAt(index, next)
-                candidates = emptyList()
-                selectedIndex = 0
-                clearLivePreview()
-                render()
-                scheduleLiveConversion()
-            }
-
-            ComposingState.CONVERTING -> {
-                commitCurrent()
-                transformCommitted(transform)
-            }
-
-            ComposingState.IDLE -> transformCommitted(transform)
-        }
-    }
-
-    /** 確定済みテキストの直前 1 文字を置き換える（未確定の読みが無いとき）。 */
-    private fun transformCommitted(transform: (Char) -> Char?) {
-        val ic = currentInputConnection ?: return
-        val before = ic.getTextBeforeCursor(1, 0)?.toString().orEmpty()
-        if (before.length != 1) return
-        val next = transform(before[0]) ?: return
-        ic.deleteSurroundingText(1, 0)
-        ic.commitText(next.toString(), 1)
-    }
-
-    private fun applyMark(map: Map<Char, Char>, fallback: Char) {
-        if (reading.isEmpty()) {
-            reading.insert(cursor, fallback.toString())
-            cursor++
-            return
-        }
-        // 読みの先頭にカーソルがあるときは、直前の文字がないので何もしない
-        if (cursor == 0) return
-        val index = cursor - 1
-        val replaced = map[reading[index]]
-        if (replaced != null) {
-            reading.setCharAt(index, replaced)
-        } else {
-            reading.insert(cursor, fallback.toString())
-            cursor++
-        }
-    }
-
-    private fun insertText(text: String) {
-        currentInputConnection?.commitText(text, 1)
-    }
-
     private fun deleteOneCharBeforeCursor() {
-        val ic: InputConnection = currentInputConnection ?: return
+        val ic: android.view.inputmethod.InputConnection = currentInputConnection ?: return
         if (ic.deleteSurroundingText(1, 0)) return
         ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL))
         ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DEL))
     }
 
-    /** 空白は常に半角。変換キーと同居するため、未確定時は変換として働く。 */
-    private fun spaceForMode(): String = " "
-
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    /**
+     * テスト用: ワーカーのキューが空になるまで待つ。
+     *
+     * ワーカーはメインスレッドへ適用を post するので、呼び出し側は続けて
+     * `ShadowLooper` を idle すること。
+     */
+    internal fun awaitWorkerForTest(timeoutMs: Long = WORKER_TIMEOUT_MS) {
+        val executor = sessionExecutor ?: return
+        if (Thread.currentThread() === sessionThread) return
+        val latch = CountDownLatch(1)
+        executor.execute { latch.countDown() }
+        latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+    }
 
     // ------------------------------------------------------------------
     // デバッグ API 用
@@ -1973,35 +1426,71 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
     // release ビルドでは参照されない。
     // ------------------------------------------------------------------
 
-    /** 現在の状態を JSON 化できる形で返す。 */
-    internal fun debugSnapshot(): Map<String, Any?> = linkedMapOf(
-        "state" to state.name,
-        "reading" to reading.toString(),
-        "cursor" to cursor,
-        "livePreview" to livePreview,
-        "liveSegmentCount" to liveSegments.size,
-        "candidates" to candidates,
-        "selected" to selectedIndex,
-        "mode" to mode.name,
-        "shift" to (alphabetController.shiftState != ShiftState.OFF),
-        "shiftState" to alphabetController.shiftState.name,
-        "englishCandidates" to englishCandidates,
-        "segment" to linkedMapOf(
-            "active" to segMode,
-            "reading" to segReading,
-            "bounds" to segBounds.toList(),
-            "surfaces" to currentSegmentSurfaces(),
-            "candidates" to segCands.map { it.toList() },
-            "selected" to segSel.toList(),
-            "touched" to segTouched.toList(),
-            "ambiguous" to segAmbiguous.toList(),
-            "ambiguityScores" to segAmbiguityScores.toList(),
-            "beta" to NayutaSettings.ambiguousFocusBetaEnabled,
-            "index" to segActive,
-            "resplitting" to (segResplitTailIndex >= 0),
-        ),
-        "editor" to debugEditorState(),
-    )
+    /**
+     * 現在の状態を JSON 化できる形で返す。
+     *
+     * `tests/ui` 配下のケースが参照する `state`（`"IDLE"` / `"COMPOSING"` / `"CONVERTING"`）、
+     * `reading`、`cursor`、候補、`segment.*`、`editor` を欠落なく埋める。
+     */
+    internal fun debugSnapshot(): Map<String, Any?> {
+        val snapshot = sessionSnapshotSync()
+        val reading = snapshot.reading
+        val candidates = if (mode.isDirectInput) emptyList() else snapshot.focusedCandidates
+        val selected = if (mode.isDirectInput) 0 else snapshot.focusedSelected
+        return linkedMapOf(
+            "state" to debugStateName(snapshot),
+            "reading" to reading,
+            "cursor" to snapshot.cursor,
+            "livePreview" to snapshot.livePreview,
+            "liveSegmentCount" to snapshot.segmentSurfaces.size,
+            "candidates" to candidates,
+            "selected" to selected,
+            "mode" to mode.name,
+            "shift" to (alphabetController.shiftState != ShiftState.OFF),
+            "shiftState" to alphabetController.shiftState.name,
+            "englishCandidates" to englishCandidates,
+            "segment" to linkedMapOf(
+                "active" to snapshot.isSegmentConverting,
+                "reading" to reading,
+                "bounds" to debugSegmentBounds(snapshot),
+                "surfaces" to snapshot.segmentSurfaces,
+                "candidates" to snapshot.segmentCandidates,
+                "selected" to snapshot.segmentSelected,
+                "touched" to snapshot.segmentTouched,
+                "ambiguous" to snapshot.segmentAmbiguous,
+                "ambiguityScores" to snapshot.segmentAmbiguityScores,
+                "beta" to NayutaSettings.ambiguousFocusBetaEnabled,
+                "index" to snapshot.focusedSegment,
+                // 末尾の再変換は Rust が `ResizeSegment` の中で完了するので常に false
+                "resplitting" to false,
+            ),
+            "editor" to debugEditorState(),
+        )
+    }
+
+    /**
+     * `state` の表示名。
+     *
+     * 統合後の `SessionState` は 5 状態だが、デバッグブリッジの契約は
+     * `IDLE` / `COMPOSING` / `CONVERTING` の 3 つなので、文節変換中だけ
+     * `CONVERTING` へ寄せる（候補ストリップが出ている状態）。
+     */
+    private fun debugStateName(snapshot: SessionSnapshot): String = when (snapshot.state) {
+        SessionState.IDLE -> "IDLE"
+        SessionState.SEGMENT_CONVERTING -> "CONVERTING"
+        SessionState.COMPOSING,
+        SessionState.LATIN_COMPOSING,
+        SessionState.LIVE_CONVERTED -> "COMPOSING"
+    }
+
+    /** 旧 `segBounds` と同じ「文節の境界位置」の並び（`[0, e0, e1, ...]`）。 */
+    private fun debugSegmentBounds(snapshot: SessionSnapshot): List<Int> {
+        if (snapshot.segmentBounds.isEmpty()) return emptyList()
+        val bounds = ArrayList<Int>(snapshot.segmentBounds.size + 1)
+        bounds.add(snapshot.segmentBounds.first().first)
+        for ((_, end) in snapshot.segmentBounds) bounds.add(end)
+        return bounds
+    }
 
     private fun debugEditorState(): Map<String, Any?> {
         val ic = currentInputConnection
@@ -2026,55 +1515,27 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
 
     internal fun debugSelectCandidate(index: Int) = selectCandidate(index)
 
-    internal fun debugFocusSegment(index: Int) = focusSegment(index)
+    internal fun debugFocusSegment(index: Int) {
+        val current = sessionSnapshotSync().focusedSegment
+        val delta = index - current
+        if (delta == 0) return
+        submitSessionAction(InputActions.focusSegment(delta))
+    }
 
-    internal fun debugCommitSegments() = commitSegments()
+    internal fun debugCommitSegments() = submitSessionAction(InputActions.commit)
 
     /**
      * 未確定テキスト内の相対オフセットをタップした動きを再現する（デバッグ・テスト用）。
      *
-     * ライブ変換プレビュー中でも、すでに単語モードに入っていても、
-     * 実際の `onUpdateSelection` と同じ判定経路を通して該当文節へ入る。
+     * 実際の `onUpdateSelection` と同じく `InputAction::SelectSegmentAtSurfaceOffset`
+     * を流すので、ライブ変換プレビュー中でも文節モード中でも同じ経路を通る。
      */
     internal fun debugTapComposingOffset(offset: Int) {
-        val ic = currentInputConnection ?: return
-        val text = if (segMode) {
-            currentSegmentSurfaces().joinToString("")
-        } else {
-            livePreview ?: return
-        }
-        val len = text.length
-        if (len <= 0) return
-        val safeOffset = offset.coerceIn(0, len)
-        val extracted = ic.getExtractedText(ExtractedTextRequest(), 0)
-        val candEnd = if (extracted != null) {
-            extracted.startOffset + extracted.selectionEnd
-        } else {
-            len
-        }
-        val candStart = (candEnd - len).coerceAtLeast(0)
-        val absPos = candStart + safeOffset
-        awaitingLiveSelectionEcho = false
-        awaitingSegmentSelectionEcho = false
-        onUpdateSelection(
-            oldSelStart = candEnd,
-            oldSelEnd = candEnd,
-            newSelStart = absPos,
-            newSelEnd = absPos,
-            candidatesStart = candStart,
-            candidatesEnd = candEnd,
-        )
+        submitSessionAction(InputActions.selectSegmentAtSurfaceOffset(offset.coerceAtLeast(0), true))
     }
 
-    internal fun debugCommit() = commitCurrent()
+    internal fun debugCommit() = submitSessionAction(InputActions.commit)
 
-    /**
-     * 未確定の読みを破棄する（テストの初期化用）。
-     *
-     * `resetComposing(finishComposing = true)` は「確定」なので、テストの reset には
-     * 使えない。空の composing text を書いてから finish することで、エディタ側にも
-     * 読みを残さずに消す。
-     */
     /**
      * エディタの全テキストを消す（デバッグ・テスト用）。
      *
@@ -2084,9 +1545,9 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
      */
     internal fun debugClearEditor() {
         val ic = currentInputConnection ?: return
-        resetComposing(finishComposing = false)
+        submitSessionReset(eraseComposing = true)
         val len = try {
-            ic.getExtractedText(android.view.inputmethod.ExtractedTextRequest(), 0)?.text?.length ?: 0
+            ic.getExtractedText(ExtractedTextRequest(), 0)?.text?.length ?: 0
         } catch (e: Exception) {
             0
         }
@@ -2094,62 +1555,61 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         ic.deleteSurroundingText(len + 256, len + 256)
     }
 
-    internal fun debugClear() {
-        resetComposing(finishComposing = false)
-        clearComposingText()
-    }
+    internal fun debugClear() = submitSessionReset(eraseComposing = true)
 
-    /** 候補ストリップを出す変換（通常の「変換」キーは単語モードに入るため別）。 */
-    internal fun debugStartConversion() = startConversion()
+    /** 候補ストリップを出す変換（通常の「変換」キーは文節モードに入るため別）。 */
+    internal fun debugStartConversion() = submitSessionAction(InputActions.convert)
 
     /** 読みを丸ごと置き換える（テストのセットアップ用）。 */
     internal fun debugSetReading(text: String) {
         debugClear()
         if (text.isEmpty()) return
-        reading.append(text)
-        cursor = text.length
-        state = ComposingState.COMPOSING
-        render()
-        scheduleLiveConversion()
+        submitSessionAction(InputActions.insertKana(text))
     }
 
     /** 変換エンジン単体の実行（UI を介さない精度・速度の確認用）。 */
     internal fun debugEngineConvert(readingText: String, context: String): Map<String, Any?> {
-        val engine = converter ?: return linkedMapOf(
-            "candidates" to emptyList<String>(),
-            "ms" to -1L,
-            "error" to "converter not initialized",
-        )
-        val start = android.os.SystemClock.uptimeMillis()
-        val result = try {
-            engine.convert(readingText, context)
-        } catch (e: Exception) {
-            android.util.Log.e("NayutaDebug", "engine convert failed", e)
-            emptyList()
+        val handle = NayutaRustBridge.handle()
+        if (handle == NayutaRustBridge.INVALID_HANDLE) {
+            return linkedMapOf(
+                "candidates" to emptyList<String>(),
+                "ms" to -1L,
+                "error" to "engine not initialized",
+            )
         }
+        val start = android.os.SystemClock.uptimeMillis()
+        val json = NayutaRustBridge.backend().convertJson(handle, readingText, context, "")
+        val candidates = MiniJson.parseArray(json).mapNotNull { MiniJson.string(it) }
         return linkedMapOf(
-            "candidates" to result,
+            "candidates" to candidates,
             "ms" to (android.os.SystemClock.uptimeMillis() - start),
         )
     }
 
     internal fun debugEngineSegments(readingText: String, context: String): Map<String, Any?> {
-        val engine = converter ?: return linkedMapOf(
-            "segments" to emptyList<Any?>(),
-            "ms" to -1L,
-            "error" to "converter not initialized",
-        )
+        val handle = NayutaRustBridge.handle()
+        if (handle == NayutaRustBridge.INVALID_HANDLE) {
+            return linkedMapOf(
+                "segments" to emptyList<Any?>(),
+                "ms" to -1L,
+                "error" to "engine not initialized",
+            )
+        }
         val start = android.os.SystemClock.uptimeMillis()
-        val result = try {
-            engine.segments(readingText, context)
-        } catch (e: Exception) {
-            android.util.Log.e("NayutaDebug", "engine segments failed", e)
-            emptyList()
+        val json = NayutaRustBridge.backend().segmentsJson(handle, readingText, context, "")
+        val segments = MiniJson.parseArray(json).mapNotNull { raw ->
+            val obj = MiniJson.asObject(raw)
+            val begin = MiniJson.int(obj["start"]) ?: return@mapNotNull null
+            val end = MiniJson.int(obj["end"]) ?: begin
+            linkedMapOf(
+                "start" to begin,
+                "end" to end,
+                "candidates" to MiniJson.asArray(obj["candidates"])
+                    .mapNotNull { MiniJson.string(it) },
+            )
         }
         return linkedMapOf(
-            "segments" to result.map {
-                linkedMapOf("start" to it.start, "end" to it.end, "candidates" to it.candidates)
-            },
+            "segments" to segments,
             "ms" to (android.os.SystemClock.uptimeMillis() - start),
         )
     }
@@ -2161,46 +1621,16 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         /** Refiner に渡す右文脈の最大文字数（カーソル直後 32 文字）。 */
         const val RIGHT_CONTEXT_MAX_LENGTH = 32
 
-        /** 入力が止まってからライブ変換を発火するまでの時間。 */
-        const val LIVE_CONVERT_DELAY_MS = 500L
+        /** 英単語予測の最大件数。 */
+        const val ENGLISH_CANDIDATE_LIMIT = 5
 
-        val DAKUTEN_MAP: Map<Char, Char> = buildMap {
-            val pairs = "かがきぎくぐけげこごさざしじすずせぜそぞただちぢつづてでとどはばひびふぶへべほぼ"
-            for (i in pairs.indices step 2) {
-                put(pairs[i], pairs[i + 1])
-            }
-            put('う', 'ゔ')
-        }
+        /** ワーカーの待ち上限（デバッグ・物理キーの同期呼び出し用）。 */
+        const val WORKER_TIMEOUT_MS = 5_000L
 
-        val HANDAKUTEN_MAP: Map<Char, Char> = buildMap {
-            val pairs = "はぱひぴふぷへぺほぽ"
-            for (i in pairs.indices step 2) {
-                put(pairs[i], pairs[i + 1])
-            }
-        }
+        /** 注目文節のハイライト（薄い青）。 */
+        const val COLOR_FOCUSED_SEGMENT = 0x330B57D0
 
-        /** 小書きにできるかな。 */
-        val SMALL_MAP: Map<Char, Char> = buildMap {
-            val pairs = "あぁいぃうぅえぇおぉつっやゃゆゅよょわゎ" +
-                "アァイィウゥエェオォツッヤャユュヨョワヮ"
-            for (i in pairs.indices step 2) {
-                put(pairs[i], pairs[i + 1])
-            }
-        }
-
-        /** 濁点を外す。 */
-        val DAKUTEN_INVERSE: Map<Char, Char> = buildMap {
-            DAKUTEN_MAP.forEach { (base, voiced) -> put(voiced, base) }
-        }
-
-        /** 半濁点を外す。 */
-        val HANDAKUTEN_INVERSE: Map<Char, Char> = buildMap {
-            HANDAKUTEN_MAP.forEach { (base, semi) -> put(semi, base) }
-        }
-
-        /** 小文字を戻す。 */
-        val SMALL_INVERSE: Map<Char, Char> = buildMap {
-            SMALL_MAP.forEach { (base, small) -> put(small, base) }
-        }
+        /** 曖昧な文節のハイライト（薄いオレンジ）。 */
+        const val COLOR_AMBIGUOUS_SEGMENT = 0x26D96500
     }
 }

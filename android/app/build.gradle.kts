@@ -64,8 +64,8 @@ android {
         applicationId = "com.nayuta.ime"
         minSdk = 26
         targetSdk = 35
-        versionCode = 32
-        versionName = "0.3.6"
+        versionCode = 33
+        versionName = "0.3.7"
 
         // ONNX Runtime のネイティブライブラリを全 ABI 分入れると APK が膨らむため arm64 に絞る
         ndk {
@@ -79,17 +79,26 @@ android {
         }
     }
 
-    // 辞書／バンドルは mmap で読みたいので APK 内で非圧縮にする。
-    // .nv2b（v2 バンドル）は AssetFileDescriptor の offset/length で直接 mmap するため、
-    // 圧縮されると openFd() が使えなくなる。
+    // 辞書／モデルは mmap で読みたいので APK 内で非圧縮にする。
+    // .nv2b（v2 バンドル）と .onnx（境界・表記 Refiner）は AssetFileDescriptor の
+    // offset/length で直接 mmap するため、圧縮されると openFd() が使えなくなる
+    // （docs/rust-unification.md §5.1「APK 内アセットの直接 mmap」）。
     androidResources {
-        noCompress += listOf("ndict", "nv2b")
+        noCompress += listOf("nv2b", "onnx")
+    }
+
+    packaging {
+        jniLibs {
+            // Rust の ort クレートが nativeLibraryDir/libonnxruntime.so を絶対パスで開くため、
+            // インストール時に .so を展開する（docs/rust-unification.md §6.2）。
+            useLegacyPackaging = true
+        }
     }
 
     buildTypes {
         release {
             // 配布 APK を小さく保つため R8 とリソース縮小を有効にする。
-            // JNI（ONNX Runtime / libnayuta_decoder）は proguard-rules.pro で keep する。
+            // JNI（NayutaRustBridge / ONNX Runtime）は proguard-rules.pro で keep する。
             // Manifest / XML から参照される Service・Activity・View は AGP が自動で keep する。
             isMinifyEnabled = true
             isShrinkResources = true
@@ -134,32 +143,23 @@ android {
 
 dependencies {
     implementation(kotlin("stdlib"))
-    // ONNX Runtime は arm64-v8a の本体 .so だけ最小ビルド（42 op）に差し替える。
-    // scripts/android/prepare_ort_aar.sh が Maven の AAR から
-    // `jni/arm64-v8a/libonnxruntime.so` だけを抜いて libs/ に置いたものを使い、
-    // 差し替え後の .so は src/main/jniLibs/arm64-v8a/libonnxruntime.so にある。
-    implementation(files("libs/onnxruntime-android-slim.aar"))
+
+    // 変換・辞書・設定・更新判定の実体は libnayuta_android.so（crates/nayuta-android-jni）
+    // にある。ONNX Runtime も Rust の `ort` クレートが
+    // src/main/jniLibs/arm64-v8a/libonnxruntime.so を直接ロードするため、Java 版の
+    // AAR（libs/onnxruntime-android-slim.aar）は使わない
+    // （docs/rust-unification.md §5.1 / §6.2）。
 
     // 設定画面を Material Design で組むための依存。
     // IME 本体（キーボード描画）は framework + 自前 View のままで、こちらには依存しない。
     implementation("com.google.android.material:material:1.12.0")
 
-    // 変換の中核ロジック（Lattice.kt / Dictionary の u16 読み）および
-    // デバッグブリッジの純 Kotlin 部分の単体テスト用。
+    // 純 Kotlin 部分（JSON・設定・辞書の委譲・マイグレーション）と
+    // デバッグブリッジの単体テスト用。
     testImplementation("junit:junit:4.13.2")
 
     // キーボードのフリック入力を実機なしで検証する（View のレイアウト + MotionEvent）。
+    // ネイティブが無い環境では NayutaRustBridge がメモリ内実装へ切り替わるので、
+    // 設定・辞書・マイグレーションの振る舞いも JVM で検証できる。
     testImplementation("org.robolectric:robolectric:4.14.1")
-
-    // 実モデル（assets/model/surface_reranker.onnx）を JVM の ONNX Runtime で実際に
-    // 推論して検証する（SurfaceRerankerModelTest）。Android 版 AAR のネイティブは
-    // 端末向け .so なので JVM では読めず、テスト用に JVM 版を使う。
-    testImplementation("com.microsoft.onnxruntime:onnxruntime:1.31.1")
 }
-
-// 単体テストのクラスパスからは Android 版 ONNX Runtime を外す（JVM 版と二重になるため）。
-configurations
-    .matching { it.name.endsWith("UnitTestCompileClasspath") || it.name.endsWith("UnitTestRuntimeClasspath") }
-    .configureEach {
-        exclude(group = "com.microsoft.onnxruntime", module = "onnxruntime-android")
-    }

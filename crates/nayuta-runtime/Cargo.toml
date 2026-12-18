@@ -1,0 +1,21 @@
+[package]
+name = "nayuta-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "OS 非依存の Nayuta ランタイムコア（エンジン・セッション・設定ライフサイクル）"
+
+[lib]
+name = "nayuta_runtime"
+path = "src/lib.rs"
+
+[dependencies]
+nayuta-engine = { path = "../nayuta-engine" }
+nayuta-proto = { path = "../nayuta-proto" }
+nayuta-session = { path = "../nayuta-session" }
+thiserror.workspace = true
+tracing.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

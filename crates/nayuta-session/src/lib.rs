@@ -8,10 +8,20 @@
 
 #![deny(missing_debug_implementations)]
 
+mod kana;
 mod romaji;
+mod segment_editor;
 mod session;
 
+pub use kana::{
+    apply_dakuten, apply_handakuten, apply_small, cycle_kana_mark, undo_dakuten, undo_handakuten,
+    undo_small, DAKUTEN, HANDAKUTEN,
+};
 pub use romaji::{is_romaji_char, RomajiState};
+pub use segment_editor::{
+    build_prefix_context, normalize_tail_segments, segment_index_for_surface_offset,
+    PREFIX_CONTEXT_MAX_LEN,
+};
 pub use session::{
     auto_english_from_env, live_delay_from_env, AutoEnglishMode, NullConverter, Segment, Session,
     SessionState, AUTO_ENGLISH_ENV, DEFAULT_LIVE_DELAY_MS, DEFAULT_PAGE_SIZE, LIVE_DELAY_ENV,
