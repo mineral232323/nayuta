@@ -123,5 +123,8 @@ internal class NayutaImeTestHarness {
 
         /** `InputType.TYPE_TEXT_VARIATION_PASSWORD`。 */
         const val TYPE_TEXT_PASSWORD = 0x00000080
+
+        /** `TYPE_CLASS_TEXT | TYPE_TEXT_VARIATION_URI`。 */
+        const val TYPE_TEXT_URI = 0x00000011
     }
 }

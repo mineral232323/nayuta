@@ -215,6 +215,13 @@ internal object SettingsCatalogFallback {
                     "android.alphabet_layout",
                 ),
                 toggle(
+                    "alphabet_romaji",
+                    "英字配列でローマ字入力",
+                    "QWERTY / Dvorak の英字キーでローマ字入力します（k a → か）。オフのときは英字をそのまま入力します。",
+                    SCOPE_ANDROID,
+                    "android.alphabet_romaji",
+                ),
+                toggle(
                     "number_row",
                     "数字行を表示",
                     "キーボードの最上段に数字キーを並べます。",
