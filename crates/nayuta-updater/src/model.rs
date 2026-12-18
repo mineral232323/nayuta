@@ -157,6 +157,72 @@ pub enum ApplyStatus {
     ManualCommandRequired,
 }
 
+/// アップデート適用の進行段階。
+///
+/// 設定アプリはこの段階で「今なにをしているか」と操作可能なボタンを切り替える。
+/// 表示文言は呼び出し側が決めるので、ここでは機械可読な ID だけを提供する。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApplyStage {
+    /// ダウンロード先の準備と総バイト数の取得。
+    Preparing,
+    /// 配布アセットのダウンロード中。
+    Downloading,
+    /// ダウンロードしたファイルの SHA-256 検証中。
+    Verifying,
+    /// 展開・バイナリ差し替え・インストーラ起動。
+    Installing,
+    /// 適用が完了した。
+    Finished,
+}
+
+impl ApplyStage {
+    /// 画面側の分岐に使う機械可読 ID。
+    pub fn id(self) -> &'static str {
+        match self {
+            ApplyStage::Preparing => "preparing",
+            ApplyStage::Downloading => "downloading",
+            ApplyStage::Verifying => "verifying",
+            ApplyStage::Installing => "installing",
+            ApplyStage::Finished => "finished",
+        }
+    }
+}
+
+/// 適用処理の進捗通知（[`apply_update_with_progress`](crate::apply_update_with_progress) の引数）。
+///
+/// ダウンロード中は受信バイト数が増えるたびに呼ばれる。`total_bytes` は
+/// 配布元が `Content-Length` を返さない場合 `None`（進捗率は不定表示にする）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ApplyProgress {
+    /// 現在の段階。
+    pub stage: ApplyStage,
+    /// 受信済みのバイト数（ダウンロード以外の段階では直前の値を保つ）。
+    pub received_bytes: u64,
+    /// 総バイト数（`Content-Length` が取れたときのみ）。
+    pub total_bytes: Option<u64>,
+}
+
+impl ApplyProgress {
+    /// バイト数を伴わない段階通知。
+    pub fn stage(stage: ApplyStage) -> Self {
+        Self {
+            stage,
+            received_bytes: 0,
+            total_bytes: None,
+        }
+    }
+
+    /// 進捗率（0.0–1.0）。総バイト数が不明なら `None`。
+    pub fn fraction(self) -> Option<f64> {
+        match self.total_bytes {
+            Some(total) if total > 0 => {
+                Some((self.received_bytes as f64 / total as f64).clamp(0.0, 1.0))
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Outcome of applying an update.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateApplyResult {

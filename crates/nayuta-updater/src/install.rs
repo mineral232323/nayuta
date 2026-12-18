@@ -1,12 +1,13 @@
 //! Installation layout detection, network fetch via `curl`, and update application.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use crate::model::{
-    ApplyStatus, InstallKind, ReleaseAsset, ReleaseInfo, Result, UpdateApplyResult,
-    UpdateCheckResult, UpdateError, UpdaterConfig, LINUX_CHECKSUM_ASSET, LINUX_TARBALL_ASSET,
-    WINDOWS_CHECKSUM_ASSET, WINDOWS_INSTALLER_ASSET, WINDOWS_ZIP_ASSET,
+    ApplyProgress, ApplyStage, ApplyStatus, InstallKind, ReleaseAsset, ReleaseInfo, Result,
+    UpdateApplyResult, UpdateCheckResult, UpdateError, UpdaterConfig, LINUX_CHECKSUM_ASSET,
+    LINUX_TARBALL_ASSET, WINDOWS_CHECKSUM_ASSET, WINDOWS_INSTALLER_ASSET, WINDOWS_ZIP_ASSET,
 };
 use crate::parse::{
     is_newer_version, parse_github_releases_json_for_install, parse_releases_atom_feed,
@@ -254,6 +255,21 @@ pub fn apply_update(
     check: &UpdateCheckResult,
     allow_gui_elevation: bool,
 ) -> Result<UpdateApplyResult> {
+    apply_update_with_progress(check, allow_gui_elevation, |_| {})
+}
+
+/// [`apply_update`] の進捗通知版。
+///
+/// `on_progress` は段階が変わるたびに、ダウンロード中は受信バイト数が増えるたび
+/// （約 100 ms 間隔）に呼ばれる。UI 側はこれをそのまま進捗表示に使う。
+pub fn apply_update_with_progress<F>(
+    check: &UpdateCheckResult,
+    allow_gui_elevation: bool,
+    mut on_progress: F,
+) -> Result<UpdateApplyResult>
+where
+    F: FnMut(ApplyProgress),
+{
     if !check.update_available {
         return Ok(UpdateApplyResult {
             status: ApplyStatus::UpToDate,
@@ -270,16 +286,19 @@ pub fn apply_update(
         return Err(UpdateError::AssetMissing);
     };
 
+    on_progress(ApplyProgress::stage(ApplyStage::Preparing));
     let staging = create_staging_dir()?;
     let asset_path = staging.join(&asset.name);
-    download_file(
+    download_file_with_progress(
         &asset.download_url,
         &asset_path,
         check.allowed_insecure_base.as_deref(),
+        &mut on_progress,
     )?;
     set_world_readable(&asset_path);
 
     if let Some(checksum_asset) = &check.checksum_asset {
+        on_progress(ApplyProgress::stage(ApplyStage::Verifying));
         let checksum_text = fetch_text(
             &checksum_asset.download_url,
             check.allowed_insecure_base.as_deref(),
@@ -294,13 +313,18 @@ pub fn apply_update(
         verify_sha256_file(&asset_path, &expected)?;
     }
 
-    apply_staged_asset(
+    on_progress(ApplyProgress::stage(ApplyStage::Installing));
+    let result = apply_staged_asset(
         &check.install_kind,
         latest,
         &staging,
         &asset_path,
         allow_gui_elevation,
-    )
+    );
+    if result.is_ok() {
+        on_progress(ApplyProgress::stage(ApplyStage::Finished));
+    }
+    result
 }
 
 fn apply_staged_asset(
@@ -592,7 +616,7 @@ fn curl_binary() -> &'static str {
 /// `curl` を、Windows でコンソールウィンドウを出さずに起動する準備をする。
 ///
 /// GUI アプリ (Tauri) からコンソールアプリを起動すると、既定では新しいコンソールが一瞬出る。
-/// 更新チェック（`fetch_text`）とダウンロード（`download_file`）のたびに点滅するので、
+/// 更新チェック（`fetch_text`）とダウンロード（`download_file_with_progress`）のたびに点滅するので、
 /// `hide_console` を共通の入口で当てる。
 fn curl_command() -> Command {
     #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
@@ -641,11 +665,31 @@ fn fetch_text(
     String::from_utf8(out.stdout).map_err(|e| UpdateError::Parse(e.to_string()))
 }
 
-fn download_file(url: &str, dest: &Path, allowed_insecure: Option<&str>) -> Result<()> {
+/// 進捗を通知しながら `curl` でファイルを取得する。
+///
+/// `curl` は外部プロセスなので、進捗は「出力先ファイルのサイズ」を一定間隔で
+/// 観測して作る。総バイト数は `HEAD` リクエストの `Content-Length` を使い、
+/// 取れない場合は `None`（呼び出し側は不定表示にする）。
+fn download_file_with_progress<F>(
+    url: &str,
+    dest: &Path,
+    allowed_insecure: Option<&str>,
+    on_progress: &mut F,
+) -> Result<()>
+where
+    F: FnMut(ApplyProgress),
+{
     validate_download_url(url, allowed_insecure)?;
+    let total_bytes = fetch_content_length(url, allowed_insecure);
+    on_progress(ApplyProgress {
+        stage: ApplyStage::Downloading,
+        received_bytes: 0,
+        total_bytes,
+    });
+
     let mut cmd = curl_command();
     cmd.args([
-        "-fL",
+        "-fsSL",
         "--retry",
         "2",
         "--connect-timeout",
@@ -659,8 +703,43 @@ fn download_file(url: &str, dest: &Path, allowed_insecure: Option<&str>) -> Resu
         cmd.args(["--proto", "=https"]);
     }
     cmd.arg("-o").arg(dest).arg(url);
+    // 進捗はファイルサイズから作るので、curl 自身の進捗メーターは出さない。
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
 
-    let out = cmd.output().map_err(|e| UpdateError::Network {
+    let mut child = cmd.spawn().map_err(|e| UpdateError::Network {
+        url: url.to_string(),
+        message: e.to_string(),
+    })?;
+
+    let mut reported = 0u64;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {}
+            Err(e) => {
+                return Err(UpdateError::Network {
+                    url: url.to_string(),
+                    message: e.to_string(),
+                })
+            }
+        }
+        if let Ok(meta) = std::fs::metadata(dest) {
+            let len = meta.len();
+            if len > reported {
+                reported = len;
+                on_progress(ApplyProgress {
+                    stage: ApplyStage::Downloading,
+                    received_bytes: len,
+                    total_bytes,
+                });
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let out = child.wait_with_output().map_err(|e| UpdateError::Network {
         url: url.to_string(),
         message: e.to_string(),
     })?;
@@ -670,7 +749,60 @@ fn download_file(url: &str, dest: &Path, allowed_insecure: Option<&str>) -> Resu
             message: String::from_utf8_lossy(&out.stderr).trim().to_string(),
         });
     }
+    // ポーリングが最後の伸びを取り逃している場合の埋め合わせ。
+    if let Ok(meta) = std::fs::metadata(dest) {
+        let len = meta.len();
+        if len > reported {
+            on_progress(ApplyProgress {
+                stage: ApplyStage::Downloading,
+                received_bytes: len,
+                total_bytes,
+            });
+        }
+    }
     Ok(())
+}
+
+/// `HEAD` リクエストで配布アセットの `Content-Length` を取る。
+///
+/// 取れない（HEAD 非対応・リダイレクト先が長さを返さない等）場合は `None`。
+fn fetch_content_length(url: &str, allowed_insecure: Option<&str>) -> Option<u64> {
+    validate_download_url(url, allowed_insecure).ok()?;
+    let mut cmd = curl_command();
+    cmd.args([
+        "-fsSIL",
+        "--connect-timeout",
+        "8",
+        "--max-time",
+        "20",
+        "-A",
+        "nayuta-updater",
+    ]);
+    if allowed_insecure.is_none() {
+        cmd.args(["--proto", "=https"]);
+    }
+    cmd.arg(url);
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_content_length(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// `curl -I -L` の出力から最後に現れた `content-length` を拾う。
+///
+/// リダイレクトを追うとヘッダーが複数回出るので、最終応答の値（最後の出現）を使う。
+fn parse_content_length(headers: &str) -> Option<u64> {
+    headers
+        .lines()
+        .filter_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.trim()
+                .eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<u64>().ok())
+                .flatten()
+        })
+        .next_back()
 }
 
 #[cfg(test)]
@@ -840,5 +972,121 @@ mod tests {
         assert!(validate_download_url("https://github.com/a/b", None).is_ok());
         assert!(validate_download_url("http://github.com/a/b", None).is_err());
         assert!(validate_download_url("http://127.0.0.1:8080/a", Some("http://127.0.0.1:8080")).is_ok());
+    }
+
+    #[test]
+    fn parses_last_content_length_from_redirect_headers() {
+        let headers = "HTTP/2 302\r\ncontent-length: 0\r\nlocation: https://x/y\r\n\
+                       \r\nHTTP/2 200\r\nContent-Length: 1234567\r\ncontent-type: application/octet-stream\r\n";
+        assert_eq!(parse_content_length(headers), Some(1_234_567));
+        assert_eq!(parse_content_length("HTTP/2 200\r\ncontent-type: text/plain\r\n"), None);
+        assert_eq!(parse_content_length("HTTP/2 200\r\ncontent-length: abc\r\n"), None);
+    }
+
+    #[test]
+    fn reports_fraction_only_when_total_is_known() {
+        let progress = ApplyProgress {
+            stage: ApplyStage::Downloading,
+            received_bytes: 25,
+            total_bytes: Some(100),
+        };
+        assert_eq!(progress.fraction(), Some(0.25));
+
+        let unknown = ApplyProgress {
+            stage: ApplyStage::Downloading,
+            received_bytes: 25,
+            total_bytes: None,
+        };
+        assert_eq!(unknown.fraction(), None);
+
+        // 受信量が総量を超えても 1.0 で止める（進捗バーがはみ出さない）。
+        let overflow = ApplyProgress {
+            stage: ApplyStage::Downloading,
+            received_bytes: 200,
+            total_bytes: Some(100),
+        };
+        assert_eq!(overflow.fraction(), Some(1.0));
+    }
+
+    /// ローカルの HTTP サーバーからダウンロードし、進捗が実際に流れることを確かめる。
+    ///
+    /// `curl` を子プロセスとして観測する実装なので、総バイト数（`Content-Length`）と
+    /// 受信バイト数の両方が揃うところまで通しで確認する。
+    #[test]
+    fn reports_download_progress_from_a_local_server() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("ローカルサーバーを立てられない");
+        let port = listener
+            .local_addr()
+            .expect("ローカルアドレスが取れない")
+            .port();
+        let body = vec![b'x'; 200_000];
+        let server = std::thread::spawn(move || {
+            // `HEAD`（総バイト数の取得）と `GET`（本体）に 1 回ずつ応答する。
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let request = String::from_utf8_lossy(&buf).to_string();
+                let head_only = request.starts_with("HEAD");
+                let mut response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .into_bytes();
+                if !head_only {
+                    response.extend_from_slice(&body);
+                }
+                let _ = stream.write_all(&response);
+                let _ = stream.flush();
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("nayuta-updater-progress-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("一時ディレクトリを作れない");
+        let dest = dir.join("asset.bin");
+        let base = format!("http://127.0.0.1:{port}");
+
+        let mut progress = Vec::new();
+        let result = download_file_with_progress(
+            &format!("{base}/asset.bin"),
+            &dest,
+            Some(&base),
+            &mut |p| progress.push(p),
+        );
+        let _ = server.join();
+        let downloaded = std::fs::metadata(&dest).map(|m| m.len());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        result.expect("進捗付きダウンロードに失敗した");
+        assert_eq!(downloaded.ok(), Some(200_000));
+        assert!(
+            progress
+                .iter()
+                .all(|p| p.stage == ApplyStage::Downloading),
+            "ダウンロード段階以外の通知が混ざっている: {progress:?}"
+        );
+        assert_eq!(
+            progress.first().map(|p| p.total_bytes),
+            Some(Some(200_000)),
+            "`Content-Length` が総バイト数として通知されていない"
+        );
+        let last = progress.last().expect("進捗が一度も通知されていない");
+        assert_eq!(last.received_bytes, 200_000);
+        assert_eq!(last.fraction(), Some(1.0));
+    }
+
+    #[test]
+    fn stage_ids_are_stable_for_the_ui() {
+        assert_eq!(ApplyStage::Preparing.id(), "preparing");
+        assert_eq!(ApplyStage::Downloading.id(), "downloading");
+        assert_eq!(ApplyStage::Verifying.id(), "verifying");
+        assert_eq!(ApplyStage::Installing.id(), "installing");
+        assert_eq!(ApplyStage::Finished.id(), "finished");
     }
 }

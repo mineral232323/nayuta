@@ -87,6 +87,24 @@
           </div>
           <button type="button" class="btn btn-ghost" id="btn-update-dismiss">閉じる</button>
         </div>
+        <div class="update-progress" id="update-progress" hidden>
+          <div class="update-progress-head">
+            <span class="update-progress-label" id="update-progress-label">ダウンロード中</span>
+            <span class="update-progress-percent mono" id="update-progress-percent"></span>
+          </div>
+          <div
+            class="update-progress-track"
+            id="update-progress-track"
+            role="progressbar"
+            aria-valuemin="0"
+            aria-valuemax="100"
+            aria-valuenow="0"
+            aria-labelledby="update-progress-label"
+          >
+            <div class="update-progress-fill" id="update-progress-fill"></div>
+          </div>
+          <p class="update-progress-detail" id="update-progress-detail"></p>
+        </div>
         <pre class="update-notes" id="update-banner-notes" hidden></pre>
         <div class="update-command-box" id="update-command-box" hidden>
           <code class="mono" id="update-command-text"></code>
