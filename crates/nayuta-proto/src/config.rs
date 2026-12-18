@@ -97,6 +97,34 @@ impl ThemeMode {
     }
 }
 
+/// Android のかな入力（日本語入力）のキー配列。
+///
+/// `qwerty` / `dvorak` はローマ字でかなを打つ配列で、キーの文字を
+/// `InputAction::Key` としてセッションへ流し、`nayuta-session` のローマ字テーブルで
+/// かなに変換する（`k` `a` → `か`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KanaLayout {
+    /// 12 キーフリック（既定）。
+    #[default]
+    Flick,
+    /// QWERTY 配列（ローマ字入力）。
+    Qwerty,
+    /// Dvorak 配列（ローマ字入力）。
+    Dvorak,
+}
+
+impl KanaLayout {
+    /// `config.toml` に書く正規文字列。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            KanaLayout::Flick => "flick",
+            KanaLayout::Qwerty => "qwerty",
+            KanaLayout::Dvorak => "dvorak",
+        }
+    }
+}
+
 /// Android 英字キーボードの配列。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -239,13 +267,12 @@ pub struct AndroidConfig {
     pub auto_switch_input_type: bool,
     /// 英字キーボードの配列（`qwerty` / `dvorak` / `twelve_key`）。
     pub alphabet_layout: AlphabetLayout,
-    /// 英字配列（QWERTY / Dvorak）の文字キーでローマ字入力するか。
+    /// かな入力（日本語入力）の配列（`flick` / `qwerty` / `dvorak`）。
     ///
-    /// オンのときは英字ページの文字を `InputAction::Key` としてセッションへ流し、
-    /// ローマ字テーブルでかなに変換する（`k` `a` → `か`）。オフのときは従来どおり
-    /// 英字をそのまま入力する。配列が変わってもローマ字テーブルは共通なので、
-    /// Dvorak でも同じ経路で日本語が打てる（#58）。
-    pub alphabet_romaji: bool,
+    /// `qwerty` / `dvorak` ではかなページに英字配列を描き、打った文字を
+    /// `InputAction::Key` としてセッションへ流してローマ字からかなに変換する。
+    /// かなへの変換は Desktop と同じ共通テーブルなので、配列が違っても経路は 1 本（#58）。
+    pub kana_layout: KanaLayout,
     /// 初回起動時のチュートリアルを完了済みか。
     pub onboarding_completed: bool,
     /// 最後に通知したリリースの識別子（`tag@sha256`）。二重通知を防ぐ。
@@ -275,7 +302,7 @@ impl Default for AndroidConfig {
             alphabet_toolbar: true,
             auto_switch_input_type: true,
             alphabet_layout: AlphabetLayout::Qwerty,
-            alphabet_romaji: false,
+            kana_layout: KanaLayout::Flick,
             onboarding_completed: false,
             last_notified_tag: String::new(),
             last_update_check_ms: 0,
@@ -717,7 +744,7 @@ auto_return_to_japanese = true
             alphabet_toolbar: false,
             auto_switch_input_type: false,
             alphabet_layout: AlphabetLayout::Dvorak,
-            alphabet_romaji: true,
+            kana_layout: KanaLayout::Dvorak,
             onboarding_completed: true,
             last_notified_tag: "v0.4.0@abcd".to_string(),
             last_update_check_ms: 1_700_000_000_000,

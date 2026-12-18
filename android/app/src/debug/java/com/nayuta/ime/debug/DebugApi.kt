@@ -532,7 +532,8 @@ class DebugApi(private val context: Context) {
                 "alphabet_layout" -> NayutaSettings.alphabetLayoutMode = value.asInt()
                     ?: throw DebugToolException("alphabet_layout は数値", code = "bad_argument")
 
-                "alphabet_romaji" -> NayutaSettings.alphabetRomajiEnabled = boolSetting(key, value)
+                "kana_layout" -> NayutaSettings.kanaLayoutMode = value.asInt()
+                    ?: throw DebugToolException("kana_layout は数値", code = "bad_argument")
 
                 // 初回起動チュートリアルの完了フラグ（UI テストで出し分けるため）。
                 "onboarding_completed" ->
@@ -573,7 +574,7 @@ class DebugApi(private val context: Context) {
         "alphabet_toolbar" to NayutaSettings.alphabetToolbarEnabled,
         "auto_switch_input_type" to NayutaSettings.autoSwitchInputTypeEnabled,
         "alphabet_layout" to NayutaSettings.alphabetLayoutMode,
-        "alphabet_romaji" to NayutaSettings.alphabetRomajiEnabled,
+        "kana_layout" to NayutaSettings.kanaLayoutMode,
         "onboarding_completed" to NayutaSettings.onboardingCompleted,
         "user_dict_auto_learn" to NayutaSettings.userDictAutoLearnEnabled,
         "user_dict_prefer_top" to NayutaSettings.userDictPreferTopEnabled,

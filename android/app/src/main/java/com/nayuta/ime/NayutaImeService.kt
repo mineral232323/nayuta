@@ -23,9 +23,9 @@ import com.nayuta.ime.keyboard.AlphabetSettingsSnapshot
 import com.nayuta.ime.keyboard.AlphabetToolbarView
 import com.nayuta.ime.keyboard.CandidateView
 import com.nayuta.ime.keyboard.EditorContext
-import com.nayuta.ime.keyboard.EditorFieldKind
 import com.nayuta.ime.keyboard.EditorPort
 import com.nayuta.ime.keyboard.FlickDirection
+import com.nayuta.ime.keyboard.KanaArrangement
 import com.nayuta.ime.keyboard.FlickKeyboardView
 import com.nayuta.ime.keyboard.KanaMarks
 import com.nayuta.ime.keyboard.KeyboardColors
@@ -170,7 +170,8 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
                     NayutaSettings.KEY_ENGLISH_PREDICTION -> updateEnglishPredictions()
                     // 上部バーの中身だけが変わるのでキーボードは作り直さない
                     NayutaSettings.KEY_ALPHABET_TOOLBAR -> updateTopBar()
-                    NayutaSettings.KEY_ALPHABET_LAYOUT -> refreshKeyboardLayout()
+                    NayutaSettings.KEY_ALPHABET_LAYOUT,
+                    NayutaSettings.KEY_KANA_LAYOUT -> refreshKeyboardLayout()
                     else -> {
                         KeyboardColors.resolve(this)
                         setInputView(onCreateInputView())
@@ -552,7 +553,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
     // ------------------------------------------------------------------
 
     override fun onText(text: String) {
-        // 英字配列のローマ字入力（#58）が有効なら、英字もセッションへ流してかなにする。
+        // かな入力がローマ字配列（#58）なら、英字キーをセッションへ流してかなにする。
         if (romajiInputActive) {
             submitRomajiText(text)
             return
@@ -568,29 +569,26 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
     /**
      * 直接入力（日本語の未確定読みを通さない）扱いか。
      *
-     * 英字配列のローマ字入力（#58）が有効なときは、英字ページでも日本語入力として
+     * かな入力がローマ字配列（#58）のときは、かなページの英字キーでも日本語入力として
      * 扱うので直接入力にしない（スペース＝変換、⌫＝未確定の削除、候補バー表示などが
-     * かな入力と同じ経路になる）。
+     * フリックと同じ経路になる）。
      */
     private val directInputMode: Boolean
         get() = mode.isDirectInput && !romajiInputActive
 
     /**
-     * 英字キーをローマ字として扱うか（#58）。
+     * かな入力がローマ字配列か（#58）。
      *
-     * 設定 `alphabet_romaji` がオンのとき、英字ページの文字キーは
+     * 設定 `kana_layout` が QWERTY / Dvorak のとき、かなページの文字キーは
      * `InputAction::Key(KeyChar)` として流し、Rust のローマ字テーブルでかなに変換する。
-     * 入力欄が URL / メール / パスワード / 数値のときはローマ字にせず、従来どおり
-     * 直接入力を保つ（URL にかなを入れてしまわないように）。
+     * フリック（既定）ではキーがかなを直接出すので、従来どおり [commitDirectText] ではなく
+     * `InsertKana` の経路になる。
      */
     private val romajiInputActive: Boolean
-        get() = mode == KeyboardMode.ALPHABET &&
-            NayutaSettings.alphabetRomajiEnabled &&
-            ::alphabetController.isInitialized &&
-            alphabetController.editorContext.fieldKind == EditorFieldKind.TEXT
+        get() = mode == KeyboardMode.KANA && NayutaSettings.kanaLayoutIsRomaji
 
     /**
-     * 英字キーの入力をローマ字としてセッションへ流す（#58）。
+     * かなページの英字キーをローマ字としてセッションへ流す（#58）。
      *
      * 物理キーボードの [onKeyDown] と同じく「小文字 + shift」で渡し、かなへの変換は
      * `nayuta-session` のローマ字テーブルに任せる。配列（QWERTY / Dvorak）はキーが
@@ -609,6 +607,8 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         }
         if (actions.isEmpty()) return
         submitSessionActionChain(actions)
+        // ローマ字入力は onDirectText を通らないので、1 文字ぶんの手動 Shift をここで消費する。
+        if (alphabetController.consumeManualShift(currentAlphabetSettings())) refreshKeyboardLayout()
         updateTopBar()
     }
 
@@ -949,6 +949,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         numberRow = NayutaSettings.numberRowEnabled,
         editorContext = alphabetController.editorContext,
         arrangement = alphabetArrangement(),
+        kanaArrangement = kanaArrangement(),
     )
 
     /** 設定値から英字配列を決める。 */
@@ -956,6 +957,13 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         NayutaSettings.ALPHABET_LAYOUT_TWELVE_KEY -> AlphabetArrangement.TWELVE_KEY
         NayutaSettings.ALPHABET_LAYOUT_DVORAK -> AlphabetArrangement.DVORAK
         else -> AlphabetArrangement.QWERTY
+    }
+
+    /** 設定値からかな入力の配列を決める。 */
+    private fun kanaArrangement(): KanaArrangement = when (NayutaSettings.kanaLayoutMode) {
+        NayutaSettings.KANA_LAYOUT_QWERTY -> KanaArrangement.QWERTY
+        NayutaSettings.KANA_LAYOUT_DVORAK -> KanaArrangement.DVORAK
+        else -> KanaArrangement.FLICK
     }
 
     /** 現在のモード・Shift 状態でキーボードを作り直す。 */

@@ -32,6 +32,19 @@ enum class AlphabetArrangement {
     TWELVE_KEY,
 }
 
+/**
+ * かな入力（日本語入力）の配列。
+ *
+ * - [FLICK]: 12 キーフリック（既定）。キーはかなを直接出す
+ * - [QWERTY] / [DVORAK]: かなページに英字配列を描き、打った英字をローマ字として
+ *   セッションへ流してかなに変換する（`k` `a` → `か`）
+ */
+enum class KanaArrangement {
+    FLICK,
+    QWERTY,
+    DVORAK,
+}
+
 /** キーボードの入力方式。 */
 enum class InputBehavior {
     /** 12 キーフリック入力（かな・数字テンキー・英字 12 キー）。 */

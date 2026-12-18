@@ -448,6 +448,46 @@ class AlphabetLayoutsTest {
     }
 
     @Test
+    fun `かな入力の配列は flick qwerty dvorak を切り替えられる`() {
+        // 既定はフリックのまま（かな 12 キー）
+        assertEquals(
+            KeyboardLayouts.forMode(KeyboardMode.KANA),
+            KeyboardLayouts.forMode(KeyboardMode.KANA, kanaArrangement = KanaArrangement.FLICK),
+        )
+
+        // かな QWERTY は英字配列をかなページとして描く
+        val qwerty = KeyboardLayouts.forMode(
+            mode = KeyboardMode.KANA,
+            numberRow = false,
+            kanaArrangement = KanaArrangement.QWERTY,
+        )
+        assertEquals(InputBehavior.QWERTY, qwerty.inputBehavior)
+        assertEquals(listOf("q", "w", "e", "r", "t", "y", "u", "i", "o", "p"), qwerty.rows[0].keys.map { it.label })
+        // 下段はかな用のモードキー（あa）とスペース（＝変換）をそのまま使う
+        val bottom = qwerty.rows.last().keys.map { it.label }
+        assertTrue(bottom.contains("あa"))
+        assertTrue(bottom.contains("Space"))
+
+        // かな Dvorak は Dvorak の並び
+        val dvorak = KeyboardLayouts.forMode(
+            mode = KeyboardMode.KANA,
+            numberRow = false,
+            kanaArrangement = KanaArrangement.DVORAK,
+        )
+        assertEquals(InputBehavior.QWERTY, dvorak.inputBehavior)
+        assertTrue(dvorak.rows.first().keys.map { it.label }.contains("'"))
+
+        // 英字ページは英字配列の設定だけで決まる（かな配列の影響を受けない）
+        assertEquals(
+            KeyboardLayouts.forMode(KeyboardMode.ALPHABET),
+            KeyboardLayouts.forMode(
+                mode = KeyboardMode.ALPHABET,
+                kanaArrangement = KanaArrangement.DVORAK,
+            ),
+        )
+    }
+
+    @Test
     fun `forMode は入力欄とシフトを反映し 12 キーへ切り替えられる`() {
         val alphabet = KeyboardLayouts.forMode(KeyboardMode.ALPHABET)
         assertEquals(InputBehavior.QWERTY, alphabet.inputBehavior)

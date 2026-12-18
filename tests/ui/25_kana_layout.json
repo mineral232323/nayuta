@@ -1,0 +1,164 @@
+{
+  "name": "かな入力を QWERTY / Dvorak にする（issue #58）",
+  "description": "設定「かな入力の配列」を QWERTY / Dvorak にすると、かなページが英字配列になり、打った英字がローマ字としてかなに変換される。フリックに戻すと従来どおり、英字ページは英語のまま。",
+  "steps": [
+    {
+      "set": {
+        "live_delay_ms": 0,
+        "auto_capitalize": false,
+        "kana_layout": 1,
+        "alphabet_layout": 0
+      }
+    },
+    {
+      "clear": true
+    },
+    {
+      "clear_editor": true
+    },
+    {
+      "press": "KANA_TOGGLE"
+    },
+    {
+      "expect": {
+        "mode": "KANA"
+      }
+    },
+    {
+      "tap": "k"
+    },
+    {
+      "expect": {
+        "reading": ""
+      }
+    },
+    {
+      "tap": "a"
+    },
+    {
+      "expect": {
+        "reading": "か"
+      }
+    },
+    {
+      "tap": "k"
+    },
+    {
+      "tap": "a"
+    },
+    {
+      "expect": {
+        "reading": "かか"
+      }
+    },
+    {
+      "commit": true
+    },
+    {
+      "expect": {
+        "editor_contains": "かか"
+      }
+    },
+    {
+      "clear": true
+    },
+    {
+      "clear_editor": true
+    },
+    {
+      "set": {
+        "kana_layout": 2
+      }
+    },
+    {
+      "tap": "k"
+    },
+    {
+      "tap": "a"
+    },
+    {
+      "expect": {
+        "reading": "か"
+      }
+    },
+    {
+      "commit": true
+    },
+    {
+      "expect": {
+        "editor_contains": "か"
+      }
+    },
+    {
+      "clear": true
+    },
+    {
+      "clear_editor": true
+    },
+    {
+      "set": {
+        "kana_layout": 1
+      }
+    },
+    {
+      "press": "ALPHABET_TOGGLE"
+    },
+    {
+      "expect": {
+        "mode": "ALPHABET"
+      }
+    },
+    {
+      "tap": "k"
+    },
+    {
+      "tap": "a"
+    },
+    {
+      "expect": {
+        "reading": "",
+        "editor_contains": "ka"
+      }
+    },
+    {
+      "clear": true
+    },
+    {
+      "clear_editor": true
+    },
+    {
+      "set": {
+        "kana_layout": 0
+      }
+    },
+    {
+      "press": "KANA_TOGGLE"
+    },
+    {
+      "expect": {
+        "mode": "KANA"
+      }
+    },
+    {
+      "flick": "か",
+      "direction": "center"
+    },
+    {
+      "expect": {
+        "reading": "か"
+      }
+    },
+    {
+      "clear": true
+    },
+    {
+      "clear_editor": true
+    },
+    {
+      "set": {
+        "kana_layout": 0,
+        "alphabet_layout": 0
+      }
+    }
+  ]
+}

@@ -215,13 +215,6 @@ internal object SettingsCatalogFallback {
                     "android.alphabet_layout",
                 ),
                 toggle(
-                    "alphabet_romaji",
-                    "英字配列でローマ字入力",
-                    "QWERTY / Dvorak の英字キーでローマ字入力します（k a → か）。オフのときは英字をそのまま入力します。",
-                    SCOPE_ANDROID,
-                    "android.alphabet_romaji",
-                ),
-                toggle(
                     "number_row",
                     "数字行を表示",
                     "キーボードの最上段に数字キーを並べます。",
@@ -256,6 +249,14 @@ internal object SettingsCatalogFallback {
             "キーボード・操作",
             "キーの大きさ・操作・外観と、キー割り当てを決めます。",
             listOf(
+                choice(
+                    "kana_layout",
+                    "かな入力の配列",
+                    "日本語入力のキー配列。QWERTY / Dvorak はローマ字でかなを打ちます（k a → か）。",
+                    listOf("flick" to "フリック", "qwerty" to "QWERTY", "dvorak" to "Dvorak"),
+                    SCOPE_ANDROID,
+                    "android.kana_layout",
+                ),
                 choice(
                     "key_height",
                     "キーの高さ",

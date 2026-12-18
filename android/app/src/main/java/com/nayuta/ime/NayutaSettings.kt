@@ -55,7 +55,7 @@ object NayutaSettings {
     const val KEY_ALPHABET_TOOLBAR = "alphabet_toolbar"
     const val KEY_AUTO_SWITCH_INPUT_TYPE = "auto_switch_input_type"
     const val KEY_ALPHABET_LAYOUT = "alphabet_layout"
-    const val KEY_ALPHABET_ROMAJI = "alphabet_romaji"
+    const val KEY_KANA_LAYOUT = "kana_layout"
 
     // ---- 既定値 ----
     const val DEFAULT_LIVE_DELAY = 500
@@ -88,8 +88,33 @@ object NayutaSettings {
     const val DEFAULT_AUTO_SWITCH_INPUT_TYPE = true
     const val DEFAULT_ALPHABET_LAYOUT = 0 // 0=QWERTY / 1=12 キーフリック英字 / 2=Dvorak
 
-    /** 英字配列でのローマ字入力の既定値（従来どおり英字は直接入力）。 */
-    const val DEFAULT_ALPHABET_ROMAJI = false
+    /** かな入力の配列の既定値（従来どおり 12 キーフリック）。 */
+    const val DEFAULT_KANA_LAYOUT = 0
+
+    /** かな入力の配列の保存値（[kanaLayoutMode] に入る値）。 */
+    const val KANA_LAYOUT_FLICK = 0
+    const val KANA_LAYOUT_QWERTY = 1
+    const val KANA_LAYOUT_DVORAK = 2
+
+    private const val KANA_LAYOUT_MAX = KANA_LAYOUT_DVORAK
+
+    /** かな入力の配列の設定画面での並び（保存値ではなく表示順）。 */
+    val KANA_LAYOUT_LABELS = listOf("フリック", "QWERTY", "Dvorak")
+
+    /** 設定画面の並び順 → 保存値。設定画面と保存値の対応を 1 箇所に持つ。 */
+    private val KANA_LAYOUT_ORDER = intArrayOf(
+        KANA_LAYOUT_FLICK,
+        KANA_LAYOUT_QWERTY,
+        KANA_LAYOUT_DVORAK,
+    )
+
+    /** 保存値 → 設定画面の並び順。 */
+    fun kanaLayoutIndex(mode: Int): Int =
+        KANA_LAYOUT_ORDER.indexOf(mode).let { if (it < 0) 0 else it }
+
+    /** 設定画面の並び順 → 保存値。 */
+    fun kanaLayoutModeOf(index: Int): Int =
+        KANA_LAYOUT_ORDER.getOrElse(index) { KANA_LAYOUT_FLICK }
 
     /** 英字キーボードの配列の保存値（[alphabetLayoutMode] に入る値）。 */
     const val ALPHABET_LAYOUT_QWERTY = 0
@@ -466,10 +491,21 @@ object NayutaSettings {
             it.setAndroid("auto_switch_input_type", value)
         }
 
-    /** 英字配列（QWERTY / Dvorak）の文字キーでローマ字入力するか（#58）。 */
-    var alphabetRomajiEnabled: Boolean
-        get() = androidBool("alphabet_romaji", DEFAULT_ALPHABET_ROMAJI)
-        set(value) = update(KEY_ALPHABET_ROMAJI) { it.setAndroid("alphabet_romaji", value) }
+    /**
+     * かな入力（日本語入力）の配列（0=フリック / 1=QWERTY / 2=Dvorak）。
+     *
+     * QWERTY / Dvorak ではかなページに英字配列を描き、打った英字をローマ字として
+     * セッションへ流してかなに変換する（#58）。
+     */
+    var kanaLayoutMode: Int
+        get() = kanaLayoutIndexOf(androidString("kana_layout")).coerceIn(0, KANA_LAYOUT_MAX)
+        set(value) = update(KEY_KANA_LAYOUT) { config ->
+            config.setAndroid("kana_layout", kanaLayoutNameOf(value.coerceIn(0, KANA_LAYOUT_MAX)))
+        }
+
+    /** かな入力がローマ字配列（QWERTY / Dvorak）か。 */
+    val kanaLayoutIsRomaji: Boolean
+        get() = kanaLayoutMode != KANA_LAYOUT_FLICK
 
     /** 英字キーボードの配列（0=QWERTY / 1=12 キーフリック英字 / 2=Dvorak）。 */
     var alphabetLayoutMode: Int
@@ -531,5 +567,18 @@ object NayutaSettings {
         ALPHABET_LAYOUT_TWELVE_KEY -> "twelve_key"
         ALPHABET_LAYOUT_DVORAK -> "dvorak"
         else -> "qwerty"
+    }
+
+    /** `flick` / `qwerty` / `dvorak` → 0..2（保存値の並びは [KANA_LAYOUT_*]）。 */
+    private fun kanaLayoutIndexOf(name: String?): Int = when (name) {
+        "qwerty" -> KANA_LAYOUT_QWERTY
+        "dvorak" -> KANA_LAYOUT_DVORAK
+        else -> DEFAULT_KANA_LAYOUT
+    }
+
+    private fun kanaLayoutNameOf(mode: Int): String = when (mode) {
+        KANA_LAYOUT_QWERTY -> "qwerty"
+        KANA_LAYOUT_DVORAK -> "dvorak"
+        else -> "flick"
     }
 }

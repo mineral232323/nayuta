@@ -955,8 +955,9 @@ object KeyboardLayouts {
     /**
      * モード指定の組み立て（Enter アクション等を反映）。
      *
-     * かな・数字テンキーは従来どおり（[InputBehavior.FLICK]）で、英字と記号ページだけが
-     * QWERTY / 入力欄連動になる。
+     * かなは [kanaArrangement] で配列を選べる（フリック / かな QWERTY / かな Dvorak）。
+     * QWERTY / Dvorak を選んだときは英字配列をかなページとして描くので、入力方式は
+     * [InputBehavior.QWERTY] になる。英字と記号ページは従来どおり。
      */
     fun forMode(
         mode: KeyboardMode,
@@ -966,8 +967,25 @@ object KeyboardLayouts {
         use12KeyAlphabet: Boolean = false,
         arrangement: AlphabetArrangement =
             if (use12KeyAlphabet) AlphabetArrangement.TWELVE_KEY else AlphabetArrangement.QWERTY,
+        kanaArrangement: KanaArrangement = KanaArrangement.FLICK,
     ): KeyboardLayout = when (mode) {
-        KeyboardMode.KANA -> KeyboardLayout(kanaRows)
+        KeyboardMode.KANA -> when (kanaArrangement) {
+            KanaArrangement.FLICK -> KeyboardLayout(kanaRows)
+            KanaArrangement.QWERTY -> alphabetQwerty(
+                shiftState = shiftState,
+                numberRow = numberRow,
+                editorContext = editorContext,
+                arrangement = AlphabetArrangement.QWERTY,
+            )
+
+            KanaArrangement.DVORAK -> alphabetQwerty(
+                shiftState = shiftState,
+                numberRow = numberRow,
+                editorContext = editorContext,
+                arrangement = AlphabetArrangement.DVORAK,
+            )
+        }
+
         KeyboardMode.ALPHABET -> alphabet(
             shiftState = shiftState,
             numberRow = numberRow,
