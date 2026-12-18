@@ -5,7 +5,7 @@
     {"set": {"live_delay_ms": 0}},
     {"clear": true},
     {"press": "KANA_TOGGLE"},
-    {"flick": "つ", "direction": "center"},
+    {"flick": "た", "direction": "up"},
     {"flick": "小゛", "direction": "center"},
     {"expect": {"reading": "っ"}},
     {"flick": "小゛", "direction": "center"},

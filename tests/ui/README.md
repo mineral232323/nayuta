@@ -34,6 +34,7 @@ JSON 1 ファイル = 1 ケース。実機のキーボードを**本物のタッ
 | `wait` | `{"ms": 500}` または `{"until": {"state": "CONVERTING"}, "timeout_ms": 5000}` |
 | `reset` / `clear` / `commit` | 未確定の破棄・確定 |
 | `clear_editor` | 入力欄のテキストも消す。ケースをまたいでも「消えたこと」を検証できる |
+| `open_editor` | テスト入力画面を開く。`{"hero": true, "field_lines": 2}` で撮影用レイアウト |
 
 ### 期待値
 

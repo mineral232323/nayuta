@@ -284,6 +284,18 @@ def print_doctor(report: dict) -> None:
 def cmd_start(args) -> int:
     port = port_of(args)
     report = doctor(port, fix=True, open_editor=not args.no_open)
+    # 撮影用のレイアウトで開き直す（doctor が素の画面を開いたあとに適用する）
+    if getattr(args, "hero", False) or getattr(args, "field_lines", None) is not None:
+        payload: dict = {}
+        if args.hero:
+            payload["hero"] = True
+        if args.field_lines is not None:
+            payload["field_lines"] = args.field_lines
+        try:
+            call("open_editor", payload, port=port)
+            report["actions"].append("opened with --hero layout")
+        except CliError as err:
+            report["checks"].append({"name": "hero layout", "ok": False, "detail": err.message})
     if as_json(args):
         print_json(report)
     else:
@@ -396,7 +408,12 @@ def cmd_segment(args) -> int:
 
 
 def cmd_open(args) -> int:
-    return _action(args, "open_editor", {})
+    payload: dict = {}
+    if args.hero:
+        payload["hero"] = True
+    if args.field_lines is not None:
+        payload["field_lines"] = args.field_lines
+    return _action(args, "open_editor", payload)
 
 
 def cmd_convert(args) -> int:
@@ -695,6 +712,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = add("start", cmd_start, "IME を有効化して接続する（--fix 相当）")
     p.add_argument("--no-open", action="store_true", help="テスト入力画面を開かない")
+    p.add_argument(
+        "--hero",
+        action="store_true",
+        help="入力欄をキーボードの直前へ寄せた撮影用レイアウトで開く",
+    )
+    p.add_argument("--field-lines", type=int, default=None, help="入力欄の行数（既定 6・--hero で 2）")
 
     add("status", cmd_status, "接続と IME の状態を検査する")
     add("state", cmd_state, "IME の状態を JSON で出す")
@@ -735,7 +758,13 @@ def build_parser() -> argparse.ArgumentParser:
     p = add("segment", cmd_segment, "単語モードの区切りを動かす")
     p.add_argument("direction", choices=["left", "right"])
 
-    add("open", cmd_open, "テスト入力画面を開く")
+    p = add("open", cmd_open, "テスト入力画面を開く")
+    p.add_argument(
+        "--hero",
+        action="store_true",
+        help="入力欄をキーボードの直前へ寄せる（撮影用・説明文なし）",
+    )
+    p.add_argument("--field-lines", type=int, default=None, help="入力欄の行数（既定 6・--hero で 2）")
 
     p = add("convert", cmd_convert, "変換エンジン単体を実行する")
     p.add_argument("reading")
