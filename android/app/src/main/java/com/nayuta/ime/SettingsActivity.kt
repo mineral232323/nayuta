@@ -652,12 +652,6 @@ class SettingsActivity : AppCompatActivity() {
             ) { index -> NayutaSettings.alphabetLayoutMode = NayutaSettings.alphabetLayoutModeOf(index) },
             toggleRow(
                 category,
-                "alphabet_romaji",
-                get = { NayutaSettings.alphabetRomajiEnabled },
-                set = { on -> NayutaSettings.alphabetRomajiEnabled = on },
-            ),
-            toggleRow(
-                category,
                 "number_row",
                 get = { NayutaSettings.numberRowEnabled },
                 set = { on -> NayutaSettings.numberRowEnabled = on },
@@ -728,6 +722,11 @@ class SettingsActivity : AppCompatActivity() {
 
         contentColumn.addView(ui.sectionHeader("キー"))
         addCard(
+            choiceRow(
+                category,
+                "kana_layout",
+                selected = NayutaSettings.kanaLayoutIndex(NayutaSettings.kanaLayoutMode),
+            ) { index -> NayutaSettings.kanaLayoutMode = NayutaSettings.kanaLayoutModeOf(index) },
             choiceRow(category, "key_height", selected = NayutaSettings.keyHeightIndex) { index ->
                 NayutaSettings.keyHeightIndex = index
             },

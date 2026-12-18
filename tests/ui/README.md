@@ -30,7 +30,7 @@ JSON 1 ファイル = 1 ケース。実機のキーボードを**本物のタッ
 | `set_reading` | 読みを置き換える（セットアップ用） |
 | `select` | 候補の index |
 | `segment` | `left` / `right`（単語モードの区切り調整） |
-| `set` | 設定（`live_delay_ms` / `english` / `key_height` / `theme` / `number_row` / `auto_capitalize` / `double_space_period` / `space_swipe_cursor` / `delete_swipe_word` / `english_prediction` / `alphabet_toolbar` / `auto_switch_input_type` / `alphabet_layout` / `alphabet_romaji` …） |
+| `set` | 設定（`live_delay_ms` / `english` / `key_height` / `theme` / `number_row` / `auto_capitalize` / `double_space_period` / `space_swipe_cursor` / `delete_swipe_word` / `english_prediction` / `alphabet_toolbar` / `auto_switch_input_type` / `alphabet_layout` / `kana_layout` …） |
 | `wait` | `{"ms": 500}` または `{"until": {"state": "CONVERTING"}, "timeout_ms": 5000}` |
 | `reset` / `clear` / `commit` | 未確定の破棄・確定 |
 | `clear_editor` | 入力欄のテキストも消す。ケースをまたいでも「消えたこと」を検証できる |

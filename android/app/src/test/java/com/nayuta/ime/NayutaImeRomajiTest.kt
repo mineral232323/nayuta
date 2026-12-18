@@ -11,11 +11,11 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
 /**
- * 英字配列（QWERTY / Dvorak）でのローマ字入力（#58）のテスト。
+ * かな入力の配列を QWERTY / Dvorak にしたときのローマ字入力（#58）のテスト。
  *
- * ローマ字からかなへの変換そのものは Rust のローマ字テーブル
- * （`crates/nayuta-session/src/romaji.rs`）が行うので、ここでは「英字ページの文字キーが
- * 直接入力ではなく `InputAction::Key(KeyChar)` としてセッションへ流れるか」だけを見る。
+ * かなへの変換そのものは Rust のローマ字テーブル（`crates/nayuta-session/src/romaji.rs`）が
+ * 行うので、ここでは「かなページの文字キーが `InsertKana` ではなく
+ * `InputAction::Key(KeyChar)` として流れるか」だけを見る。
  *
  * セッションは [com.nayuta.ime.rust.FakeRustBridge] なので、`Key` の 1 文字は
  * 読みに積まれる（本物のローマ字テーブルは通らない）。
@@ -36,22 +36,22 @@ class NayutaImeRomajiTest {
     @After
     fun tearDown() = ime.tearDown()
 
-    /** 英字ページを開く（自動切り替えで開いていれば何もしない）。 */
-    private fun alphabetPage() {
-        if (ime.mode() != "ALPHABET") {
-            ime.service.onAlphabetToggle()
+    /** かなページを開く（すでに開いていれば何もしない）。 */
+    private fun kanaPage() {
+        if (ime.mode() != "KANA") {
+            ime.service.onKanaToggle()
             ime.drain()
         }
-        assertEquals("英字ページを開けていない", "ALPHABET", ime.mode())
+        assertEquals("かなページを開けていない", "KANA", ime.mode())
     }
 
     /** セッションへ流した `Key` のアクション（JSON）だけを取り出す。 */
     private fun keyActions(): List<String> = ime.bridge.actions.filter { it.contains("\"Key\"") }
 
     @Test
-    fun `ローマ字入力では英字キーを Key として流す`() {
-        NayutaSettings.alphabetRomajiEnabled = true
-        alphabetPage()
+    fun `かな QWERTY では英字キーを Key として流す`() {
+        NayutaSettings.kanaLayoutMode = NayutaSettings.KANA_LAYOUT_QWERTY
+        kanaPage()
 
         ime.service.onText("k")
         ime.drain()
@@ -65,22 +65,21 @@ class NayutaImeRomajiTest {
     }
 
     @Test
-    fun `ローマ字入力がオフなら従来どおり英字を直接入力する`() {
-        NayutaSettings.alphabetRomajiEnabled = false
-        alphabetPage()
+    fun `フリックなら従来どおりかなを直接積む`() {
+        NayutaSettings.kanaLayoutMode = NayutaSettings.KANA_LAYOUT_FLICK
+        kanaPage()
 
-        ime.service.onText("k")
+        ime.service.onText("か")
         ime.drain()
 
-        assertTrue("そのまま確定する（実際: ${ime.committed}）", ime.committed.contains("k"))
-        assertTrue("セッションへは流さない（実際: ${ime.bridge.actions}）", keyActions().isEmpty())
+        assertEquals("読みに積まれる", "か", ime.reading())
+        assertTrue("セッションへは Key を流さない（実際: ${ime.bridge.actions}）", keyActions().isEmpty())
     }
 
     @Test
-    fun `Dvorak でも同じ経路でセッションへ流す`() {
-        NayutaSettings.alphabetRomajiEnabled = true
-        NayutaSettings.alphabetLayoutMode = NayutaSettings.ALPHABET_LAYOUT_DVORAK
-        alphabetPage()
+    fun `かな Dvorak でも同じ経路でセッションへ流す`() {
+        NayutaSettings.kanaLayoutMode = NayutaSettings.KANA_LAYOUT_DVORAK
+        kanaPage()
 
         // キーの位置ではなく「そのキーが出す文字」が流れるので、配列が違っても同じ経路になる。
         ime.service.onText("t")
@@ -94,24 +93,25 @@ class NayutaImeRomajiTest {
     }
 
     @Test
-    fun `URL 欄ではローマ字にせず直接入力する`() {
-        NayutaSettings.alphabetRomajiEnabled = true
-        ime.startInput(inputType = NayutaImeTestHarness.TYPE_TEXT_URI)
-        alphabetPage()
+    fun `英字ページはローマ字にしない`() {
+        NayutaSettings.kanaLayoutMode = NayutaSettings.KANA_LAYOUT_QWERTY
+        ime.service.onAlphabetToggle()
+        ime.drain()
+        assertEquals("ALPHABET", ime.mode())
 
         ime.service.onText("k")
         ime.drain()
 
-        assertTrue("URL はそのまま確定する（実際: ${ime.committed}）", ime.committed.contains("k"))
-        assertEquals("読みには積まない", "", ime.reading())
+        assertTrue("英字ページはそのまま確定する（実際: ${ime.committed}）", ime.committed.contains("k"))
+        assertTrue("セッションへは流さない（実際: ${ime.bridge.actions}）", keyActions().isEmpty())
     }
 
     @Test
     fun `ユーザーが押した Shift は修飾として渡す`() {
         // 自動大文字化を切って、Shift の状態をユーザー操作だけで決める。
         NayutaSettings.autoCapitalizeEnabled = false
-        NayutaSettings.alphabetRomajiEnabled = true
-        alphabetPage()
+        NayutaSettings.kanaLayoutMode = NayutaSettings.KANA_LAYOUT_QWERTY
+        kanaPage()
 
         ime.service.onShift()
         ime.drain()
@@ -124,5 +124,6 @@ class NayutaImeRomajiTest {
             "Shift 付きのキーとして流れる（実際: ${ime.bridge.actions}）",
             keyActions().any { it.contains("\"Char\":\"k\"") && it.contains("\"shift\":true") },
         )
+        assertEquals("1 文字で Shift は解除される", "OFF", ime.snapshot()["shiftState"])
     }
 }

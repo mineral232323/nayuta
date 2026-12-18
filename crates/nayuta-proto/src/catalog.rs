@@ -367,13 +367,6 @@ impl SettingsCatalog {
                         Some("android.alphabet_layout"),
                     ),
                     toggle(
-                        "alphabet_romaji",
-                        "英字配列でローマ字入力",
-                        "QWERTY / Dvorak の英字キーでローマ字入力します（k a → か）。オフのときは英字をそのまま入力します。",
-                        Android,
-                        Some("android.alphabet_romaji"),
-                    ),
-                    toggle(
                         "number_row",
                         "数字行を表示",
                         "キーボードの最上段に数字キーを並べます。",
@@ -408,6 +401,18 @@ impl SettingsCatalog {
                 "キーボード・操作",
                 "キーの大きさ・操作・外観と、キー割り当てを決めます。",
                 vec![
+                    choice(
+                        "kana_layout",
+                        "かな入力の配列",
+                        "日本語入力のキー配列。QWERTY / Dvorak はローマ字でかなを打ちます（k a → か）。",
+                        &[
+                            ("flick", "フリック"),
+                            ("qwerty", "QWERTY"),
+                            ("dvorak", "Dvorak"),
+                        ],
+                        Android,
+                        Some("android.kana_layout"),
+                    ),
                     choice(
                         "key_height",
                         "キーの高さ",
@@ -863,7 +868,7 @@ mod tests {
         assert!(android_ids.contains(&"key_height"));
         assert!(android_ids.contains(&"flick_sensitivity"));
         assert!(android_ids.contains(&"alphabet_layout"));
-        assert!(android_ids.contains(&"alphabet_romaji"));
+        assert!(android_ids.contains(&"kana_layout"));
         // Desktop 固有の項目は出ない。
         assert!(!android_ids.contains(&"intra_threads"));
         assert!(!android_ids.contains(&"keymap"));
