@@ -464,7 +464,10 @@ internal class FakeRustBridge(
 
     private fun insertKana(session: FakeSession, text: String): String {
         var committed: String? = null
-        if (session.state == "LiveConverted" || session.state == "SegmentConverting") {
+        if (session.state == "LiveConverted") {
+            // ライブ変換中は確定せず、読みを保ったまま Composing へ戻す（Rust と同じ）。
+            session.clearSegments()
+        } else if (session.state == "SegmentConverting") {
             committed = session.surfaces().joinToString("").ifEmpty { null }
             session.clearSegments()
         }
@@ -554,7 +557,24 @@ internal class FakeRustBridge(
 
     private fun backspace(session: FakeSession): String = when (session.state) {
         "Idle" -> PASSTHROUGH
-        "LiveConverted", "SegmentConverting" -> {
+        "LiveConverted" -> {
+            // ライブ変換中の ⌫ は変換の取り消しではなく 1 文字削除（Rust と同じ）
+            session.clearSegments()
+            session.state = "Composing"
+            session.cursor = session.reading.length
+            if (session.reading.isNotEmpty()) {
+                session.reading.deleteCharAt(session.cursor - 1)
+                session.cursor--
+            }
+            if (session.reading.isEmpty()) {
+                session.reset()
+                emptyUi(true)
+            } else {
+                composingUi(session)
+            }
+        }
+
+        "SegmentConverting" -> {
             // 文節モードを抜けて読みの編集に戻る（文字は消さない）
             session.clearSegments()
             session.state = "Composing"

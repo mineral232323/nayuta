@@ -593,9 +593,12 @@ impl Session {
 
     /// かな直接挿入（Android のフリック / QWERTY ソフトキーボード）。
     ///
-    /// 変換中なら先に確定し、`Composing` のカーソル位置へ `text` を差し込む。ローマ字の
-    /// 途中入力は捨てる（かな入力と混ざると自動英字切替が壊れるため）。`text` が単独の
-    /// 濁点 / 半濁点（`゛` / `゜`）なら、直前 1 文字を濁音 / 半濁音へ置き換える。
+    /// ライブ変換中は確定せず、読みを保ったまま `Composing` へ戻して続けて打てるようにする
+    /// （Desktop の `key_live` と同じ）。文節変換中（変換キーで候補を選んでいる最中）と
+    /// 一時英字入力中は、かなを打つ前に未確定を確定させる。`Composing` のカーソル位置へ
+    /// `text` を差し込み、ローマ字の途中入力は捨てる（かな入力と混ざると自動英字切替が
+    /// 壊れるため）。`text` が単独の濁点 / 半濁点（`゛` / `゜`）なら、直前 1 文字を
+    /// 濁音 / 半濁音へ置き換える。
     fn action_insert_kana(
         &mut self,
         text: &str,
@@ -603,13 +606,13 @@ impl Session {
         converter: &dyn Converter,
     ) -> UiUpdate {
         let mut committed = String::new();
-        if matches!(
-            self.state,
-            SessionState::LiveConverted
-                | SessionState::SegmentConverting
-                | SessionState::LatinComposing
-        ) {
-            committed = self.commit_pending(context(surrounding_context), converter);
+        match self.state {
+            // 打ち続けたら確定…ではなく、読みを保って Composing へ戻す（打鍵で確定しない）。
+            SessionState::LiveConverted => self.return_to_composing(),
+            SessionState::SegmentConverting | SessionState::LatinComposing => {
+                committed = self.commit_pending(context(surrounding_context), converter);
+            }
+            _ => {}
         }
         if text.is_empty() {
             let mut update = self.current_ui(true);
@@ -1150,7 +1153,7 @@ impl Session {
         key: &KeyEvent,
         surrounding_context: Option<&str>,
         converter: &dyn Converter,
-        _engine_status: EngineStatus,
+        engine_status: EngineStatus,
     ) -> UiUpdate {
         if key.modifiers.has_command() {
             return self.current_ui(false);
@@ -1212,7 +1215,13 @@ impl Session {
                 self.focus_initial_segment(true);
                 self.current_ui(true)
             }
-            KeyCode::Escape | KeyCode::Backspace | KeyCode::Muhenkan => {
+            // ライブ変換中の ⌫ は「変換の取り消し」ではなく 1 文字削除。読みを保ったまま
+            // `Composing` へ戻して、かな入力と同じ削除処理へ流す（削除後にタイマーも張り直す）。
+            KeyCode::Backspace => {
+                self.return_to_composing();
+                self.key_composing(key, surrounding_context, converter, engine_status)
+            }
+            KeyCode::Escape | KeyCode::Muhenkan => {
                 self.state = SessionState::Composing;
                 self.segments.clear();
                 self.selected.clear();

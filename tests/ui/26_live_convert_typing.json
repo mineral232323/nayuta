@@ -1,0 +1,31 @@
+{
+  "name": "ライブ変換中の入力で勝手に確定しない（打ち直しも）",
+  "description": "ライブ変換の候補が出ている間に次の 1 文字を打っても確定せず読みが伸び、⌫ は変換の取り消しではなく 1 文字削除として効く（消して打ち直しても確定していかない）。",
+  "steps": [
+    {"set": {"live_delay_ms": 1000}},
+    {"clear": true},
+    {"clear_editor": true},
+    {"press": "KANA_TOGGLE"},
+    {"expect": {"mode": "KANA"}},
+    {"flick": "は", "direction": "center"},
+    {"flick": "さ", "direction": "left"},
+    {"expect": {"reading": "はし", "state": "COMPOSING"}},
+    {"wait": {"until": {"state": "CONVERTING"}, "timeout_ms": 5000}},
+    {"flick": "わ", "direction": "left"},
+    {"expect": {"state": "COMPOSING", "reading": "はしを", "editor_not_contains": "橋"}},
+    {"wait": {"until": {"state": "CONVERTING"}, "timeout_ms": 5000}},
+    {"press": "DELETE"},
+    {"expect": {"state": "COMPOSING", "reading": "はし", "editor_not_contains": "橋を"}},
+    {"press": "DELETE"},
+    {"expect": {"state": "COMPOSING", "reading": "は"}},
+    {"flick": "さ", "direction": "left"},
+    {"expect": {"state": "COMPOSING", "reading": "はし"}},
+    {"press": "CONVERT"},
+    {"expect": {"state": "CONVERTING", "reading": "はし"}},
+    {"commit": true},
+    {"expect": {"reading": "", "state": "IDLE"}},
+    {"clear": true},
+    {"clear_editor": true},
+    {"set": {"live_delay_ms": 500}}
+  ]
+}
