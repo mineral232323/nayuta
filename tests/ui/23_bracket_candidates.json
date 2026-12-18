@@ -1,0 +1,22 @@
+{
+  "name": "括弧キーから他の括弧へ変換できる（#53）",
+  "description": "数字キーの括弧キーで（ を入れて変換すると、同じ開き括弧の別表記（「 『 【 など）が候補に並ぶこと。候補の中身は辞書・モデルに依存するので、先頭が入力した括弧であることと個数だけを見る。",
+  "steps": [
+    {"set": {"live_delay_ms": 0}},
+    {"clear": true},
+    {"press": "KANA_TOGGLE"},
+    {"press": "NUMBER_TOGGLE"},
+    {"flick": "（）", "direction": "center"},
+    {"expect": {"reading": "（"}},
+    {"press": "CONVERT"},
+    {"wait": {"until": {"state": "CONVERTING"}, "timeout_ms": 15000}},
+    {"expect": {"candidate0": "（", "candidate_count": {"gte": 3}}},
+
+    {"clear": true},
+    {"flick": "（）", "direction": "up"},
+    {"expect": {"reading": "）"}},
+    {"press": "CONVERT"},
+    {"wait": {"until": {"state": "CONVERTING"}, "timeout_ms": 15000}},
+    {"expect": {"candidate0": "）", "candidate_count": {"gte": 3}}}
+  ]
+}
