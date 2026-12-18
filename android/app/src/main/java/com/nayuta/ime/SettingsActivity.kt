@@ -652,6 +652,12 @@ class SettingsActivity : AppCompatActivity() {
             ) { index -> NayutaSettings.alphabetLayoutMode = NayutaSettings.alphabetLayoutModeOf(index) },
             toggleRow(
                 category,
+                "alphabet_romaji",
+                get = { NayutaSettings.alphabetRomajiEnabled },
+                set = { on -> NayutaSettings.alphabetRomajiEnabled = on },
+            ),
+            toggleRow(
+                category,
                 "number_row",
                 get = { NayutaSettings.numberRowEnabled },
                 set = { on -> NayutaSettings.numberRowEnabled = on },

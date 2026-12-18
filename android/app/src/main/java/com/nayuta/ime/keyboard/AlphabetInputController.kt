@@ -63,6 +63,15 @@ class AlphabetInputController(
     var shiftState: ShiftState = ShiftState.OFF
         private set
 
+    /**
+     * ユーザーが押した Shift か（自動大文字化による ON を含まない）。
+     *
+     * 英字配列のローマ字入力（#58）は、これが立っているときだけ「Shift + 英字＝一時英字」
+     * の逃げ道を使う。文頭の自動大文字化で勝手に英字モードへ入らないようにするため。
+     */
+    val shiftIsManual: Boolean
+        get() = manualShiftOn
+
     /** 現在の入力欄コンテキスト（`onStartInput` で更新される）。 */
     var editorContext: EditorContext = EditorContext()
         private set

@@ -239,6 +239,13 @@ pub struct AndroidConfig {
     pub auto_switch_input_type: bool,
     /// 英字キーボードの配列（`qwerty` / `dvorak` / `twelve_key`）。
     pub alphabet_layout: AlphabetLayout,
+    /// 英字配列（QWERTY / Dvorak）の文字キーでローマ字入力するか。
+    ///
+    /// オンのときは英字ページの文字を `InputAction::Key` としてセッションへ流し、
+    /// ローマ字テーブルでかなに変換する（`k` `a` → `か`）。オフのときは従来どおり
+    /// 英字をそのまま入力する。配列が変わってもローマ字テーブルは共通なので、
+    /// Dvorak でも同じ経路で日本語が打てる（#58）。
+    pub alphabet_romaji: bool,
     /// 初回起動時のチュートリアルを完了済みか。
     pub onboarding_completed: bool,
     /// 最後に通知したリリースの識別子（`tag@sha256`）。二重通知を防ぐ。
@@ -268,6 +275,7 @@ impl Default for AndroidConfig {
             alphabet_toolbar: true,
             auto_switch_input_type: true,
             alphabet_layout: AlphabetLayout::Qwerty,
+            alphabet_romaji: false,
             onboarding_completed: false,
             last_notified_tag: String::new(),
             last_update_check_ms: 0,
@@ -709,6 +717,7 @@ auto_return_to_japanese = true
             alphabet_toolbar: false,
             auto_switch_input_type: false,
             alphabet_layout: AlphabetLayout::Dvorak,
+            alphabet_romaji: true,
             onboarding_completed: true,
             last_notified_tag: "v0.4.0@abcd".to_string(),
             last_update_check_ms: 1_700_000_000_000,

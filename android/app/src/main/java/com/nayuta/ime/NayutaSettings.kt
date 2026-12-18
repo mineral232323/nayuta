@@ -55,6 +55,7 @@ object NayutaSettings {
     const val KEY_ALPHABET_TOOLBAR = "alphabet_toolbar"
     const val KEY_AUTO_SWITCH_INPUT_TYPE = "auto_switch_input_type"
     const val KEY_ALPHABET_LAYOUT = "alphabet_layout"
+    const val KEY_ALPHABET_ROMAJI = "alphabet_romaji"
 
     // ---- 既定値 ----
     const val DEFAULT_LIVE_DELAY = 500
@@ -86,6 +87,9 @@ object NayutaSettings {
     const val DEFAULT_ALPHABET_TOOLBAR = true
     const val DEFAULT_AUTO_SWITCH_INPUT_TYPE = true
     const val DEFAULT_ALPHABET_LAYOUT = 0 // 0=QWERTY / 1=12 キーフリック英字 / 2=Dvorak
+
+    /** 英字配列でのローマ字入力の既定値（従来どおり英字は直接入力）。 */
+    const val DEFAULT_ALPHABET_ROMAJI = false
 
     /** 英字キーボードの配列の保存値（[alphabetLayoutMode] に入る値）。 */
     const val ALPHABET_LAYOUT_QWERTY = 0
@@ -461,6 +465,11 @@ object NayutaSettings {
         set(value) = update(KEY_AUTO_SWITCH_INPUT_TYPE) {
             it.setAndroid("auto_switch_input_type", value)
         }
+
+    /** 英字配列（QWERTY / Dvorak）の文字キーでローマ字入力するか（#58）。 */
+    var alphabetRomajiEnabled: Boolean
+        get() = androidBool("alphabet_romaji", DEFAULT_ALPHABET_ROMAJI)
+        set(value) = update(KEY_ALPHABET_ROMAJI) { it.setAndroid("alphabet_romaji", value) }
 
     /** 英字キーボードの配列（0=QWERTY / 1=12 キーフリック英字 / 2=Dvorak）。 */
     var alphabetLayoutMode: Int

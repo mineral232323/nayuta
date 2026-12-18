@@ -23,6 +23,7 @@ import com.nayuta.ime.keyboard.AlphabetSettingsSnapshot
 import com.nayuta.ime.keyboard.AlphabetToolbarView
 import com.nayuta.ime.keyboard.CandidateView
 import com.nayuta.ime.keyboard.EditorContext
+import com.nayuta.ime.keyboard.EditorFieldKind
 import com.nayuta.ime.keyboard.EditorPort
 import com.nayuta.ime.keyboard.FlickDirection
 import com.nayuta.ime.keyboard.FlickKeyboardView
@@ -455,7 +456,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
             candidatesStart,
             candidatesEnd,
         )
-        if (::alphabetController.isInitialized && mode.isDirectInput) {
+        if (::alphabetController.isInitialized && directInputMode) {
             if (oldSelStart == newSelStart && oldSelEnd == newSelEnd) return
             // ダブルスペース時刻などを壊さず、自動大文字化と予測候補だけを追従させる
             if (alphabetController.syncAutoCapitalize(currentAlphabetSettings())) {
@@ -551,12 +552,64 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
     // ------------------------------------------------------------------
 
     override fun onText(text: String) {
+        // 英字配列のローマ字入力（#58）が有効なら、英字もセッションへ流してかなにする。
+        if (romajiInputActive) {
+            submitRomajiText(text)
+            return
+        }
         // 英字・記号・数字は日本語の未確定読み・変換を通さず直接コミットする
-        if (mode.isDirectInput) {
+        if (directInputMode) {
             commitDirectText(text)
             return
         }
         submitSessionAction(InputActions.insertKana(text))
+    }
+
+    /**
+     * 直接入力（日本語の未確定読みを通さない）扱いか。
+     *
+     * 英字配列のローマ字入力（#58）が有効なときは、英字ページでも日本語入力として
+     * 扱うので直接入力にしない（スペース＝変換、⌫＝未確定の削除、候補バー表示などが
+     * かな入力と同じ経路になる）。
+     */
+    private val directInputMode: Boolean
+        get() = mode.isDirectInput && !romajiInputActive
+
+    /**
+     * 英字キーをローマ字として扱うか（#58）。
+     *
+     * 設定 `alphabet_romaji` がオンのとき、英字ページの文字キーは
+     * `InputAction::Key(KeyChar)` として流し、Rust のローマ字テーブルでかなに変換する。
+     * 入力欄が URL / メール / パスワード / 数値のときはローマ字にせず、従来どおり
+     * 直接入力を保つ（URL にかなを入れてしまわないように）。
+     */
+    private val romajiInputActive: Boolean
+        get() = mode == KeyboardMode.ALPHABET &&
+            NayutaSettings.alphabetRomajiEnabled &&
+            ::alphabetController.isInitialized &&
+            alphabetController.editorContext.fieldKind == EditorFieldKind.TEXT
+
+    /**
+     * 英字キーの入力をローマ字としてセッションへ流す（#58）。
+     *
+     * 物理キーボードの [onKeyDown] と同じく「小文字 + shift」で渡し、かなへの変換は
+     * `nayuta-session` のローマ字テーブルに任せる。配列（QWERTY / Dvorak）はキーが
+     * どの文字を出すかだけの違いなので、同じ経路で Dvorak でも日本語が打てる。
+     */
+    private fun submitRomajiText(text: String) {
+        // 自動大文字化（文頭の Shift）はローマ字入力では無視する。ユーザーが押した
+        // Shift だけを渡し、その場合は Desktop と同じく一時英字（`shift_latin`）に入る。
+        val shift = alphabetController.shiftIsManual
+        val actions = text.mapNotNull { ch ->
+            if (ch.isISOControl()) {
+                null
+            } else {
+                InputActions.keyChar(ch.lowercaseChar(), shift = shift || ch.isUpperCase())
+            }
+        }
+        if (actions.isEmpty()) return
+        submitSessionActionChain(actions)
+        updateTopBar()
     }
 
     /**
@@ -565,6 +618,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
      * 英字・記号・数字では通常の 1 文字入力と同じ扱い（自動大文字化・予測候補を更新する）。
      */
     override fun onPopupText(text: String) {
+        // 長押しポップアップの文字（アクセント記号など）はローマ字を通さず直接入れる。
         if (!mode.isDirectInput) {
             onText(text)
             return
@@ -591,7 +645,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
      * `Backspace` を [removeLast] の長さぶん送ってから [insert] を入れ直す。
      */
     override fun onDoubleTapText(removeLast: String, insert: String) {
-        if (mode.isDirectInput) return
+        if (directInputMode) return
         val len = removeLast.length
         if (len == 0) return
         val snapshot = lastSnapshot
@@ -606,7 +660,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
 
     override fun onDelete() {
         // 直接入力モード（英字・記号・数字）では、自動大文字化を見直しながら 1 文字消す
-        if (mode.isDirectInput) {
+        if (directInputMode) {
             if (alphabetController.onDirectDelete(currentAlphabetSettings())) {
                 refreshKeyboardLayout()
             }
@@ -619,7 +673,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
 
     /** `⌫` の左スワイプによる単語削除（英字のみ。かなは 1 文字削除へ委譲する）。 */
     override fun onDeleteWord() {
-        if (mode.isDirectInput) {
+        if (directInputMode) {
             val result = alphabetController.onDeleteWord(currentAlphabetSettings())
             if (result.layoutChanged) refreshKeyboardLayout()
             updateEnglishPredictions()
@@ -630,7 +684,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
 
     override fun onConvert() {
         // 英字・記号では変換キーはスペースとして働く（未確定の読みは持ち込まない）
-        if (mode.isDirectInput) {
+        if (directInputMode) {
             commitDirectSpace()
             return
         }
@@ -639,7 +693,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
 
     override fun onSpace() {
         // 英字・記号では未確定の読みを確定してから半角スペースを直接入れる（数字には元々スペースキーが無い）
-        if (mode.isDirectInput) {
+        if (directInputMode) {
             commitDirectSpace()
             return
         }
@@ -663,7 +717,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
      */
     override fun onCursorMove(direction: FlickDirection) {
         if (direction == FlickDirection.CENTER) return
-        if (mode.isDirectInput) {
+        if (directInputMode) {
             sendCursorKey(direction)
             return
         }
@@ -718,7 +772,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
      * - 直接入力なら通常どおり Enter（単一行の入力欄はエディタアクション）。
      */
     override fun onEnter() {
-        if (mode.isDirectInput) {
+        if (directInputMode) {
             enterAction()
             return
         }
@@ -738,20 +792,20 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
             action != EditorInfo.IME_ACTION_UNSPECIFIED
         ) {
             ic.performEditorAction(action)
-            if (mode.isDirectInput) updateEnglishPredictions()
+            if (directInputMode) updateEnglishPredictions()
             return
         }
         ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
         ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER))
         // 改行後は新しい行の文頭なので、英字の自動大文字化を評価し直す。
         // sendKeyEvent はエディタ側で非同期に処理されるため、次フレームでも再評価する。
-        if (mode.isDirectInput) {
+        if (directInputMode) {
             if (alphabetController.onAfterEnter(currentAlphabetSettings())) {
                 refreshKeyboardLayout()
             }
             updateEnglishPredictions()
             uiHandler.post {
-                if (!mode.isDirectInput) return@post
+                if (!directInputMode) return@post
                 if (alphabetController.onAfterEnter(currentAlphabetSettings())) {
                     refreshKeyboardLayout()
                 }
@@ -774,7 +828,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
 
     /** スペースバーの左右スワイプによるカーソル移動（負=左、正=右）。 */
     override fun onSpaceSwipeCursor(steps: Int) {
-        if (!mode.isDirectInput) return
+        if (!directInputMode) return
         if (alphabetController.onSpaceSwipeCursor(steps, currentAlphabetSettings())) {
             refreshKeyboardLayout()
         }
@@ -857,7 +911,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
      * `nativeTransformKanaChar` で置き換える。これで確定済みの文字も連打で巡回する。
      */
     private fun transformKana(kind: KanaTransform, action: String) {
-        if (mode.isDirectInput) {
+        if (directInputMode) {
             transformCommittedChar(kind)
             return
         }
@@ -922,9 +976,9 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         val bar = topBarContainer ?: return
         val candidatesView = candidateView ?: return
         val toolbar = alphabetToolbarView
-        val hasEnglishCandidates = mode.isDirectInput && englishCandidates.isNotEmpty()
+        val hasEnglishCandidates = directInputMode && englishCandidates.isNotEmpty()
         when {
-            !mode.isDirectInput -> {
+            !directInputMode -> {
                 toolbar?.visibility = View.GONE
                 val hasCandidates = candidateBarHasItems()
                 candidatesView.visibility = if (hasCandidates) View.VISIBLE else View.GONE
@@ -954,7 +1008,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
     }
 
     /** 候補バーに今まさに出ている候補があるか（[CandidateView] に問い合わせる代わりの判定）。 */
-    private fun candidateBarHasItems(): Boolean = if (mode.isDirectInput) {
+    private fun candidateBarHasItems(): Boolean = if (directInputMode) {
         englishCandidates.isNotEmpty()
     } else {
         val snapshot = lastSnapshot
@@ -973,7 +1027,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
      * - カーソル直前に入力中の英単語があれば、その予測・簡易スペル補完を最大 5 件出す
      */
     private fun updateEnglishPredictions() {
-        if (!mode.isDirectInput || mode == KeyboardMode.NUMBER) {
+        if (!directInputMode || mode == KeyboardMode.NUMBER) {
             clearEnglishPredictions()
             return
         }
@@ -1020,7 +1074,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
 
     private fun selectCandidate(index: Int) {
         // 英字・記号: 予測候補のタップは、入力中の単語の置換＋学習
-        if (mode.isDirectInput) {
+        if (directInputMode) {
             val chosen = englishCandidates.getOrNull(index) ?: return
             alphabetController.replaceCurrentWord(
                 replacement = chosen,
@@ -1056,7 +1110,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
     private fun syncInputMode() {
         val session = ensureSession()
         if (session == NayutaRustBridge.INVALID_HANDLE) return
-        val target = if (mode.isDirectInput) InputMode.ALPHANUMERIC else InputMode.HIRAGANA
+        val target = if (directInputMode) InputMode.ALPHANUMERIC else InputMode.HIRAGANA
         val generation = ++actionGeneration
         runOnWorker {
             val update = NayutaRustBridge.setInputMode(session, target)
@@ -1281,16 +1335,16 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
             candidatePageStart = pageStart
             val selected = (candidates.cursor - pageStart).coerceIn(0, (page.size - 1).coerceAtLeast(0))
             candidateView?.submit(page, if (page.isEmpty()) -1 else selected)
-        } else if (!mode.isDirectInput) {
+        } else if (!directInputMode) {
             candidatePageStart = 0
             candidateView?.clear()
         }
 
         update.mode?.let { target ->
             val keyboard = if (target == InputMode.ALPHANUMERIC) {
-                if (mode.isDirectInput) null else KeyboardMode.ALPHABET
+                if (directInputMode) null else KeyboardMode.ALPHABET
             } else {
-                if (mode.isDirectInput) KeyboardMode.KANA else null
+                if (directInputMode) KeyboardMode.KANA else null
             }
             if (keyboard != null) {
                 mode = keyboard
@@ -1435,8 +1489,8 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
     internal fun debugSnapshot(): Map<String, Any?> {
         val snapshot = sessionSnapshotSync()
         val reading = snapshot.reading
-        val candidates = if (mode.isDirectInput) emptyList() else snapshot.focusedCandidates
-        val selected = if (mode.isDirectInput) 0 else snapshot.focusedSelected
+        val candidates = if (directInputMode) emptyList() else snapshot.focusedCandidates
+        val selected = if (directInputMode) 0 else snapshot.focusedSelected
         return linkedMapOf(
             "state" to debugStateName(snapshot),
             "reading" to reading,

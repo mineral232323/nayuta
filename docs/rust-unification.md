@@ -356,6 +356,7 @@ delete_swipe_word = true
 alphabet_toolbar = true
 auto_switch_input_type = true
 alphabet_layout = "qwerty"       # "qwerty" | "dvorak" | "twelve_key"
+alphabet_romaji = false          # true で英字配列の文字キーをローマ字入力にする（#58）
 onboarding_completed = false
 last_notified_tag = ""
 last_update_check_ms = 0
