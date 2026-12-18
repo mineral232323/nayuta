@@ -19,7 +19,7 @@ use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 use nayuta_proto::keymap::Action;
-use nayuta_proto::{KeyCode, KeyEvent, Modifiers, UiUpdate};
+use nayuta_proto::{InputMode, KeyCode, KeyEvent, Modifiers, UiUpdate};
 use windows::core::{
     implement, ComObject, Error, IUnknown, IUnknownImpl, Interface, Ref, Result, BOOL, GUID, PWSTR,
 };
@@ -92,6 +92,8 @@ struct ServiceState {
     preserved_keys: Vec<PreservedBinding>,
     /// `KeymapCache::generation()` that `preserved_keys` currently mirrors.
     preserved_generation: u64,
+    /// `KeymapCache::mode_generation()` last applied to `open`.
+    synced_mode_generation: u64,
     /// Whether `preserved_keys` were cleared because the focused app is excluded.
     preserved_excluded: bool,
     /// Focused window and its process, so an excluded application is never taken over.
@@ -132,6 +134,7 @@ impl ServiceState {
             keymap_refresh: None,
             preserved_keys: Vec::new(),
             preserved_generation: u64::MAX,
+            synced_mode_generation: 0,
             preserved_excluded: false,
             focused_app: FocusedApp::new(),
             excluded_suppression: false,
@@ -449,9 +452,11 @@ impl ITfKeyEventSink_Impl for NayutaTextService_Impl {
                 tracing::debug!("OnTestKeyDown: state borrowed; passing key through");
                 return Ok(FALSE);
             };
+            let mode_sinks = sync_mode_from_cache(&mut state);
             // An excluded application (game, remote desktop, editor with its own completion) gets
             // every key verbatim, including the mode keys: the user asked us not to interfere.
-            let (excluded, notify_sinks) = exclusion_gate(&mut state);
+            let (excluded, gate_sinks) = exclusion_gate(&mut state);
+            let notify_sinks = gate_sinks.or(mode_sinks);
             sync_preserved_keys(&mut state, excluded);
             if excluded {
                 (false, notify_sinks)
@@ -513,9 +518,10 @@ impl ITfKeyEventSink_Impl for NayutaTextService_Impl {
         // mutable borrow before the decision borrow below.
         let (excluded, notify_sinks) = match self.state.try_borrow_mut() {
             Ok(mut state) => {
-                let (excluded, notify_sinks) = exclusion_gate(&mut state);
+                let mode_sinks = sync_mode_from_cache(&mut state);
+                let (excluded, gate_sinks) = exclusion_gate(&mut state);
                 sync_preserved_keys(&mut state, excluded);
-                (excluded, notify_sinks)
+                (excluded, gate_sinks.or(mode_sinks))
             }
             Err(_) => {
                 tracing::debug!("OnKeyDown: state borrowed; passing key through");
@@ -606,6 +612,9 @@ impl ITfKeyEventSink_Impl for NayutaTextService_Impl {
         let update = match self.state.try_borrow_mut() {
             Ok(mut state) => {
                 state.context = Some(context.clone());
+                if state.open {
+                    state.client.sync_session_mode(InputMode::Hiragana);
+                }
                 state
                     .client
                     .process_key(&key, context_before, context_after)
@@ -623,6 +632,25 @@ impl ITfKeyEventSink_Impl for NayutaTextService_Impl {
             );
             return Ok(FALSE);
         };
+        if let Some(daemon_mode) = update.mode {
+            let mode_sinks = match self.state.try_borrow_mut() {
+                Ok(mut state) => {
+                    state.keymap.set_daemon_input_mode(daemon_mode);
+                    state.synced_mode_generation = state.keymap.mode_generation();
+                    let target_open = daemon_mode.is_composing();
+                    if !state.excluded_suppression && state.open != target_open {
+                        write_open(&mut state, target_open);
+                        state.langbar.as_ref().map(|bar| bar.sinks.clone())
+                    } else {
+                        None
+                    }
+                }
+                Err(_) => None,
+            };
+            if mode_sinks.is_some() {
+                crate::langbar::notify_update(mode_sinks.as_ref());
+            }
+        }
 
         let handled = update.handled;
         let needs_render = update.commit_text.is_some()
@@ -732,6 +760,16 @@ impl ITfCompartmentEventSink_Impl for NayutaTextService_Impl {
                 return Ok(());
             }
             state.open = open;
+            if !state.excluded_suppression {
+                let mode = if open {
+                    InputMode::Hiragana
+                } else {
+                    InputMode::Alphanumeric
+                };
+                state.keymap.record_local_input_mode(mode);
+                state.synced_mode_generation = state.keymap.mode_generation();
+                let _ = state.client.set_mode(mode);
+            }
             // A composition left behind by an external close would keep its underline on screen
             // while the keys start going to the application, so it is settled here too — the
             // same commit-then-switch the keyboard path does.
@@ -1084,20 +1122,53 @@ fn focus_in_refresh(state: &Rc<RefCell<ServiceState>>) {
         if let Some(handle) = &state.keymap_refresh {
             handle.trigger();
         }
-        let mut notify_sinks = None;
+        let mut comp_sinks = None;
         if let Some(comp_open) = read_compartment_open(&state) {
             if comp_open != state.open {
                 state.open = comp_open;
-                notify_sinks = state.langbar.as_ref().map(|bar| bar.sinks.clone());
+                comp_sinks = state.langbar.as_ref().map(|bar| bar.sinks.clone());
             }
         }
+        if let Some(mode) = state.client.get_input_mode_if_connected() {
+            state.keymap.set_daemon_input_mode(mode);
+        }
+        let mode_sinks = sync_mode_from_cache(&mut state).or_else(|| {
+            if state.excluded_suppression {
+                return None;
+            }
+            let target_open = state.keymap.input_mode()?.is_composing();
+            if state.open != target_open {
+                write_open(&mut state, target_open);
+                state.langbar.as_ref().map(|bar| bar.sinks.clone())
+            } else {
+                None
+            }
+        });
         let (excluded, gate_sinks) = exclusion_gate(&mut state);
         sync_preserved_keys(&mut state, excluded);
-        gate_sinks.or(notify_sinks)
+        gate_sinks.or(mode_sinks).or(comp_sinks)
     };
     if notify_sinks.is_some() {
         crate::langbar::notify_update(notify_sinks.as_ref());
     }
+}
+
+/// Applies the daemon's latest global input mode from [`KeymapCache`] when it changed.
+fn sync_mode_from_cache(state: &mut ServiceState) -> Option<crate::langbar::SinkSlot> {
+    let mode_gen = state.keymap.mode_generation();
+    if state.synced_mode_generation == mode_gen {
+        return None;
+    }
+    state.synced_mode_generation = mode_gen;
+    if state.excluded_suppression {
+        return None;
+    }
+    let target_open = state.keymap.input_mode()?.is_composing();
+    if state.open == target_open {
+        return None;
+    }
+    write_open(state, target_open);
+    state.langbar.as_ref().map(|bar| bar.sinks.clone())
 }
 
 /// STA callback invoked when the background refresh thread updated `KeymapCache`.
@@ -1109,9 +1180,10 @@ fn sync_preserved_keys_from_weak(weak: &Weak<RefCell<ServiceState>>) {
         let Ok(mut state) = state.try_borrow_mut() else {
             return;
         };
-        let (excluded, notify_sinks) = exclusion_gate(&mut state);
+        let mode_sinks = sync_mode_from_cache(&mut state);
+        let (excluded, gate_sinks) = exclusion_gate(&mut state);
         sync_preserved_keys(&mut state, excluded);
-        notify_sinks
+        gate_sinks.or(mode_sinks)
     };
     if notify_sinks.is_some() {
         crate::langbar::notify_update(notify_sinks.as_ref());
@@ -1247,7 +1319,15 @@ fn apply_toggle_action(
     if target == state.open {
         return;
     }
+    let target_mode = if target {
+        InputMode::Hiragana
+    } else {
+        InputMode::Alphanumeric
+    };
+    state.keymap.record_local_input_mode(target_mode);
+    state.synced_mode_generation = state.keymap.mode_generation();
     write_open(&mut state, target);
+    let _ = state.client.set_mode(target_mode);
     let sinks = state.langbar.as_ref().map(|bar| bar.sinks.clone());
     drop(state);
     // Repaint here as well as in `OnChange`: TSF may deliver that callback synchronously from
@@ -1338,8 +1418,15 @@ fn exclusion_gate(state: &mut ServiceState) -> (bool, Option<crate::langbar::Sin
         changed = true;
     } else if !excluded && state.excluded_suppression {
         state.excluded_suppression = false;
-        tracing::info!("focused application is no longer excluded; reopening Japanese input");
-        write_open(state, true);
+        let restore_open = state
+            .keymap
+            .input_mode()
+            .is_none_or(|mode| mode.is_composing());
+        tracing::info!(
+            restore_open,
+            "focused application is no longer excluded; restoring input mode"
+        );
+        write_open(state, restore_open);
         changed = true;
     }
     let notify = changed

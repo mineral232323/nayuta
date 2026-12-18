@@ -16,7 +16,7 @@ use zbus::Connection;
 use crate::backend::DaemonBackend;
 use crate::component;
 use crate::events::{EngineEvent, RecordingSink};
-use crate::handler::EngineHandler;
+use crate::handler::{EngineHandler, SharedInputMode};
 
 /// Bus name the engine owns (`org.freedesktop.IBus.<engine name>`).
 pub use crate::component::ENGINE_BUS_NAME;
@@ -73,8 +73,22 @@ impl std::fmt::Debug for EngineCore {
 impl EngineCore {
     /// Core for `path`; `connection` is `None` in tests, where events are inspected directly.
     pub fn new(backend: DaemonBackend, path: OwnedObjectPath, connection: Option<Connection>) -> Arc<Self> {
+        Self::with_shared_mode(backend, path, connection, SharedInputMode::default())
+    }
+
+    /// Core for `path` sharing `shared_mode` with sibling engine instances.
+    pub fn with_shared_mode(
+        backend: DaemonBackend,
+        path: OwnedObjectPath,
+        connection: Option<Connection>,
+        shared_mode: SharedInputMode,
+    ) -> Arc<Self> {
         Arc::new(EngineCore {
-            handler: Mutex::new(EngineHandler::new(backend, RecordingSink::new())),
+            handler: Mutex::new(EngineHandler::with_shared_mode(
+                backend,
+                RecordingSink::new(),
+                shared_mode,
+            )),
             connection,
             path,
         })
@@ -422,6 +436,7 @@ struct FactoryState {
     config: ClientConfig,
     next: AtomicU32,
     connection: Mutex<Option<Connection>>,
+    shared_mode: SharedInputMode,
 }
 
 /// `org.freedesktop.IBus.Factory` implementation.
@@ -438,6 +453,7 @@ impl FactoryObject {
                 config,
                 next: AtomicU32::new(0),
                 connection: Mutex::new(None),
+                shared_mode: SharedInputMode::default(),
             }),
         }
     }
@@ -468,10 +484,11 @@ impl FactoryObject {
         let path = OwnedObjectPath::try_from(format!("{ENGINE_PATH_PREFIX}/{index}"))
             .expect("engine paths are always valid object paths");
         let connection = self.connection();
-        let core = EngineCore::new(
+        let core = EngineCore::with_shared_mode(
             DaemonBackend::new(self.state.config.clone()),
             path.clone(),
             connection.clone(),
+            self.state.shared_mode.clone(),
         );
         if let Some(connection) = connection {
             if let Err(error) = connection

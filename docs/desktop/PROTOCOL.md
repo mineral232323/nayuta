@@ -19,7 +19,7 @@
 
 ### Protocol Version
 ```rust
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 ```
 クライアントは初回接続時に `Request::Hello { protocol_version: PROTOCOL_VERSION, client_name: String }` を送り、デーモンが `Response::Hello { protocol_version, engine_status, daemon_pid }` を返す。バージョン不一致時は明確なエラーを返す。
 
@@ -142,6 +142,12 @@ pub enum Request {
     EnglishWordsSet {
         content: String,
     },
+    /// デーモン全体で共有する現在の入力モードを取得する。
+    GetInputMode,
+    /// セッションを作らずにデーモン全体の入力モードを更新する。
+    SetGlobalInputMode {
+        mode: InputMode,
+    },
     Shutdown,
 }
 
@@ -219,6 +225,7 @@ pub enum Response {
     UserDictEntries(Vec<(String, String)>),
     Config(NayutaConfig),
     EnglishWords(String),
+    InputMode(InputMode),
     Ok,
     Error {
         message: String,
@@ -232,12 +239,13 @@ pub enum Response {
 pub enum InputMode { Hiragana, Alphanumeric }
 ```
 
-- モードは**セッション単位**。`SetInputMode` はセッションを日本語⇄直接入力に切り替え、応答の `UiUpdate.mode` に反映後の値を返す。
+- モードはデーモン全体で現在値を共有し、セッション側にも反映する。`SetInputMode` はセッションを日本語⇄直接入力に切り替えると同時にデーモンの共有モードも更新し、応答の `UiUpdate.mode` に反映後の値を返す。
+- `SetGlobalInputMode` / `GetInputMode` により、セッション未作成のフロントエンドや別ウィンドウ・別入力欄へフォーカスが移った際も現在のモードを引き継ぐ。新規作成されるセッション（`CreateSession`）もその時点の共有モードで初期化される。
 - `Alphanumeric` のセッションはどのキーも消費せず `handled = false` で返す。つまり日本語入力が実際に止まる（ラベルだけ変わるのではない）。
 - 変換中に切り替えると、保留中の読みを**確定してから**モードを変える（MS-IME と同じ）。プリエディットは破棄しない。
 - 結果が変わらない `SetInputMode` は何もせず、現在の `UiUpdate` を `handled = true` で返す。
 
-どのキーがモード切替かは各フロントエンドではなく `nayuta-proto` の `keymap` (`NayutaConfig::keymap`) が決める。Windows TSF は TSF の open/close コンパートメントを真実の源にし、fcitx5 / IBus はこの `InputMode` を真実の源にする（詳細は `docs/HANDOFF_WINDOWS.md` §5.3 と各フロントエンドの README）。
+どのキーがモード切替かは各フロントエンドではなく `nayuta-proto` の `keymap` (`NayutaConfig::keymap`) が決める。各フロントエンド（Windows TSF / fcitx5 / IBus）はフォーカス取得時にデーモンの共有モードへ同期し、Windows TSF は TSF の open/close コンパートメントへ反映する（詳細は `docs/HANDOFF_WINDOWS.md` §5.3 と各フロントエンドの README）。
 
 ### Configuration (`NayutaConfig`)
 
