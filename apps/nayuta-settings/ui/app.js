@@ -32,6 +32,8 @@
     latest_check: null,
     update_applied: null,
     update_busy: false,
+    /** 適用処理の進捗（`update-progress` イベントの最新値）。処理していないときは null。 */
+    update_progress: null,
     user_dict: [],
     english_words: "",
     /** `SettingsCatalog::categories(Platform::Desktop)`。文言の正はここ。 */
@@ -743,6 +745,13 @@
       state = {
         ...data,
         initial_intra_threads: data.config.intra_threads,
+        // `get_state` はデーモン側の設定だけを返す。画面側だけで持つアップデートの
+        // 状態（確認結果・適用結果・進捗）は引き継がないと、読み直しのたびに
+        // バナーが初期状態へ戻って「再起動」ボタンの出方が変わってしまう。
+        latest_check: state.latest_check,
+        update_applied: state.update_applied,
+        update_busy: state.update_busy,
+        update_progress: state.update_progress,
       };
       $("english-words-editor").value = data.english_words || "";
       applyCatalog();
@@ -911,6 +920,119 @@
     }
   }
 
+  /** 進捗段階の表示名（`nayuta_updater::ApplyStage::id()` と 1:1）。 */
+  const UPDATE_STAGE_LABELS = {
+    preparing: "準備中",
+    downloading: "ダウンロード中",
+    verifying: "検証中",
+    installing: "適用中",
+    finished: "完了",
+  };
+
+  /** 段階ごとの説明（「今なにをしているか」を文章でも出す）。 */
+  const UPDATE_STAGE_DETAILS = {
+    preparing: "配布ファイルの場所とサイズを確認しています。",
+    downloading: "配布ファイルをダウンロードしています。",
+    verifying: "ダウンロードしたファイルの SHA-256 を検証しています。",
+    installing: "ファイルを差し替えています。完了までそのままお待ちください。",
+    finished: "適用が完了しました。",
+  };
+
+  function updateStageLabel(stage) {
+    return UPDATE_STAGE_LABELS[stage] || "更新中";
+  }
+
+  /** 適用処理が進行中か（ダウンロード・検証・差し替えのいずれか）。 */
+  function updateInFlight() {
+    const progress = state.update_progress;
+    return state.update_busy === true || (!!progress && progress.stage !== "finished");
+  }
+
+  function formatBytes(bytes) {
+    if (!Number.isFinite(bytes) || bytes <= 0) return "0 MB";
+    const units = ["B", "KB", "MB", "GB"];
+    let value = bytes;
+    let unit = 0;
+    while (value >= 1024 && unit < units.length - 1) {
+      value /= 1024;
+      unit += 1;
+    }
+    return `${value.toFixed(unit >= 2 ? 1 : 0)} ${units[unit]}`;
+  }
+
+  /** 進捗バーだけを描き直す（イベントで毎秒数回呼ばれる）。 */
+  function renderUpdateProgress() {
+    const box = $("update-progress");
+    const progress = state.update_progress;
+    if (!progress) {
+      box.hidden = true;
+      return;
+    }
+    box.hidden = false;
+
+    const label = updateStageLabel(progress.stage);
+    $("update-progress-label").textContent = label;
+
+    // ダウンロード中で総バイト数が分かるときだけ確定表示にする。
+    const determinate =
+      progress.stage === "downloading" && Number.isFinite(progress.fraction);
+    const percent = determinate ? Math.round(progress.fraction * 100) : null;
+
+    const track = $("update-progress-track");
+    track.classList.toggle("is-indeterminate", !determinate);
+    track.setAttribute("aria-valuenow", percent === null ? "0" : String(percent));
+    track.setAttribute("aria-valuetext", percent === null ? label : `${percent}%`);
+    $("update-progress-fill").style.width = percent === null ? "" : `${percent}%`;
+    $("update-progress-percent").textContent = percent === null ? "" : `${percent}%`;
+
+    const parts = [];
+    if (progress.stage === "downloading") {
+      if (progress.total_bytes) {
+        parts.push(`${formatBytes(progress.received_bytes)} / ${formatBytes(progress.total_bytes)}`);
+      } else if (progress.received_bytes > 0) {
+        parts.push(formatBytes(progress.received_bytes));
+      }
+      if (progress.bytes_per_second > 0) {
+        parts.push(`${formatBytes(progress.bytes_per_second)}/s`);
+      }
+      if (progress.total_bytes && progress.bytes_per_second > 0) {
+        const remain = (progress.total_bytes - progress.received_bytes) / progress.bytes_per_second;
+        if (remain > 0.5) {
+          parts.push(`残り約 ${Math.ceil(remain)} 秒`);
+        }
+      }
+    }
+    $("update-progress-detail").textContent = [UPDATE_STAGE_DETAILS[progress.stage] || "", ...parts]
+      .filter(Boolean)
+      .join(" ・ ");
+  }
+
+  /** `update-progress` イベントを受けて状態と進捗バーを更新する。 */
+  function handleUpdateProgress(payload) {
+    if (!payload) return;
+    const now = Date.now();
+    const prev = state.update_progress;
+    const received = Number(payload.received_bytes) || 0;
+
+    // 転送速度はイベント間隔と増分から求める（総量不明でも「進んでいる」ことを伝える）。
+    let bytesPerSecond = prev ? prev.bytes_per_second : 0;
+    if (prev && now > prev.at && received > prev.received_bytes) {
+      const sample = (received - prev.received_bytes) / ((now - prev.at) / 1000);
+      bytesPerSecond = sample > 0 ? sample : bytesPerSecond;
+    }
+
+    state.update_progress = {
+      stage: typeof payload.stage === "string" ? payload.stage : "downloading",
+      received_bytes: received,
+      total_bytes: Number.isFinite(payload.total_bytes) ? payload.total_bytes : null,
+      fraction: Number.isFinite(payload.fraction) ? payload.fraction : null,
+      bytes_per_second: bytesPerSecond,
+      at: now,
+    };
+    renderUpdateProgress();
+    renderUpdateState();
+  }
+
   function renderUpdateState() {
     const check = state.latest_check;
     const banner = $("update-banner");
@@ -919,15 +1041,34 @@
     const nowBtn = $("btn-update-now");
     const restartBtn = $("btn-update-restart");
     const openBtn = $("btn-update-open");
+    const dismissBtn = $("btn-update-dismiss");
 
-    checkBtn.disabled = state.update_busy;
-    nowBtn.disabled = state.update_busy || !check || !check.recommended_asset;
-    restartBtn.disabled = state.update_busy;
+    renderUpdateProgress();
+
+    const busy = updateInFlight();
+    const stage = state.update_progress ? state.update_progress.stage : null;
+    const percent = state.update_progress && Number.isFinite(state.update_progress.fraction)
+      ? Math.round(state.update_progress.fraction * 100)
+      : null;
+
+    checkBtn.disabled = busy;
+    nowBtn.disabled = busy || !check || !check.recommended_asset;
+    restartBtn.disabled = busy;
+    dismissBtn.hidden = busy;
 
     if (!check) {
       banner.classList.remove("is-applied");
       restartBtn.hidden = true;
+      nowBtn.hidden = false;
+      openBtn.hidden = false;
       banner.hidden = true;
+      if (busy) {
+        banner.hidden = false;
+        $("update-banner-title").textContent = `${updateStageLabel(stage)}${percent === null ? "" : ` ${percent}%`}`;
+        $("update-banner-sub").textContent = "適用状況を確認しています。";
+        nowBtn.hidden = true;
+        openBtn.hidden = true;
+      }
       return;
     }
 
@@ -936,11 +1077,30 @@
       check.latest &&
       check.latest.tag_name === state.update_applied.version;
 
+    if (busy) {
+      // 処理中は進捗だけを見せ、再起動や追加のダウンロードは選ばせない。
+      banner.classList.remove("is-applied");
+      banner.hidden = false;
+      $("update-banner-title").textContent = check.latest
+        ? `${check.latest.tag_name} へ更新しています`
+        : "更新を適用しています";
+      $("update-banner-sub").textContent = check.latest
+        ? `現在: v${check.current_version} ・ 導入形式: ${installKindLabel(check.install_kind)}`
+        : `現在 v${check.current_version}`;
+      $("update-banner-notes").hidden = true;
+      $("update-command-box").hidden = true;
+      nowBtn.hidden = true;
+      openBtn.hidden = true;
+      restartBtn.hidden = true;
+      statusEl.textContent = percent === null
+        ? `${updateStageLabel(stage)}...`
+        : `${updateStageLabel(stage)} ${percent}%`;
+      return;
+    }
+
     if (appliedSameVersion) {
       banner.classList.add("is-applied");
-      if (!state.update_busy) {
-        statusEl.textContent = `${state.update_applied.version} へ更新済み（設定アプリの再起動待ち）`;
-      }
+      statusEl.textContent = `${state.update_applied.version} へ更新済み（設定アプリの再起動待ち）`;
       $("update-banner-title").textContent = `${state.update_applied.version} へ更新しました`;
       $("update-banner-sub").textContent = state.update_applied.message;
       $("update-banner-notes").hidden = true;
@@ -956,11 +1116,9 @@
     restartBtn.hidden = true;
 
     if (check.update_available && check.latest) {
-      if (!state.update_busy) {
-        statusEl.textContent = `新しいバージョン ${check.latest.tag_name} があります（現在 v${check.current_version} / ${installKindLabel(check.install_kind)}）`;
-      }
+      statusEl.textContent = `新しいバージョン ${check.latest.tag_name} があります（現在 v${check.current_version} / ${installKindLabel(check.install_kind)}）`;
       $("update-banner-title").textContent = `新しいバージョン ${check.latest.tag_name} が利用可能です`;
-      if (!state.update_busy && $("update-command-box").hidden) {
+      if ($("update-command-box").hidden) {
         $("update-banner-sub").textContent = `現在: v${check.current_version} ・ 導入形式: ${installKindLabel(check.install_kind)}`;
       }
       const notes = (check.latest.body || "").trim();
@@ -970,14 +1128,10 @@
       nowBtn.hidden = !check.recommended_asset;
       banner.hidden = false;
     } else if (check.latest) {
-      if (!state.update_busy) {
-        statusEl.textContent = `最新です（現在 v${check.current_version} / 最新 ${check.latest.tag_name} / ${installKindLabel(check.install_kind)}）`;
-      }
+      statusEl.textContent = `最新です（現在 v${check.current_version} / 最新 ${check.latest.tag_name} / ${installKindLabel(check.install_kind)}）`;
       banner.hidden = true;
     } else {
-      if (!state.update_busy) {
-        statusEl.textContent = `リリースが見つかりませんでした（現在 v${check.current_version}）`;
-      }
+      statusEl.textContent = `リリースが見つかりませんでした（現在 v${check.current_version}）`;
       banner.hidden = true;
     }
   }
@@ -1015,11 +1169,21 @@
   async function runApplyUpdate() {
     if (!invoke || state.update_busy || !state.latest_check) return;
     state.update_busy = true;
-    $("btn-update-now").textContent = "ダウンロード・適用中...";
+    // 前回の適用結果が残っていると、ダウンロード中に「再起動」が顔を出すので消す。
+    state.update_applied = null;
+    state.update_progress = {
+      stage: "preparing",
+      received_bytes: 0,
+      total_bytes: null,
+      fraction: null,
+      bytes_per_second: 0,
+      at: Date.now(),
+    };
     $("update-command-box").hidden = true;
     renderUpdateState();
     try {
       const outcome = await invoke("apply_update", { check: state.latest_check });
+      state.update_progress = null;
       $("update-banner-sub").textContent = outcome.message;
       if (outcome.command_hint && outcome.status === "manual_command_required") {
         $("update-command-text").textContent = outcome.command_hint;
@@ -1036,12 +1200,22 @@
         await loadState(true);
       }
     } catch (err) {
+      state.update_progress = null;
+      $("update-status-text").textContent = `更新に失敗しました: ${err}`;
       showToast(`更新エラー: ${err}`, true);
     } finally {
       state.update_busy = false;
-      $("btn-update-now").textContent = "今すぐ更新";
+      state.update_progress = null;
       renderUpdateState();
     }
+  }
+
+  // 適用処理の進捗は Tauri の `update-progress` イベントで届く。
+  const listenUpdateProgress = window.__TAURI__?.event?.listen;
+  if (listenUpdateProgress) {
+    listenUpdateProgress("update-progress", (event) => handleUpdateProgress(event.payload)).catch(
+      () => {},
+    );
   }
 
   $("btn-check-updates").addEventListener("click", () => runUpdateCheck({ silent: false }));

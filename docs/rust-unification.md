@@ -391,7 +391,7 @@ Nayuta の最重要原則である **「変換エンジン本体は一切のネ�
    - `evaluate_github_releases(json: &str, current_version: &str, current_artifact_sha256: Option<&str>, include_prereleases: bool) -> Result<UpdateEvaluation>`
    - SemVer 比較に加え、Android の `UpdateDecision.kt` が持っていた **「同一バージョン番号でも成果物の SHA-256 が異なれば再ビルドリリースとして更新通知する（`notify_key = tag@sha256`）」** ロジックと **6 時間クールダウン判定** を Rust 側に統合する。
 2. **トランスポート・適用層（OS 別）**:
-   - **Desktop**: 従来通り `nayuta-updater::install` が外部 `curl` コマンドで取得・SHA-256 検証・展開適用を行う。
+   - **Desktop**: 従来通り `nayuta-updater::install` が外部 `curl` コマンドで取得・SHA-256 検証・展開適用を行う。適用の進行状況は `apply_update_with_progress`（`ApplyProgress { stage, received_bytes, total_bytes }`）で通知し、設定アプリは Tauri の `update-progress` イベントとして受け取って段階（準備 / ダウンロード / 検証 / 適用 / 完了）と進捗率を表示する。総バイト数は配布アセットへの `HEAD` リクエストの `Content-Length` から取り、取れない場合は不定表示（受信バイト数と速度のみ）にする。
    - **Android**: `libnayuta_android.so` には TLS / HTTP クライアントを一切リンクしない（バイナリサイズ肥大化の防止＋変換ネイティブ層の無通信保証）。Kotlin の `UpdateClient.kt`（約 40 行の標準 `HttpURLConnection`）が取得した JSON 文字列と自 APK の SHA-256 を JNI 経由で `nayuta-updater` 純粋判定コアへ渡し、結果に応じて `UpdateNotifier` が通知を出す。
 
 ---

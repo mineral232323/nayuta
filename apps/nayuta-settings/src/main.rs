@@ -16,9 +16,10 @@ use nayuta_proto::{
     default_config_path, default_endpoint, EngineStatus, NayutaConfig, Platform, Response,
     SettingControl, SettingsCatalog, SettingsCategory, UserDictEntry, UserPos,
 };
+use tauri::Emitter;
 use nayuta_updater::{
-    apply_update as run_apply_update, check_for_updates, UpdateApplyResult, UpdateCheckResult,
-    UpdaterConfig,
+    apply_update_with_progress as run_apply_update_with_progress, check_for_updates, ApplyProgress,
+    UpdateApplyResult, UpdateCheckResult, UpdaterConfig,
 };
 use serde::Serialize;
 
@@ -528,10 +529,39 @@ async fn check_updates(include_prereleases: bool) -> Result<UpdateCheckResult, S
     .map_err(|e| e.to_string())?
 }
 
+/// 適用処理の進捗を UI へ送るペイロード（`update-progress` イベント）。
+///
+/// `stage` は `nayuta_updater::ApplyStage::id()` と同じ機械可読 ID で、UI はこれを
+/// 表示文言とボタンの活性条件に使う。`fraction` は総バイト数が不明なとき `null`。
+#[derive(Debug, Clone, Serialize)]
+struct UpdateProgressPayload {
+    stage: &'static str,
+    received_bytes: u64,
+    total_bytes: Option<u64>,
+    fraction: Option<f64>,
+}
+
+impl From<ApplyProgress> for UpdateProgressPayload {
+    fn from(progress: ApplyProgress) -> Self {
+        Self {
+            stage: progress.stage.id(),
+            received_bytes: progress.received_bytes,
+            total_bytes: progress.total_bytes,
+            fraction: progress.fraction(),
+        }
+    }
+}
+
 #[tauri::command]
-async fn apply_update(check: UpdateCheckResult) -> Result<UpdateApplyResult, String> {
+async fn apply_update(
+    app: tauri::AppHandle,
+    check: UpdateCheckResult,
+) -> Result<UpdateApplyResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        run_apply_update(&check, true).map_err(|e| e.to_string())
+        run_apply_update_with_progress(&check, true, |progress| {
+            let _ = app.emit("update-progress", UpdateProgressPayload::from(progress));
+        })
+        .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -667,6 +697,7 @@ fn main() {
 mod tests {
     use super::*;
     use nayuta_proto::ThemeMode;
+    use nayuta_updater::{ApplyProgress, ApplyStage};
 
     /// テスト専用の一時ディレクトリを掘り、その中の `config.toml` のパスを返す。
     ///
@@ -874,6 +905,32 @@ mod tests {
         assert_eq!(loaded.theme, ThemeMode::System, "既定は OS 追従");
 
         remove_temp_config(&path);
+    }
+
+    #[test]
+    fn update_progress_payload_exposes_stage_and_fraction() {
+        let payload = UpdateProgressPayload::from(ApplyProgress {
+            stage: ApplyStage::Downloading,
+            received_bytes: 512,
+            total_bytes: Some(2048),
+        });
+        assert_eq!(payload.stage, "downloading");
+        assert_eq!(payload.received_bytes, 512);
+        assert_eq!(payload.total_bytes, Some(2048));
+        assert_eq!(payload.fraction, Some(0.25));
+
+        // 総バイト数が不明なら進捗率は null（UI は不定表示にする）。
+        let unknown = UpdateProgressPayload::from(ApplyProgress {
+            stage: ApplyStage::Verifying,
+            received_bytes: 0,
+            total_bytes: None,
+        });
+        assert_eq!(unknown.stage, "verifying");
+        assert_eq!(unknown.fraction, None);
+
+        let json = serde_json::to_value(&payload).expect("進捗ペイロードを JSON にできない");
+        assert_eq!(json["stage"], "downloading");
+        assert_eq!(json["fraction"], 0.25);
     }
 
     #[test]
