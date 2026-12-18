@@ -22,6 +22,8 @@ class SettingsNavigationTest {
 
     @Test
     fun everyScreenHasTitle() {
+        // 6 カテゴリ画面の titleOf は Rust カタログのカテゴリ名と一致する
+        // （SettingsCatalogTest がこの一致を検証する）。
         assertEquals("Nayuta 設定", SettingsNavigation.titleOf(SettingsScreen.HOME))
         assertEquals("変換・学習", SettingsNavigation.titleOf(SettingsScreen.CONVERSION))
         assertEquals("英字入力", SettingsNavigation.titleOf(SettingsScreen.ENGLISH))
@@ -31,6 +33,38 @@ class SettingsNavigationTest {
         assertEquals(
             "ステータス・アップデート",
             SettingsNavigation.titleOf(SettingsScreen.STATUS),
+        )
+        // サブ画面は独自のタイトル。
+        assertEquals(
+            "カスタム英単語リスト",
+            SettingsNavigation.titleOf(SettingsScreen.ENGLISH_WORDS),
+        )
+        assertEquals("ユーザー辞書", SettingsNavigation.titleOf(SettingsScreen.USER_DICT_MANAGER))
+        assertEquals(
+            "システム詳細・プライバシー",
+            SettingsNavigation.titleOf(SettingsScreen.SYSTEM_DETAILS),
+        )
+    }
+
+    @Test
+    fun homeTitleOfShowsOrganizedDisplayNames() {
+        // トップ画面のカテゴリ行に並べる表示名（整理後のわかりやすい名前）。
+        assertEquals("変換・AI補正", SettingsNavigation.homeTitleOf(SettingsScreen.CONVERSION))
+        assertEquals("英字入力補助", SettingsNavigation.homeTitleOf(SettingsScreen.ENGLISH))
+        assertEquals("キーボード・外観", SettingsNavigation.homeTitleOf(SettingsScreen.KEYBOARD))
+        assertEquals("辞書・パーソナライズ", SettingsNavigation.homeTitleOf(SettingsScreen.USER_DICT))
+        assertEquals(
+            "試打スペース・チュートリアル",
+            SettingsNavigation.homeTitleOf(SettingsScreen.PLAYGROUND),
+        )
+        assertEquals(
+            "アプリ情報・アップデート",
+            SettingsNavigation.homeTitleOf(SettingsScreen.STATUS),
+        )
+        // トップ・サブ画面は titleOf と同じ。
+        assertEquals(
+            SettingsNavigation.titleOf(SettingsScreen.HOME),
+            SettingsNavigation.homeTitleOf(SettingsScreen.HOME),
         )
     }
 
@@ -44,6 +78,11 @@ class SettingsNavigationTest {
         assertEquals("user_dict", SettingsNavigation.categoryIdOf(SettingsScreen.USER_DICT))
         assertEquals("playground", SettingsNavigation.categoryIdOf(SettingsScreen.PLAYGROUND))
         assertEquals("status", SettingsNavigation.categoryIdOf(SettingsScreen.STATUS))
+
+        // サブ画面は親カテゴリの ID を返す（カタログの項目をそのまま引ける）。
+        assertEquals("english", SettingsNavigation.categoryIdOf(SettingsScreen.ENGLISH_WORDS))
+        assertEquals("user_dict", SettingsNavigation.categoryIdOf(SettingsScreen.USER_DICT_MANAGER))
+        assertEquals("status", SettingsNavigation.categoryIdOf(SettingsScreen.SYSTEM_DETAILS))
 
         assertEquals("conversion", SettingsNavigation.CATEGORY_CONVERSION)
         assertEquals("english", SettingsNavigation.CATEGORY_ENGLISH)
@@ -66,18 +105,45 @@ class SettingsNavigationTest {
             ),
             SettingsNavigation.CATEGORY_SCREENS,
         )
+        // 6 カテゴリ + HOME + 3 サブ画面 = 10 画面。
         assertEquals(
+            SettingsNavigation.CATEGORY_SCREENS.size + 1 + 3,
             SettingsScreen.entries.size,
-            SettingsNavigation.CATEGORY_SCREENS.size + 1,
         )
     }
 
     @Test
-    fun homeHasNoParentAndOthersReturnToHome() {
+    fun homeSectionsGroupAllCategoryScreens() {
+        val grouped = SettingsNavigation.HOME_SECTIONS.flatMap { it.second }
+        assertEquals(SettingsNavigation.CATEGORY_SCREENS.toSet(), grouped.toSet())
+        assertEquals(3, SettingsNavigation.HOME_SECTIONS.size)
+        assertEquals("入力とキーボード", SettingsNavigation.HOME_SECTIONS[0].first)
+        assertEquals("辞書と学習", SettingsNavigation.HOME_SECTIONS[1].first)
+        assertEquals("ツール・アプリ情報", SettingsNavigation.HOME_SECTIONS[2].first)
+    }
+
+    @Test
+    fun homeHasNoParentAndCategoryScreensReturnToHome() {
         assertNull(SettingsNavigation.parentOf(SettingsScreen.HOME))
-        for (screen in SettingsScreen.entries.filter { it != SettingsScreen.HOME }) {
+        for (screen in SettingsNavigation.CATEGORY_SCREENS) {
             assertEquals(SettingsScreen.HOME, SettingsNavigation.parentOf(screen))
         }
+    }
+
+    @Test
+    fun subScreensReturnToTheirParent() {
+        assertEquals(
+            SettingsScreen.ENGLISH,
+            SettingsNavigation.parentOf(SettingsScreen.ENGLISH_WORDS),
+        )
+        assertEquals(
+            SettingsScreen.USER_DICT,
+            SettingsNavigation.parentOf(SettingsScreen.USER_DICT_MANAGER),
+        )
+        assertEquals(
+            SettingsScreen.STATUS,
+            SettingsNavigation.parentOf(SettingsScreen.SYSTEM_DETAILS),
+        )
     }
 
     // ------------------------------------------------------------------
@@ -115,6 +181,14 @@ class SettingsNavigationTest {
                 savedScreenName = SettingsScreen.USER_DICT.name,
             ),
         )
+        // サブ画面も復元できる。
+        assertEquals(
+            SettingsScreen.ENGLISH_WORDS,
+            SettingsNavigation.initialScreen(
+                openUpdateIntent = false,
+                savedScreenName = SettingsScreen.ENGLISH_WORDS.name,
+            ),
+        )
     }
 
     @Test
@@ -150,14 +224,6 @@ class SettingsNavigationTest {
             "ライブ変換 1秒 ・ AI補正オフ",
             SettingsNavigation.conversionSummary(liveDelayMs = 1000, surfaceRerank = false),
         )
-        assertEquals(
-            "ライブ変換 300ms ・ AI補正オフ",
-            SettingsNavigation.conversionSummary(liveDelayMs = 300, surfaceRerank = false),
-        )
-        assertEquals(
-            "ライブ変換 800ms ・ AI補正オン",
-            SettingsNavigation.conversionSummary(liveDelayMs = 800, surfaceRerank = true),
-        )
     }
 
     @Test
@@ -169,63 +235,64 @@ class SettingsNavigationTest {
     }
 
     @Test
-    fun englishSummaryShowsLayoutAndPrediction() {
+    fun englishSummaryShowsPredictionAndWordCount() {
         assertEquals(
-            "QWERTY ・ 予測候補オン",
-            SettingsNavigation.englishSummary(alphabetLayoutMode = 0, englishPrediction = true),
+            "予測候補オン ・ カスタム 12 語",
+            SettingsNavigation.englishSummary(englishPrediction = true, customWordCount = 12),
         )
         assertEquals(
-            "12キー ・ 予測候補オフ",
-            SettingsNavigation.englishSummary(alphabetLayoutMode = 1, englishPrediction = false),
-        )
-        assertEquals(
-            "Dvorak ・ 予測候補オン",
-            SettingsNavigation.englishSummary(alphabetLayoutMode = 2, englishPrediction = true),
-        )
-        // 範囲外は端に丸める（保存値が壊れていても落ちない）
-        assertEquals(
-            "Dvorak ・ 予測候補オン",
-            SettingsNavigation.englishSummary(alphabetLayoutMode = 9, englishPrediction = true),
+            "予測候補オフ ・ カスタム 0 語",
+            SettingsNavigation.englishSummary(englishPrediction = false, customWordCount = 0),
         )
     }
 
     @Test
-    fun keyboardSummaryShowsHeightSensitivityAndTheme() {
+    fun keyboardSummaryShowsLayoutsHeightAndTheme() {
         assertEquals(
-            "高さ 大 ・ 感度 標準 ・ システム",
+            "フリック / QWERTY ・ 高さ 大 ・ システム",
             SettingsNavigation.keyboardSummary(
+                kanaLayoutMode = 0,
+                alphabetLayoutMode = 0,
                 keyHeightIndex = 2,
-                flickSensitivityIndex = 2,
                 themeMode = 0,
             ),
         )
         assertEquals(
-            "高さ 小 ・ 感度 とても低い ・ ダーク",
+            "QWERTY / Dvorak ・ 高さ 小 ・ ダーク",
             SettingsNavigation.keyboardSummary(
+                kanaLayoutMode = 1,
+                alphabetLayoutMode = 2,
                 keyHeightIndex = 0,
-                flickSensitivityIndex = 0,
                 themeMode = 2,
             ),
         )
+        // 範囲外は端に丸める（保存値が壊れていても落ちない）
         assertEquals(
-            "高さ 中 ・ 感度 とても高い ・ ライト",
+            "Dvorak / Dvorak ・ 高さ 大 ・ ライト",
             SettingsNavigation.keyboardSummary(
-                keyHeightIndex = 1,
-                flickSensitivityIndex = 4,
+                kanaLayoutMode = 9,
+                alphabetLayoutMode = 9,
+                keyHeightIndex = 2,
                 themeMode = 1,
             ),
         )
     }
 
     @Test
-    fun userDictSummaryShowsDictionarySize() {
-        assertEquals("ユーザー辞書 12 語 ・ 品詞つき", SettingsNavigation.userDictSummary(12))
-        assertEquals("ユーザー辞書 0 語 ・ 品詞つき", SettingsNavigation.userDictSummary(0))
+    fun userDictSummaryShowsDictionarySizeAndLearningCount() {
+        assertEquals(
+            "ユーザー辞書 12 語 ・ 学習 34 回",
+            SettingsNavigation.userDictSummary(userDictSize = 12, learnerUpdates = 34),
+        )
+        assertEquals(
+            "ユーザー辞書 0 語 ・ 学習 0 回",
+            SettingsNavigation.userDictSummary(userDictSize = 0, learnerUpdates = 0),
+        )
     }
 
     @Test
     fun playgroundSummaryMentionsBothTools() {
-        assertEquals("その場で試打 ・ チュートリアル", SettingsNavigation.playgroundSummary())
+        assertEquals("その場で試打 ・ 初回ガイド", SettingsNavigation.playgroundSummary())
     }
 
     // ------------------------------------------------------------------

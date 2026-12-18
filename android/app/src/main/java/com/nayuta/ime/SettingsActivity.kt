@@ -49,13 +49,16 @@ import java.util.Locale
 /**
  * 設定画面（Material 3）。
  *
- * 構成は Rust の `SettingsCatalog::categories(Platform::Android)` に合わせた
- * 「トップ（[SettingsScreen.HOME]）→ 6 カテゴリの詳細画面」の 2 階層
+ * 構成は Rust の `SettingsCatalog::categories(Platform::Android)` の 6 カテゴリを
+ * トップ（[SettingsScreen.HOME]）の 3 つのセクションカードにグループ化し、
+ * 各カテゴリ画面からサブ画面・ダイアログへ進む階層
  * （`docs/rust-unification.md` §5.4）。
  *
- * - トップ: 条件付きアップデートバナー + 6 つのカテゴリ行（現在値のサマリ付き）
- * - 詳細: 変換・学習 / 英字入力 / キーボード・操作 / ユーザー辞書 /
- *   試打スペース / ステータス・アップデート
+ * - トップ: 条件付きアップデートバナー + 3 セクション（入力とキーボード /
+ *   辞書と学習 / ツール・アプリ情報）のカテゴリ行（現在値のサマリ付き）
+ * - カテゴリ画面: キーボード・外観 / 変換・AI補正 / 英字入力補助 /
+ *   辞書・パーソナライズ / 試打スペース・チュートリアル / アプリ情報・アップデート
+ * - サブ画面: カスタム英単語リスト / ユーザー辞書の管理 / システム詳細・プライバシー
  * - 項目のタイトル・説明・選択肢ラベルはカタログ（[SettingsCatalogView]）から引く。
  *   Kotlin 側に日本語文言を持たないので、Rust を直せば画面も揃う
  * - 画面遷移は [SettingsNavigation] の対応表だけを参照する
@@ -83,10 +86,6 @@ class SettingsActivity : AppCompatActivity() {
     private var userDictCount: TextView? = null
     private var userDictRows: LinearLayout? = null
     private var userDictFilter: EditText? = null
-    private var userDictReading: EditText? = null
-    private var userDictSurface: EditText? = null
-    private var userDictPosChips: ChipGroup? = null
-    private var onlineStatus: TextView? = null
     private var statusEngine: TextView? = null
     private var statusModels: TextView? = null
     private var statusDict: TextView? = null
@@ -98,6 +97,10 @@ class SettingsActivity : AppCompatActivity() {
     private var updateReleasesButton: MaterialButton? = null
     private var homeUpdateBanner: MaterialCardView? = null
     private var homeUpdateBannerText: TextView? = null
+    private var liveDelaySliderRow: View? = null
+    private var userDictManagerSummaryRow: TextView? = null
+    private var learningManagerSummaryRow: TextView? = null
+    private var learningDialogStatusView: TextView? = null
 
     /** トップ画面のカテゴリ行のサマリ（画面 → サマリ表示）。 */
     private val homeSummaries = mutableMapOf<SettingsScreen, TextView>()
@@ -156,6 +159,7 @@ class SettingsActivity : AppCompatActivity() {
                 toast("学習データの読み込みに失敗しました（JSON 形式を確認してください）")
             }
             refreshOnline()
+            refreshHome()
         }
 
     /** エクスポートしたユーザー辞書（TSV）を選んで読み込み、反映する。 */
@@ -167,6 +171,7 @@ class SettingsActivity : AppCompatActivity() {
             val added = ud.importTsv(text)
             toast("ユーザー辞書をインポートしました（新規 $added 件 / 計 ${ud.size} 語）")
             refreshUserDict()
+            refreshHome()
         }
 
     private fun dp(v: Int): Int = (v * density).toInt()
@@ -215,10 +220,11 @@ class SettingsActivity : AppCompatActivity() {
         }
         setContentView(root)
 
-        // 戻る操作: サブ画面ならトップへ、トップなら通常どおり終了する。
+        // 戻る操作: サブ画面なら親画面へ、トップなら通常どおり終了する。
         backCallback = object : OnBackPressedCallback(false) {
             override fun handleOnBackPressed() {
-                navigateTo(SettingsScreen.HOME)
+                val parent = SettingsNavigation.parentOf(currentScreen)
+                if (parent != null) navigateTo(parent)
             }
         }
         onBackPressedDispatcher.addCallback(this, backCallback)
@@ -287,6 +293,9 @@ class SettingsActivity : AppCompatActivity() {
             SettingsScreen.USER_DICT -> buildUserDict()
             SettingsScreen.PLAYGROUND -> buildPlayground()
             SettingsScreen.STATUS -> buildStatus()
+            SettingsScreen.ENGLISH_WORDS -> buildEnglishWords()
+            SettingsScreen.USER_DICT_MANAGER -> buildUserDictManager()
+            SettingsScreen.SYSTEM_DETAILS -> buildSystemDetails()
         }
         scrollView.scrollTo(0, 0)
         backCallback.isEnabled = SettingsNavigation.parentOf(currentScreen) != null
@@ -302,10 +311,6 @@ class SettingsActivity : AppCompatActivity() {
         userDictCount = null
         userDictRows = null
         userDictFilter = null
-        userDictReading = null
-        userDictSurface = null
-        userDictPosChips = null
-        onlineStatus = null
         statusEngine = null
         statusModels = null
         statusDict = null
@@ -317,16 +322,21 @@ class SettingsActivity : AppCompatActivity() {
         updateReleasesButton = null
         homeUpdateBanner = null
         homeUpdateBannerText = null
+        liveDelaySliderRow = null
+        userDictManagerSummaryRow = null
+        learningManagerSummaryRow = null
+        learningDialogStatusView = null
         homeSummaries.clear()
     }
 
     /**
      * ツールバーを現在の画面に合わせる。
-     * トップは戻る矢印なし、サブ画面は戻る矢印（タップでトップへ）付き。
+     * トップは戻る矢印なし、サブ画面・カテゴリ画面は戻る矢印（タップで親画面へ）付き。
      */
     private fun renderToolbar() {
         toolbar.title = titleFor(currentScreen)
-        if (SettingsNavigation.parentOf(currentScreen) == null) {
+        val parent = SettingsNavigation.parentOf(currentScreen)
+        if (parent == null) {
             toolbar.navigationIcon = null
             toolbar.setNavigationOnClickListener(null)
             return
@@ -343,11 +353,19 @@ class SettingsActivity : AppCompatActivity() {
             ),
         )
         toolbar.navigationIcon = icon
-        toolbar.setNavigationOnClickListener { navigateTo(SettingsScreen.HOME) }
+        toolbar.setNavigationOnClickListener { navigateTo(parent) }
     }
 
-    /** 画面タイトル（カタログのカテゴリ名が正・無ければ対応表）。 */
+    /**
+     * 画面タイトル。
+     *
+     * カテゴリ画面（[SettingsNavigation.CATEGORY_SCREENS]）はカタログのカテゴリ名が正。
+     * トップとサブ画面は [SettingsNavigation.titleOf] の対応表を使う。
+     */
     private fun titleFor(screen: SettingsScreen): String {
+        if (screen !in SettingsNavigation.CATEGORY_SCREENS) {
+            return SettingsNavigation.titleOf(screen)
+        }
         val categoryId = SettingsNavigation.categoryIdOf(screen)
             ?: return SettingsNavigation.titleOf(screen)
         return catalog.categoryTitle(categoryId, SettingsNavigation.titleOf(screen))
@@ -462,16 +480,18 @@ class SettingsActivity : AppCompatActivity() {
         homeUpdateBanner = banner
         homeUpdateBannerText = bannerText
 
-        // 2. 6 カテゴリ（Rust カタログの並び順）。
-        contentColumn.addView(ui.sectionHeader("設定"))
-        contentColumn.addView(
-            ui.card {
-                SettingsNavigation.CATEGORY_SCREENS.forEachIndexed { index, screen ->
-                    if (index > 0) addView(ui.divider())
-                    addCategoryRow(screen)
-                }
-            },
-        )
+        // 2. 3 つのセクションカードにグループ化したカテゴリ行。
+        for ((sectionTitle, screens) in SettingsNavigation.HOME_SECTIONS) {
+            contentColumn.addView(ui.sectionHeader(sectionTitle))
+            contentColumn.addView(
+                ui.card {
+                    screens.forEachIndexed { index, screen ->
+                        if (index > 0) addView(ui.divider())
+                        addCategoryRow(screen)
+                    }
+                },
+            )
+        }
 
         refreshHome()
     }
@@ -479,7 +499,7 @@ class SettingsActivity : AppCompatActivity() {
     /** トップ画面のカテゴリ行を 1 つ足し、サマリの参照を覚えておく。 */
     private fun LinearLayout.addCategoryRow(screen: SettingsScreen) {
         val (row, summaryView) = ui.categoryRow(
-            title = titleFor(screen),
+            title = SettingsNavigation.homeTitleOf(screen),
             summary = summaryFor(screen),
             onClick = { navigateTo(screen) },
         )
@@ -512,18 +532,20 @@ class SettingsActivity : AppCompatActivity() {
         )
 
         SettingsScreen.ENGLISH -> SettingsNavigation.englishSummary(
-            alphabetLayoutMode = NayutaSettings.alphabetLayoutMode,
             englishPrediction = NayutaSettings.englishPredictionEnabled,
+            customWordCount = englishWordCount(),
         )
 
         SettingsScreen.KEYBOARD -> SettingsNavigation.keyboardSummary(
+            kanaLayoutMode = NayutaSettings.kanaLayoutMode,
+            alphabetLayoutMode = NayutaSettings.alphabetLayoutMode,
             keyHeightIndex = NayutaSettings.keyHeightIndex,
-            flickSensitivityIndex = NayutaSettings.flickSensitivityIndex,
             themeMode = NayutaSettings.themeMode,
         )
 
         SettingsScreen.USER_DICT -> SettingsNavigation.userDictSummary(
             userDictSize = UserDictionary.get(applicationContext).size,
+            learnerUpdates = learnerUpdates(),
         )
 
         SettingsScreen.PLAYGROUND -> SettingsNavigation.playgroundSummary()
@@ -532,7 +554,20 @@ class SettingsActivity : AppCompatActivity() {
             versionName = versionName(),
             state = UpdateManager.state(),
         )
+
+        // サブ画面はトップに並ばない。
+        SettingsScreen.ENGLISH_WORDS,
+        SettingsScreen.USER_DICT_MANAGER,
+        SettingsScreen.SYSTEM_DETAILS,
+        -> ""
     }
+
+    /** カスタム英単語リストの語数（空行・コメント行を除く）。 */
+    private fun englishWordCount(): Int =
+        NayutaRustBridge.englishWords()
+            .lines()
+            .map { it.trim() }
+            .count { it.isNotEmpty() && !it.startsWith("#") }
 
     /** 端末内学習の更新回数（読めなければ 0）。 */
     private fun learnerUpdates(): Int = try {
@@ -542,29 +577,54 @@ class SettingsActivity : AppCompatActivity() {
     }
 
     // ------------------------------------------------------------------
-    // 変換・学習（conversion）
+    // 変換・AI補正（conversion）
     // ------------------------------------------------------------------
 
     private fun buildConversion() {
         val category = SettingsNavigation.CATEGORY_CONVERSION
         addCategoryIntro(category)
 
-        contentColumn.addView(ui.sectionHeader("変換"))
+        // ライブ変換: ON/OFF と、ON のときだけ待機時間スライダーを出す。
+        // セクション見出しは項目名（カタログの「ライブ変換」）と被らないよう「自動変換」とする。
+        contentColumn.addView(ui.sectionHeader("自動変換"))
+        val liveDelaySlider = sliderRow(
+            category,
+            "live_conversion_ms",
+            value = NayutaSettings.liveDelayMs,
+            label = { ms -> SettingsNavigation.liveDelayLabel(ms) },
+            onChange = { ms -> NayutaSettings.liveDelayMs = ms },
+        )
+        addCard(
+            {
+                ui.switchRow(
+                    item(category, "live_conversion"),
+                    NayutaSettings.liveDelayMs > 0,
+                ) { on ->
+                    NayutaSettings.liveDelayMs =
+                        if (on) NayutaSettings.DEFAULT_LIVE_DELAY else 0
+                    // ON/OFF に合わせてスライダーの表示と値も切り替える（二重感をなくす）。
+                    liveDelaySliderRow?.let { row ->
+                        row.visibility = if (on) View.VISIBLE else View.GONE
+                        if (on) findSlider(row)?.value = NayutaSettings.liveDelayMs.toFloat()
+                    }
+                }
+            },
+            {
+                liveDelaySlider().also { row ->
+                    liveDelaySliderRow = row
+                    row.visibility =
+                        if (NayutaSettings.liveDelayMs > 0) View.VISIBLE else View.GONE
+                }
+            },
+        )
+
+        contentColumn.addView(ui.sectionHeader("変換エンジン"))
         addCard(
             toggleRow(
                 category,
-                "live_conversion",
-                get = { NayutaSettings.liveDelayMs > 0 },
-                set = { on ->
-                    NayutaSettings.liveDelayMs = if (on) NayutaSettings.DEFAULT_LIVE_DELAY else 0
-                },
-            ),
-            sliderRow(
-                category,
-                "live_conversion_ms",
-                value = NayutaSettings.liveDelayMs,
-                label = { ms -> SettingsNavigation.liveDelayLabel(ms) },
-                onChange = { ms -> NayutaSettings.liveDelayMs = ms },
+                "surface_refiner",
+                get = { NayutaSettings.surfaceRerankEnabled },
+                set = { on -> NayutaSettings.surfaceRerankEnabled = on },
             ),
             toggleRow(
                 category,
@@ -584,72 +644,19 @@ class SettingsActivity : AppCompatActivity() {
                 get = { NayutaSettings.englishEnabled },
                 set = { on -> NayutaSettings.englishEnabled = on },
             ),
-            toggleRow(
-                category,
-                "surface_refiner",
-                get = { NayutaSettings.surfaceRerankEnabled },
-                set = { on -> NayutaSettings.surfaceRerankEnabled = on },
-            ),
         )
-
-        contentColumn.addView(ui.sectionHeader("辞書への登録"))
-        addCard(
-            toggleRow(
-                category,
-                "auto_user_dict",
-                get = { NayutaSettings.userDictAutoLearnEnabled },
-                set = { on -> NayutaSettings.userDictAutoLearnEnabled = on },
-            ),
-            toggleRow(
-                category,
-                "user_dict_prefer_top",
-                get = { NayutaSettings.userDictPreferTopEnabled },
-                set = { on -> NayutaSettings.userDictPreferTopEnabled = on },
-            ),
-        )
-
-        contentColumn.addView(ui.sectionHeader("オンラインパーソナライズ学習"))
-        addCard(
-            toggleRow(
-                category,
-                "online_learning",
-                get = { NayutaSettings.onlineLearningEnabled },
-                set = { on -> NayutaSettings.onlineLearningEnabled = on },
-            ),
-            {
-                ui.caption(
-                    "確定した選択を端末内の ChoiceLearner（Rust）が学習します。" +
-                        "学習内容は外部へ送信しません。",
-                )
-            },
-            { ui.caption("").also { view -> onlineStatus = view } },
-            { actionButton(category, "learning_export") { exportLearnerLauncher.launch("nayuta-online.json") } },
-            {
-                ui.outlinedButton("学習データを読み込む") {
-                    importLearnerLauncher.launch(arrayOf("*/*"))
-                }
-            },
-            { actionButton(category, "learning_reset") { confirmLearnerReset() } },
-        )
-
-        refreshOnline()
     }
 
     // ------------------------------------------------------------------
-    // 英字入力（english）
+    // 英字入力補助（english）
     // ------------------------------------------------------------------
 
     private fun buildEnglish() {
         val category = SettingsNavigation.CATEGORY_ENGLISH
         addCategoryIntro(category)
 
-        contentColumn.addView(ui.sectionHeader("英字キーボード"))
+        contentColumn.addView(ui.sectionHeader("補助機能"))
         addCard(
-            choiceRow(
-                category,
-                "alphabet_layout",
-                selected = NayutaSettings.alphabetLayoutIndex(NayutaSettings.alphabetLayoutMode),
-            ) { index -> NayutaSettings.alphabetLayoutMode = NayutaSettings.alphabetLayoutModeOf(index) },
             toggleRow(
                 category,
                 "number_row",
@@ -676,7 +683,7 @@ class SettingsActivity : AppCompatActivity() {
             ),
         )
 
-        contentColumn.addView(ui.sectionHeader("英単語の予測・補完"))
+        contentColumn.addView(ui.sectionHeader("英単語予測"))
         addCard(
             toggleRow(
                 category,
@@ -684,20 +691,41 @@ class SettingsActivity : AppCompatActivity() {
                 get = { NayutaSettings.englishPredictionEnabled },
                 set = { on -> NayutaSettings.englishPredictionEnabled = on },
             ),
-            { englishWordsRow() },
+            {
+                val wordsItem = item(category, "english_words")
+                val (row, _) = ui.categoryRow(
+                    title = wordsItem.title,
+                    summary = "${englishWordCount()} 語",
+                    onClick = { navigateTo(SettingsScreen.ENGLISH_WORDS) },
+                )
+                row
+            },
         )
     }
 
-    /** カスタム英単語リスト（`en_words.txt`）の編集欄と保存ボタン。 */
-    private fun englishWordsRow(): LinearLayout {
+    // ------------------------------------------------------------------
+    // カスタム英単語リスト（ENGLISH_WORDS サブ画面）
+    // ------------------------------------------------------------------
+
+    private fun buildEnglishWords() {
         val category = SettingsNavigation.CATEGORY_ENGLISH
-        val (group, field) = ui.multilineTextInput(item(category, "english_words"), NayutaRustBridge.englishWords())
-        englishWordsField = field
-        group.addView(
-            ui.filledButton("保存") { saveEnglishWords() },
-            ui.buttonParams(),
+        addCategoryIntro(category)
+
+        contentColumn.addView(ui.sectionHeader("カスタム英単語リスト"))
+        addCard(
+            {
+                val (group, field) = ui.multilineTextInput(
+                    item(category, "english_words"),
+                    NayutaRustBridge.englishWords(),
+                )
+                englishWordsField = field
+                group.addView(
+                    ui.filledButton("保存") { saveEnglishWords() },
+                    ui.buttonParams(),
+                )
+                group
+            },
         )
-        return group
     }
 
     /** 編集欄の内容を Rust（`en_words.txt`）へ保存する。 */
@@ -708,28 +736,55 @@ class SettingsActivity : AppCompatActivity() {
             toast("カスタム英単語リストを保存できませんでした")
             return
         }
-        val words = text.lines().map { it.trim() }.count { it.isNotEmpty() && !it.startsWith("#") }
+        val words = englishWordCount()
         toast("カスタム英単語リストを保存しました（$words 語）")
+        refreshHome()
     }
 
     // ------------------------------------------------------------------
-    // キーボード・操作（keyboard）
+    // キーボード・外観（keyboard）
     // ------------------------------------------------------------------
 
     private fun buildKeyboard() {
         val category = SettingsNavigation.CATEGORY_KEYBOARD
+        val englishCategory = SettingsNavigation.CATEGORY_ENGLISH
         addCategoryIntro(category)
 
-        contentColumn.addView(ui.sectionHeader("キー"))
+        contentColumn.addView(ui.sectionHeader("配列"))
         addCard(
             choiceRow(
                 category,
                 "kana_layout",
                 selected = NayutaSettings.kanaLayoutIndex(NayutaSettings.kanaLayoutMode),
             ) { index -> NayutaSettings.kanaLayoutMode = NayutaSettings.kanaLayoutModeOf(index) },
+            choiceRow(
+                englishCategory,
+                "alphabet_layout",
+                selected = NayutaSettings.alphabetLayoutIndex(NayutaSettings.alphabetLayoutMode),
+            ) { index -> NayutaSettings.alphabetLayoutMode = NayutaSettings.alphabetLayoutModeOf(index) },
+            toggleRow(
+                category,
+                "auto_switch_input_type",
+                get = { NayutaSettings.autoSwitchInputTypeEnabled },
+                set = { on -> NayutaSettings.autoSwitchInputTypeEnabled = on },
+            ),
+        )
+
+        contentColumn.addView(ui.sectionHeader("見た目"))
+        addCard(
+            choiceRow(category, "theme", selected = NayutaSettings.themeMode) { index ->
+                NayutaSettings.themeMode = index
+            },
             choiceRow(category, "key_height", selected = NayutaSettings.keyHeightIndex) { index ->
                 NayutaSettings.keyHeightIndex = index
             },
+            choiceRow(category, "flick_hint", selected = NayutaSettings.flickHintMode) { index ->
+                NayutaSettings.flickHintMode = index
+            },
+        )
+
+        contentColumn.addView(ui.sectionHeader("操作・ジェスチャー"))
+        addCard(
             sliderRow(
                 category,
                 "flick_sensitivity",
@@ -741,19 +796,12 @@ class SettingsActivity : AppCompatActivity() {
                 },
                 onChange = { index -> NayutaSettings.flickSensitivityIndex = index },
             ),
-            choiceRow(category, "flick_hint", selected = NayutaSettings.flickHintMode) { index ->
-                NayutaSettings.flickHintMode = index
-            },
             toggleRow(
                 category,
                 "vibrate",
                 get = { NayutaSettings.vibrate },
                 set = { on -> NayutaSettings.vibrate = on },
             ),
-        )
-
-        contentColumn.addView(ui.sectionHeader("操作"))
-        addCard(
             toggleRow(
                 category,
                 "space_swipe_cursor",
@@ -766,27 +814,69 @@ class SettingsActivity : AppCompatActivity() {
                 get = { NayutaSettings.deleteSwipeWordEnabled },
                 set = { on -> NayutaSettings.deleteSwipeWordEnabled = on },
             ),
+        )
+    }
+
+    // ------------------------------------------------------------------
+    // 辞書・パーソナライズ（user_dict）
+    // ------------------------------------------------------------------
+
+    private fun buildUserDict() {
+        val category = SettingsNavigation.CATEGORY_USER_DICT
+        val conversionCategory = SettingsNavigation.CATEGORY_CONVERSION
+        addCategoryIntro(category)
+
+        contentColumn.addView(ui.sectionHeader("ユーザー辞書"))
+        addCard(
+            {
+                val dictionary = UserDictionary.get(applicationContext)
+                val (row, summaryView) = ui.categoryRow(
+                    title = "登録語の管理",
+                    summary = "${dictionary.size} 語",
+                    onClick = { navigateTo(SettingsScreen.USER_DICT_MANAGER) },
+                )
+                userDictManagerSummaryRow = summaryView
+                row
+            },
             toggleRow(
-                category,
-                "auto_switch_input_type",
-                get = { NayutaSettings.autoSwitchInputTypeEnabled },
-                set = { on -> NayutaSettings.autoSwitchInputTypeEnabled = on },
+                conversionCategory,
+                "auto_user_dict",
+                get = { NayutaSettings.userDictAutoLearnEnabled },
+                set = { on -> NayutaSettings.userDictAutoLearnEnabled = on },
+            ),
+            toggleRow(
+                conversionCategory,
+                "user_dict_prefer_top",
+                get = { NayutaSettings.userDictPreferTopEnabled },
+                set = { on -> NayutaSettings.userDictPreferTopEnabled = on },
             ),
         )
 
-        contentColumn.addView(ui.sectionHeader("外観"))
+        contentColumn.addView(ui.sectionHeader("端末内パーソナライズ学習"))
         addCard(
-            choiceRow(category, "theme", selected = NayutaSettings.themeMode) { index ->
-                NayutaSettings.themeMode = index
+            toggleRow(
+                conversionCategory,
+                "online_learning",
+                get = { NayutaSettings.onlineLearningEnabled },
+                set = { on -> NayutaSettings.onlineLearningEnabled = on },
+            ),
+            {
+                val (row, summaryView) = ui.categoryRow(
+                    title = "学習データの管理",
+                    summary = "${learnerUpdates()} 回学習",
+                    onClick = { showLearningManagerDialog() },
+                )
+                learningManagerSummaryRow = summaryView
+                row
             },
         )
     }
 
     // ------------------------------------------------------------------
-    // ユーザー辞書（user_dict）
+    // ユーザー辞書の管理（USER_DICT_MANAGER サブ画面）
     // ------------------------------------------------------------------
 
-    private fun buildUserDict() {
+    private fun buildUserDictManager() {
         val category = SettingsNavigation.CATEGORY_USER_DICT
         addCategoryIntro(category)
 
@@ -794,17 +884,33 @@ class SettingsActivity : AppCompatActivity() {
         addCard(
             { ui.label("").also { view -> userDictCount = view } },
             { userDictFilterRow(category) },
+            {
+                // 管理操作を横に並べてコンパクトにまとめる。
+                ui.row().apply {
+                    addView(
+                        actionButton(category, "user_dict_export") {
+                            exportDictLauncher.launch("nayuta-user-dict.tsv")
+                        },
+                        LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+                    )
+                    addView(
+                        actionButton(category, "user_dict_import") {
+                            importDictLauncher.launch(arrayOf("*/*"))
+                        },
+                        LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+                    )
+                    addView(
+                        actionButton(category, "user_dict_clear") { confirmUserDictClear() },
+                        LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+                    )
+                }
+            },
+            {
+                actionButton(category, "user_dict_add", filled = true) {
+                    showUserDictAddDialog()
+                }
+            },
             { ui.column().also { rows -> userDictRows = rows } },
-        )
-
-        contentColumn.addView(ui.sectionHeader("語の登録"))
-        addCard({ userDictFormRow(category) })
-
-        contentColumn.addView(ui.sectionHeader("バックアップ"))
-        addCard(
-            { actionButton(category, "user_dict_export") { exportDictLauncher.launch("nayuta-user-dict.tsv") } },
-            { actionButton(category, "user_dict_import") { importDictLauncher.launch(arrayOf("*/*")) } },
-            { actionButton(category, "user_dict_clear") { confirmUserDictClear() } },
         )
 
         refreshUserDict()
@@ -831,50 +937,68 @@ class SettingsActivity : AppCompatActivity() {
         return group
     }
 
-    /** 読み・表記・品詞を入れて 1 語登録するフォーム。 */
-    private fun userDictFormRow(categoryId: String): LinearLayout {
-        val group = ui.column()
-        val add = item(categoryId, "user_dict_add")
-        group.addView(ui.label(add.title))
-        if (add.description.isNotEmpty()) group.addView(ui.description(add.description))
+    /**
+     * 新規登録ダイアログ（読み・表記・品詞チップ＋登録ボタン）。
+     * 一覧が長くてもすぐ追加できるよう、管理画面からダイアログで開く。
+     */
+    private fun showUserDictAddDialog() {
+        val category = SettingsNavigation.CATEGORY_USER_DICT
+        userDictPos = UserPos.DEFAULT
 
+        val column = ui.column().apply {
+            setPadding(dp(8), dp(4), dp(8), 0)
+        }
         val (readingGroup, readingField) = ui.textField("読み", "さくら")
-        userDictReading = readingField
-        group.addView(readingGroup)
-
+        column.addView(readingGroup)
         val (surfaceGroup, surfaceField) = ui.textField("表記", "佐倉")
-        userDictSurface = surfaceField
-        group.addView(surfaceGroup)
+        column.addView(surfaceGroup)
 
-        val pos = item(categoryId, "user_dict_pos")
+        val pos = item(category, "user_dict_pos")
         val chips = ui.chipGroup()
-        userDictPosChips = chips
         val posColumn = ui.column()
         posColumn.addView(ui.label(pos.title))
         if (pos.description.isNotEmpty()) posColumn.addView(ui.description(pos.description))
         posColumn.addView(chips)
-        group.addView(posColumn)
-        refreshPosChips()
+        column.addView(posColumn)
 
-        group.addView(
-            ui.filledButton(add.title) { addUserDictEntry() },
-            ui.buttonParams(),
-        )
-        return group
-    }
-
-    /** 品詞チップを作り直す（選択中のものを [userDictPos] に合わせる）。 */
-    private fun refreshPosChips() {
-        val chips = userDictPosChips ?: return
-        chips.removeAllViews()
-        for (option in posOptions()) {
-            chips.addView(
-                ui.chipButton(option.label, selected = UserPos.ofId(option.value) == userDictPos) {
-                    userDictPos = UserPos.ofId(option.value)
-                    refreshPosChips()
-                },
-            )
+        fun refreshChips() {
+            chips.removeAllViews()
+            for (option in posOptions()) {
+                chips.addView(
+                    ui.chipButton(option.label, selected = UserPos.ofId(option.value) == userDictPos) {
+                        userDictPos = UserPos.ofId(option.value)
+                        refreshChips()
+                    },
+                )
+            }
         }
+        refreshChips()
+
+        val dialog = MaterialAlertDialogBuilder(this)
+            .setTitle(item(category, "user_dict_add").title)
+            .setView(column)
+            .setPositiveButton(item(category, "user_dict_add").title, null)
+            .setNegativeButton("キャンセル", null)
+            .create()
+
+        // 登録ボタンはダイアログを閉じずに入力チェックするため、show 後に上書きする。
+        dialog.setOnShowListener {
+            dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE)
+                .setOnClickListener {
+                    val reading = readingField.text?.toString()?.trim().orEmpty()
+                    val surface = surfaceField.text?.toString()?.trim().orEmpty()
+                    if (reading.isEmpty() || surface.isEmpty()) {
+                        toast("読みと表記を入力してください")
+                        return@setOnClickListener
+                    }
+                    UserDictionary.get(applicationContext).add(reading, surface, userDictPos)
+                    refreshUserDict()
+                    refreshHome()
+                    toast("「$reading → $surface」を登録しました（${userDictPos.label}）")
+                    dialog.dismiss()
+                }
+        }
+        dialog.show()
     }
 
     /** 品詞の選択肢（カタログの `user_dict_pos` を正とし、無ければ列挙から作る）。 */
@@ -885,25 +1009,11 @@ class SettingsActivity : AppCompatActivity() {
         return options.ifEmpty { UserPos.entries.map { CatalogChoice(it.id, it.label) } }
     }
 
-    /** フォームの内容を 1 語登録する。 */
-    private fun addUserDictEntry() {
-        val reading = userDictReading?.text?.toString()?.trim().orEmpty()
-        val surface = userDictSurface?.text?.toString()?.trim().orEmpty()
-        if (reading.isEmpty() || surface.isEmpty()) {
-            toast("読みと表記を入力してください")
-            return
-        }
-        UserDictionary.get(applicationContext).add(reading, surface, userDictPos)
-        userDictReading?.setText("")
-        userDictSurface?.setText("")
-        refreshUserDict()
-        toast("「$reading → $surface」を登録しました（${userDictPos.label}）")
-    }
-
     /** 登録件数と一覧（絞り込み適用）を最新化する。 */
     private fun refreshUserDict() {
         val dictionary = UserDictionary.get(applicationContext)
         userDictCount?.text = "登録数: ${dictionary.size} 語"
+        userDictManagerSummaryRow?.text = "${dictionary.size} 語"
         val rows = userDictRows ?: return
         rows.removeAllViews()
         val filter = userDictFilter?.text?.toString()?.trim().orEmpty()
@@ -944,6 +1054,7 @@ class SettingsActivity : AppCompatActivity() {
             ui.outlinedButton("削除") {
                 UserDictionary.get(applicationContext).remove(entry.reading, entry.surface)
                 refreshUserDict()
+                refreshHome()
             },
         )
     }
@@ -956,6 +1067,7 @@ class SettingsActivity : AppCompatActivity() {
             .setPositiveButton("削除") { _, _ ->
                 UserDictionary.get(applicationContext).clear()
                 refreshUserDict()
+                refreshHome()
                 toast("ユーザー辞書をすべて削除しました")
             }
             .setNegativeButton("キャンセル", null)
@@ -963,14 +1075,76 @@ class SettingsActivity : AppCompatActivity() {
     }
 
     // ------------------------------------------------------------------
-    // 試打スペース（playground）
+    // 学習データの管理ダイアログ
+    // ------------------------------------------------------------------
+
+    /**
+     * 学習データの管理ダイアログ。
+     * 端末内学習の説明・学習回数・書き出し／読み込み／リセットをまとめる。
+     */
+    private fun showLearningManagerDialog() {
+        val category = SettingsNavigation.CATEGORY_CONVERSION
+        val column = ui.column().apply {
+            setPadding(dp(8), dp(4), dp(8), 0)
+        }
+        column.addView(
+            ui.caption(
+                "確定した選択を端末内の ChoiceLearner（Rust）が学習します。" +
+                    "学習内容は外部へ送信しません。",
+            ),
+        )
+        val statusView = ui.caption("学習回数: ${learnerUpdates()} 回")
+        learningDialogStatusView = statusView
+        column.addView(statusView)
+        column.addView(
+            actionButton(category, "learning_export") {
+                exportLearnerLauncher.launch("nayuta-online.json")
+            },
+            ui.buttonParams(),
+        )
+        column.addView(
+            ui.outlinedButton("学習データを読み込む") {
+                importLearnerLauncher.launch(arrayOf("*/*"))
+            },
+            ui.buttonParams(),
+        )
+        column.addView(
+            actionButton(category, "learning_reset") { confirmLearnerReset() },
+            ui.buttonParams(),
+        )
+
+        MaterialAlertDialogBuilder(this)
+            .setTitle("学習データの管理")
+            .setView(column)
+            .setNegativeButton("閉じる", null)
+            .setOnDismissListener { learningDialogStatusView = null }
+            .show()
+    }
+
+    /** 学習した重みのリセットも取り消せないので確認する。 */
+    private fun confirmLearnerReset() {
+        MaterialAlertDialogBuilder(this)
+            .setTitle("学習データをリセット")
+            .setMessage("端末内で学習した選択履歴を初期状態に戻します。この操作は取り消せません。")
+            .setPositiveButton("リセット") { _, _ ->
+                NayutaRustBridge.backend().resetLearning(NayutaRustBridge.handle())
+                refreshOnline()
+                refreshHome()
+                toast("学習データをリセットしました")
+            }
+            .setNegativeButton("キャンセル", null)
+            .show()
+    }
+
+    // ------------------------------------------------------------------
+    // 試打スペース・チュートリアル（playground）
     // ------------------------------------------------------------------
 
     private fun buildPlayground() {
         val category = SettingsNavigation.CATEGORY_PLAYGROUND
         addCategoryIntro(category)
 
-        contentColumn.addView(ui.sectionHeader("その場で試す"))
+        contentColumn.addView(ui.sectionHeader("試打"))
         addCard(
             { playgroundInputRow(category) },
             {
@@ -978,6 +1152,10 @@ class SettingsActivity : AppCompatActivity() {
                     startActivity(Intent(this@SettingsActivity, TestInputActivity::class.java))
                 }
             },
+        )
+
+        contentColumn.addView(ui.sectionHeader("ガイド"))
+        addCard(
             {
                 ui.outlinedButton("初回チュートリアルをもう一度見る") {
                     startActivity(OnboardingActivity.createIntent(this@SettingsActivity, replay = true))
@@ -999,20 +1177,12 @@ class SettingsActivity : AppCompatActivity() {
     }
 
     // ------------------------------------------------------------------
-    // ステータス・アップデート（status）
+    // アプリ情報・アップデート（status）
     // ------------------------------------------------------------------
 
     private fun buildStatus() {
         val category = SettingsNavigation.CATEGORY_STATUS
         addCategoryIntro(category)
-
-        contentColumn.addView(ui.sectionHeader("エンジン"))
-        addCard(
-            { ui.infoRow(item(category, "engine_status"), "").let { (row, value) -> statusEngine = value; row } },
-            { ui.infoRow(item(category, "loaded_models"), "").let { (row, value) -> statusModels = value; row } },
-            { ui.infoRow(item(category, "user_dict_entries"), "").let { (row, value) -> statusDict = value; row } },
-            { ui.caption("").also { view -> statusUpdates = view } },
-        )
 
         contentColumn.addView(ui.sectionHeader("アップデート"))
         addCard(
@@ -1054,6 +1224,38 @@ class SettingsActivity : AppCompatActivity() {
             },
         )
 
+        contentColumn.addView(ui.sectionHeader("エンジン診断"))
+        addCard(
+            {
+                val (row, _) = ui.categoryRow(
+                    title = "システム詳細・プライバシー",
+                    summary = "エンジン・モデル・学習の状態",
+                    onClick = { navigateTo(SettingsScreen.SYSTEM_DETAILS) },
+                )
+                row
+            },
+        )
+
+        refreshStatus()
+        renderUpdateSection(UpdateManager.state())
+    }
+
+    // ------------------------------------------------------------------
+    // システム詳細・プライバシー（SYSTEM_DETAILS サブ画面）
+    // ------------------------------------------------------------------
+
+    private fun buildSystemDetails() {
+        val category = SettingsNavigation.CATEGORY_STATUS
+        addCategoryIntro(category)
+
+        contentColumn.addView(ui.sectionHeader("エンジン"))
+        addCard(
+            { ui.infoRow(item(category, "engine_status"), "").let { (row, value) -> statusEngine = value; row } },
+            { ui.infoRow(item(category, "loaded_models"), "").let { (row, value) -> statusModels = value; row } },
+            { ui.infoRow(item(category, "user_dict_entries"), "").let { (row, value) -> statusDict = value; row } },
+            { ui.caption("").also { view -> statusUpdates = view } },
+        )
+
         contentColumn.addView(ui.sectionHeader("プライバシー"))
         addCard(
             {
@@ -1065,7 +1267,6 @@ class SettingsActivity : AppCompatActivity() {
         )
 
         refreshStatus()
-        renderUpdateSection(UpdateManager.state())
     }
 
     /** エンジンの状態・モデル・辞書語数・学習回数を表示中の画面に反映する。 */
@@ -1105,20 +1306,6 @@ class SettingsActivity : AppCompatActivity() {
         startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
     }
 
-    /** 学習した重みのリセットも取り消せないので確認する。 */
-    private fun confirmLearnerReset() {
-        MaterialAlertDialogBuilder(this)
-            .setTitle("学習データをリセット")
-            .setMessage("端末内で学習した選択履歴を初期状態に戻します。この操作は取り消せません。")
-            .setPositiveButton("リセット") { _, _ ->
-                NayutaRustBridge.backend().resetLearning(NayutaRustBridge.handle())
-                refreshOnline()
-                toast("学習データをリセットしました")
-            }
-            .setNegativeButton("キャンセル", null)
-            .show()
-    }
-
     // ------------------------------------------------------------------
     // 状態の反映
     // ------------------------------------------------------------------
@@ -1153,10 +1340,22 @@ class SettingsActivity : AppCompatActivity() {
         UpdateManager.checkNow(applicationContext, force = true)
     }
 
-    /** 学習ステータス（確定回数）を表示中の画面に反映する。 */
+    /** 学習ステータス（確定回数）を表示中の画面・ダイアログに反映する。 */
     private fun refreshOnline() {
-        val view = onlineStatus ?: return
-        view.text = "学習回数: ${learnerUpdates()} 回"
+        val count = learnerUpdates()
+        learningManagerSummaryRow?.text = "$count 回学習"
+        learningDialogStatusView?.text = "学習回数: $count 回"
+    }
+
+    /** ビュー配下の [com.google.android.material.slider.Slider] を探す。 */
+    private fun findSlider(view: View): com.google.android.material.slider.Slider? {
+        if (view is com.google.android.material.slider.Slider) return view
+        if (view is ViewGroup) {
+            for (i in 0 until view.childCount) {
+                findSlider(view.getChildAt(i))?.let { return it }
+            }
+        }
+        return null
     }
 
     private fun writeText(uri: Uri, text: String, okMessage: String) {

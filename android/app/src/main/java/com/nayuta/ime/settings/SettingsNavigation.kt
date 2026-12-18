@@ -5,11 +5,14 @@ import com.nayuta.ime.update.UpdateManager
 /**
  * 設定画面の階層。
  *
- * トップ（[HOME]）に 6 つのカテゴリを並べ、それぞれの詳細画面へ進む 2 階層構成。
- * 6 カテゴリは Rust の `SettingsCatalog::categories(Platform::Android)` と 1:1 で対応する
- * （`docs/rust-unification.md` §5.4）。画面そのものの組み立ては
- * [com.nayuta.ime.SettingsActivity] が行い、ここは「どの画面がどれで、タイトルは何か」
- * という純粋な対応表だけを持つ。
+ * トップ（[HOME]）に 3 つのセクションカード（「入力とキーボード」「辞書と学習」
+ * 「ツール・アプリ情報」）を並べ、それぞれの詳細画面へ進む構成。
+ * 6 つのカテゴリ画面は Rust の `SettingsCatalog::categories(Platform::Android)`
+ * と 1:1 で対応する（`docs/rust-unification.md` §5.4）。これとは別に、
+ * カテゴリ画面から遷移するサブ画面（[ENGLISH_WORDS] / [USER_DICT_MANAGER] /
+ * [SYSTEM_DETAILS]）を持つ。画面そのものの組み立ては
+ * [com.nayuta.ime.SettingsActivity] が行い、ここは「どの画面がどれで、
+ * タイトルは何か・親画面は何か」という純粋な対応表だけを持つ。
  *
  * ここは Android の API を触らないので、Robolectric 無しの JVM 単体テストで検証できる。
  * カタログの ID・日本語タイトルとの一致は `SettingsCatalogTest`（Robolectric）が見る。
@@ -18,23 +21,32 @@ enum class SettingsScreen {
     /** トップ画面（戻る矢印なし）。 */
     HOME,
 
-    /** 変換・学習（カタログ `conversion`）。 */
+    /** 変換・AI補正（カタログ `conversion`）。 */
     CONVERSION,
 
-    /** 英字入力（カタログ `english`）。 */
+    /** 英字入力補助（カタログ `english`）。 */
     ENGLISH,
 
-    /** キーボード・操作（カタログ `keyboard`）。 */
+    /** キーボード・外観（カタログ `keyboard`）。 */
     KEYBOARD,
 
-    /** ユーザー辞書（カタログ `user_dict`）。 */
+    /** 辞書・パーソナライズ（カタログ `user_dict`）。 */
     USER_DICT,
 
-    /** 試打スペース（カタログ `playground`）。 */
+    /** 試打スペース・チュートリアル（カタログ `playground`）。 */
     PLAYGROUND,
 
-    /** ステータス・アップデート（カタログ `status`）。 */
+    /** アプリ情報・アップデート（カタログ `status`）。 */
     STATUS,
+
+    /** カスタム英単語リスト（[ENGLISH] から遷移するサブ画面）。 */
+    ENGLISH_WORDS,
+
+    /** ユーザー辞書の管理（[USER_DICT] から遷移するサブ画面）。 */
+    USER_DICT_MANAGER,
+
+    /** システム詳細・プライバシー（[STATUS] から遷移するサブ画面）。 */
+    SYSTEM_DETAILS,
 }
 
 /**
@@ -70,7 +82,13 @@ object SettingsNavigation {
     /** ステータス・アップデート。 */
     const val CATEGORY_STATUS = "status"
 
-    /** 画面のツールバータイトル。 */
+    /**
+     * 画面のツールバータイトル。
+     *
+     * 6 カテゴリ画面は Rust カタログのカテゴリ名と一致させる（`SettingsCatalogTest` が
+     * この一致を検証している）。トップとサブ画面はこの対応表の独自タイトルを使う。
+     * トップ画面のカテゴリ行に並べる表示名は [homeTitleOf] を使う。
+     */
     fun titleOf(screen: SettingsScreen): String = when (screen) {
         SettingsScreen.HOME -> HOME_TITLE
         SettingsScreen.CONVERSION -> "変換・学習"
@@ -79,12 +97,34 @@ object SettingsNavigation {
         SettingsScreen.USER_DICT -> "ユーザー辞書"
         SettingsScreen.PLAYGROUND -> "試打スペース"
         SettingsScreen.STATUS -> "ステータス・アップデート"
+        SettingsScreen.ENGLISH_WORDS -> "カスタム英単語リスト"
+        SettingsScreen.USER_DICT_MANAGER -> "ユーザー辞書"
+        SettingsScreen.SYSTEM_DETAILS -> "システム詳細・プライバシー"
+    }
+
+    /**
+     * トップ画面のカテゴリ行に表示するタイトル。
+     *
+     * カタログのカテゴリ名（[titleOf]）とは別に、整理後の画面構成に合わせた
+     * わかりやすい名前をここで持つ。ツールバーのタイトルはカタログ側が正なので、
+     * ホームの行とツールバーで名前が異なってもよい。
+     */
+    fun homeTitleOf(screen: SettingsScreen): String = when (screen) {
+        SettingsScreen.CONVERSION -> "変換・AI補正"
+        SettingsScreen.ENGLISH -> "英字入力補助"
+        SettingsScreen.KEYBOARD -> "キーボード・外観"
+        SettingsScreen.USER_DICT -> "辞書・パーソナライズ"
+        SettingsScreen.PLAYGROUND -> "試打スペース・チュートリアル"
+        SettingsScreen.STATUS -> "アプリ情報・アップデート"
+        else -> titleOf(screen)
     }
 
     /**
      * Rust カタログのカテゴリ ID（トップ画面は null）。
      *
      * 各画面はこの ID でカタログを引き、項目のタイトル・説明・選択肢を描く。
+     * サブ画面は親カテゴリの ID を返す（例: [SettingsScreen.ENGLISH_WORDS] は
+     * `english`）ので、サブ画面でも `catalog.item(categoryId, itemId)` がそのまま使える。
      */
     fun categoryIdOf(screen: SettingsScreen): String? = when (screen) {
         SettingsScreen.HOME -> null
@@ -94,9 +134,17 @@ object SettingsNavigation {
         SettingsScreen.USER_DICT -> CATEGORY_USER_DICT
         SettingsScreen.PLAYGROUND -> CATEGORY_PLAYGROUND
         SettingsScreen.STATUS -> CATEGORY_STATUS
+        SettingsScreen.ENGLISH_WORDS -> CATEGORY_ENGLISH
+        SettingsScreen.USER_DICT_MANAGER -> CATEGORY_USER_DICT
+        SettingsScreen.SYSTEM_DETAILS -> CATEGORY_STATUS
     }
 
-    /** トップ画面に並べる 6 カテゴリ（表示順）。 */
+    /**
+     * トップ画面に並べる 6 カテゴリ（Rust カタログの並び順）。
+     *
+     * `SettingsCatalogTest` がこの一覧とカタログの一致を検証する。
+     * サブ画面はここには含めない（カタログのカテゴリとは 1:1 で対応しないため）。
+     */
     val CATEGORY_SCREENS = listOf(
         SettingsScreen.CONVERSION,
         SettingsScreen.ENGLISH,
@@ -106,9 +154,39 @@ object SettingsNavigation {
         SettingsScreen.STATUS,
     )
 
-    /** 戻る矢印で戻る先。トップ画面は戻り先を持たない。 */
-    fun parentOf(screen: SettingsScreen): SettingsScreen? =
-        if (screen == SettingsScreen.HOME) null else SettingsScreen.HOME
+    /**
+     * トップ画面のセクション（見出しと、そこに並べる画面）。
+     *
+     * ゴチャつきを減らすため、6 カテゴリを 3 つのカードにグループ化する。
+     */
+    val HOME_SECTIONS: List<Pair<String, List<SettingsScreen>>> = listOf(
+        "入力とキーボード" to listOf(
+            SettingsScreen.KEYBOARD,
+            SettingsScreen.CONVERSION,
+            SettingsScreen.ENGLISH,
+        ),
+        "辞書と学習" to listOf(
+            SettingsScreen.USER_DICT,
+        ),
+        "ツール・アプリ情報" to listOf(
+            SettingsScreen.PLAYGROUND,
+            SettingsScreen.STATUS,
+        ),
+    )
+
+    /**
+     * 戻る矢印・システムバックで戻る先。
+     *
+     * サブ画面は直前の親画面へ、カテゴリ画面はトップへ戻る。
+     * トップ画面は戻り先を持たない（null を返すと通常の終了動作になる）。
+     */
+    fun parentOf(screen: SettingsScreen): SettingsScreen? = when (screen) {
+        SettingsScreen.HOME -> null
+        SettingsScreen.ENGLISH_WORDS -> SettingsScreen.ENGLISH
+        SettingsScreen.USER_DICT_MANAGER -> SettingsScreen.USER_DICT
+        SettingsScreen.SYSTEM_DETAILS -> SettingsScreen.STATUS
+        else -> SettingsScreen.HOME
+    }
 
     /** 保存された名前から画面を復元する。null や不正値は [SettingsScreen.HOME]。 */
     fun screenAt(name: String?): SettingsScreen =
@@ -133,34 +211,31 @@ object SettingsNavigation {
     fun conversionSummary(liveDelayMs: Int, surfaceRerank: Boolean): String =
         "ライブ変換 ${liveDelayLabel(liveDelayMs)} ・ AI補正${onOff(surfaceRerank)}"
 
-    /** 例: 「QWERTY ・ 予測候補オン」 */
-    fun englishSummary(alphabetLayoutMode: Int, englishPrediction: Boolean): String =
-        "${ALPHABET_LAYOUT_LABELS[alphabetLayoutMode.coerceIn(
-            0,
-            ALPHABET_LAYOUT_LABELS.size - 1,
-        )]} ・ 予測候補${onOff(englishPrediction)}"
+    /** 例: 「予測候補オン ・ カスタム 12語」 */
+    fun englishSummary(englishPrediction: Boolean, customWordCount: Int): String =
+        "予測候補${onOff(englishPrediction)} ・ カスタム $customWordCount 語"
 
-    /** 例: 「高さ 大 ・ 感度 標準 ・ システム」 */
+    /** 例: 「フリック / QWERTY ・ 高さ 大 ・ システム」 */
     fun keyboardSummary(
+        kanaLayoutMode: Int,
+        alphabetLayoutMode: Int,
         keyHeightIndex: Int,
-        flickSensitivityIndex: Int,
         themeMode: Int,
     ): String {
+        val kana = KANA_LAYOUT_SUMMARY_LABELS[kanaLayoutMode.coerceIn(0, KANA_LAYOUT_SUMMARY_LABELS.size - 1)]
+        val alphabet =
+            ALPHABET_LAYOUT_LABELS[alphabetLayoutMode.coerceIn(0, ALPHABET_LAYOUT_LABELS.size - 1)]
         val height = KEY_HEIGHT_LABELS[keyHeightIndex.coerceIn(0, KEY_HEIGHT_LABELS.size - 1)]
-        val sensitivity =
-            FLICK_SENSITIVITY_LABELS[flickSensitivityIndex.coerceIn(
-                0,
-                FLICK_SENSITIVITY_LABELS.size - 1,
-            )]
         val theme = THEME_LABELS[themeMode.coerceIn(0, THEME_LABELS.size - 1)]
-        return "高さ $height ・ 感度 $sensitivity ・ $theme"
+        return "$kana / $alphabet ・ 高さ $height ・ $theme"
     }
 
-    /** 例: 「ユーザー辞書 12 語 ・ 品詞つき」 */
-    fun userDictSummary(userDictSize: Int): String = "ユーザー辞書 $userDictSize 語 ・ 品詞つき"
+    /** 例: 「ユーザー辞書 12 語 ・ 学習 34 回」 */
+    fun userDictSummary(userDictSize: Int, learnerUpdates: Int): String =
+        "ユーザー辞書 $userDictSize 語 ・ 学習 $learnerUpdates 回"
 
-    /** 例: 「その場で試打 ・ チュートリアル」 */
-    fun playgroundSummary(): String = "その場で試打 ・ チュートリアル"
+    /** 例: 「その場で試打 ・ 初回ガイド」 */
+    fun playgroundSummary(): String = "その場で試打 ・ 初回ガイド"
 
     /** 例: 「v0.3.4 ・ 最新です」「v0.3.5 が利用可能」 */
     fun statusSummary(versionName: String, state: UpdateManager.UpdateState): String {
@@ -222,6 +297,9 @@ object SettingsNavigation {
 
     /** 英字キーボードの配列（保存値の並び。0=QWERTY / 1=12キー / 2=Dvorak）。 */
     val ALPHABET_LAYOUT_LABELS = listOf("QWERTY", "12キー", "Dvorak")
+
+    /** かな入力の配列（サマリ用の短いラベル。保存値の並び。0=フリック / 1=QWERTY / 2=Dvorak）。 */
+    val KANA_LAYOUT_SUMMARY_LABELS = listOf("フリック", "QWERTY", "Dvorak")
 
     /** ライブ変換の待ち時間（0 はオフ）。画面の値表示にも使う。 */
     fun liveDelayLabel(ms: Int): String = when (ms) {

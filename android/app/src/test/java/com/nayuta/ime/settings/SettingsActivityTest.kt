@@ -38,10 +38,14 @@ import org.robolectric.shadows.ShadowDialog
 import org.robolectric.annotation.Config
 
 /**
- * 設定画面（[SettingsActivity]）を、Rust の設定カタログ 6 カテゴリ構成で検証する。
+ * 設定画面（[SettingsActivity]）を、再編した画面ツリー（3 セクションのトップ +
+ * 6 カテゴリ画面 + 3 サブ画面）で検証する。
  *
  * 画面はコードで組み立てていて id を持たないため、表示中の View を文言で探して確かめる。
  * 文言は Rust の `SettingsCatalog`（`.so` が無いときは同梱フォールバック）から来る。
+ *
+ * トップ画面のカテゴリ行は [SettingsNavigation.homeTitleOf] の表示名、
+ * ツールバーはカタログのカテゴリ名（[SettingsNavigation.titleOf]）を使う。
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -72,16 +76,22 @@ class SettingsActivityTest {
     // ------------------------------------------------------------------
 
     @Test
-    fun homeShowsAllSixCategories() {
+    fun homeShowsAllSixCategoriesInThreeSections() {
         val activity = launch()
 
         assertEquals(SettingsScreen.HOME, activity.currentScreenForTest())
         assertEquals("Nayuta 設定", toolbarTitle(activity))
 
+        // 3 つのセクション見出し。
+        assertNotNull(findTextView(activity, "入力とキーボード"))
+        assertNotNull(findTextView(activity, "辞書と学習"))
+        assertNotNull(findTextView(activity, "ツール・アプリ情報"))
+
+        // 6 カテゴリの行（表示名は homeTitleOf）。
         for (screen in SettingsNavigation.CATEGORY_SCREENS) {
             assertNotNull(
-                "カテゴリ「${SettingsNavigation.titleOf(screen)}」が見つかりません",
-                findTextView(activity, SettingsNavigation.titleOf(screen)),
+                "カテゴリ「${SettingsNavigation.homeTitleOf(screen)}」が見つかりません",
+                findTextView(activity, SettingsNavigation.homeTitleOf(screen)),
             )
         }
     }
@@ -113,12 +123,13 @@ class SettingsActivityTest {
     // ------------------------------------------------------------------
 
     @Test
-    fun everySubScreenOpensAndReturnsToHome() {
+    fun everyCategoryScreenOpensAndReturnsToHome() {
         val activity = launch()
 
         for (screen in SettingsNavigation.CATEGORY_SCREENS) {
             activity.openScreenForTest(screen)
             assertEquals(screen, activity.currentScreenForTest())
+            // ツールバーはカタログのカテゴリ名（titleOf）を表示する。
             assertEquals(SettingsNavigation.titleOf(screen), toolbarTitle(activity))
 
             activity.onBackPressedDispatcher.onBackPressed()
@@ -131,34 +142,106 @@ class SettingsActivityTest {
         }
     }
 
+    @Test
+    fun subScreensReturnToTheirParentScreen() {
+        val activity = launch()
+
+        // ENGLISH_WORDS → ENGLISH → HOME
+        activity.openScreenForTest(SettingsScreen.ENGLISH_WORDS)
+        assertEquals(SettingsScreen.ENGLISH_WORDS, activity.currentScreenForTest())
+        assertEquals("カスタム英単語リスト", toolbarTitle(activity))
+        activity.onBackPressedDispatcher.onBackPressed()
+        assertEquals(SettingsScreen.ENGLISH, activity.currentScreenForTest())
+        activity.onBackPressedDispatcher.onBackPressed()
+        assertEquals(SettingsScreen.HOME, activity.currentScreenForTest())
+
+        // USER_DICT_MANAGER → USER_DICT → HOME
+        activity.openScreenForTest(SettingsScreen.USER_DICT_MANAGER)
+        assertEquals(SettingsScreen.USER_DICT_MANAGER, activity.currentScreenForTest())
+        assertEquals("ユーザー辞書", toolbarTitle(activity))
+        activity.onBackPressedDispatcher.onBackPressed()
+        assertEquals(SettingsScreen.USER_DICT, activity.currentScreenForTest())
+        activity.onBackPressedDispatcher.onBackPressed()
+        assertEquals(SettingsScreen.HOME, activity.currentScreenForTest())
+
+        // SYSTEM_DETAILS → STATUS → HOME
+        activity.openScreenForTest(SettingsScreen.SYSTEM_DETAILS)
+        assertEquals(SettingsScreen.SYSTEM_DETAILS, activity.currentScreenForTest())
+        assertEquals("システム詳細・プライバシー", toolbarTitle(activity))
+        activity.onBackPressedDispatcher.onBackPressed()
+        assertEquals(SettingsScreen.STATUS, activity.currentScreenForTest())
+        activity.onBackPressedDispatcher.onBackPressed()
+        assertEquals(SettingsScreen.HOME, activity.currentScreenForTest())
+    }
+
     // ------------------------------------------------------------------
-    // 変換・学習
+    // 変換・AI補正
     // ------------------------------------------------------------------
 
     @Test
-    fun conversionScreenShowsEveryConversionSetting() {
+    fun conversionScreenShowsLiveConversionAndEngineSettings() {
         val activity = launch()
         activity.openScreenForTest(SettingsScreen.CONVERSION)
 
+        // ツールバーはカタログのカテゴリ名。
         assertEquals("変換・学習", toolbarTitle(activity))
 
-        // Rust カタログのタイトルがそのまま出る。
+        // ライブ変換セクション。
         assertNotNull(findTextView(activity, "ライブ変換"))
         assertNotNull(findTextView(activity, "ライブ変換の待機時間"))
+
+        // 変換エンジンセクション。
+        assertNotNull(findTextView(activity, "表記文の補正"))
         assertNotNull(findTextView(activity, "曖昧語を自動で選択"))
         assertNotNull(findTextView(activity, "ライブ変換時に曖昧語の候補を表示"))
         assertNotNull(findTextView(activity, "カタカナ語の英語変換"))
-        assertNotNull(findTextView(activity, "表記文の補正"))
-        assertNotNull(findTextView(activity, "修正した語を自動で辞書に登録"))
-        assertNotNull(findTextView(activity, "登録語を先頭に固定"))
-        assertNotNull(findTextView(activity, "自動パーソナライズ学習"))
-        assertNotNull(findAnyText(activity, "ChoiceLearner"))
-        assertNotNull(findAnyText(activity, "学習回数"))
 
-        // 学習データの JSON エクスポート・インポート・リセット。
-        findButton(activity, "学習データを書き出す")
-        findButton(activity, "学習データを読み込む")
-        findButton(activity, "学習データをリセット")
+        // 辞書・学習の項目は USER_DICT 画面へ移ったので、ここには無い。
+        assertNull(findTextView(activity, "修正した語を自動で辞書に登録"))
+        assertNull(findTextView(activity, "自動パーソナライズ学習"))
+    }
+
+    @Test
+    fun liveConversionSliderHiddenWhenOffAndVisibleWhenOn() {
+        // 既定は ON（500ms）なのでスライダーが見えている。
+        NayutaSettings.liveDelayMs = NayutaSettings.DEFAULT_LIVE_DELAY
+        val activity = launch()
+        activity.openScreenForTest(SettingsScreen.CONVERSION)
+
+        // findTextView は GONE の親を持つ View を見つけないので、
+        // スライダー行が隠れるとラベルも見つからなくなる。
+        assertNotNull(findTextView(activity, "ライブ変換の待機時間"))
+
+        // OFF にするとスライダー行が隠れる。
+        val toggle = findSwitchFor(activity, "ライブ変換")
+        toggle.performClick()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(0, NayutaSettings.liveDelayMs)
+        assertNull(findTextView(activity, "ライブ変換の待機時間"))
+
+        // ON に戻すとスライダー行が再び見える。
+        toggle.performClick()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(NayutaSettings.liveDelayMs > 0)
+        assertNotNull(findTextView(activity, "ライブ変換の待機時間"))
+        assertNotNull(findTextView(activity, "500ms"))
+    }
+
+    @Test
+    fun liveConversionStartsOffAndToggleOnSyncsSliderValue() {
+        NayutaSettings.liveDelayMs = 0
+        val activity = launch()
+        activity.openScreenForTest(SettingsScreen.CONVERSION)
+
+        assertNull(findTextView(activity, "ライブ変換の待機時間"))
+
+        val toggle = findSwitchFor(activity, "ライブ変換")
+        toggle.performClick()
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertEquals(NayutaSettings.DEFAULT_LIVE_DELAY, NayutaSettings.liveDelayMs)
+        assertNotNull(findTextView(activity, "ライブ変換の待機時間"))
+        assertNotNull(findTextView(activity, "500ms"))
     }
 
     @Test
@@ -181,30 +264,48 @@ class SettingsActivityTest {
     }
 
     // ------------------------------------------------------------------
-    // 英字入力
+    // 英字入力補助
     // ------------------------------------------------------------------
 
     @Test
-    fun englishScreenShowsLayoutAndDictionaryEditor() {
+    fun englishScreenShowsAssistFeaturesAndPrediction() {
         val activity = launch()
         activity.openScreenForTest(SettingsScreen.ENGLISH)
 
         assertEquals("英字入力", toolbarTitle(activity))
-        assertNotNull(findTextView(activity, "英字配列"))
         assertNotNull(findTextView(activity, "数字行を表示"))
         assertNotNull(findTextView(activity, "自動で先頭を大文字に"))
         assertNotNull(findTextView(activity, "スペース 2 回でピリオド"))
         assertNotNull(findTextView(activity, "上部に記号バーを表示"))
         assertNotNull(findTextView(activity, "英単語予測・スペル補完"))
         assertNotNull(findTextView(activity, "カスタム英単語リスト"))
-        findButton(activity, "保存")
+
+        // 英字配列はキーボード画面へ移ったので、ここには無い。
+        assertNull(findTextView(activity, "英字配列"))
+    }
+
+    @Test
+    fun englishWordsRowNavigatesToSubScreen() {
+        val activity = launch()
+        activity.openScreenForTest(SettingsScreen.ENGLISH)
+
+        // 「カスタム英単語リスト」行をタップするとサブ画面へ遷移する。
+        val row = findTextView(activity, "カスタム英単語リスト")
+        assertNotNull(row)
+        val clickableRow = findClickableParent(row!!)
+        assertNotNull(clickableRow)
+        clickableRow!!.performClick()
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertEquals(SettingsScreen.ENGLISH_WORDS, activity.currentScreenForTest())
+        assertEquals("カスタム英単語リスト", toolbarTitle(activity))
     }
 
     @Test
     fun englishWordsEditorSavesToRust() {
         NayutaRustBridge.setEnglishWords("alpha\nbeta")
         val activity = launch()
-        activity.openScreenForTest(SettingsScreen.ENGLISH)
+        activity.openScreenForTest(SettingsScreen.ENGLISH_WORDS)
 
         // 現在の `en_words.txt` がそのまま欄に入っている。
         val field = requireNotNull(firstEditText(activity))
@@ -219,43 +320,117 @@ class SettingsActivityTest {
     }
 
     // ------------------------------------------------------------------
-    // キーボード・操作
+    // キーボード・外観
     // ------------------------------------------------------------------
 
     @Test
-    fun keyboardScreenShowsEveryKeyboardSetting() {
+    fun keyboardScreenShowsLayoutAppearanceAndGestures() {
         val activity = launch()
         activity.openScreenForTest(SettingsScreen.KEYBOARD)
 
         assertEquals("キーボード・操作", toolbarTitle(activity))
+
+        // 配列セクション（英字配列もここに移動した）。
+        assertNotNull(findTextView(activity, "かな入力の配列"))
+        assertNotNull(findTextView(activity, "英字配列"))
+        assertNotNull(findTextView(activity, "入力欄に応じて自動で切り替え"))
+
+        // 見た目セクション。
+        assertNotNull(findTextView(activity, "外観テーマ"))
         assertNotNull(findTextView(activity, "キーの高さ"))
-        assertNotNull(findTextView(activity, "フリックの感度"))
         assertNotNull(findTextView(activity, "フリックガイド"))
+
+        // 操作・ジェスチャーセクション。
+        assertNotNull(findTextView(activity, "フリックの感度"))
         assertNotNull(findTextView(activity, "キー押下で振動"))
         assertNotNull(findTextView(activity, "スペースのスワイプでカーソル移動"))
         assertNotNull(findTextView(activity, "削除キーのスワイプで単語削除"))
-        assertNotNull(findTextView(activity, "入力欄に応じて自動で切り替え"))
-        assertNotNull(findTextView(activity, "外観テーマ"))
     }
 
     // ------------------------------------------------------------------
-    // ユーザー辞書
+    // 辞書・パーソナライズ
     // ------------------------------------------------------------------
 
     @Test
-    fun userDictScreenRegistersFiltersAndDeletesEntries() {
+    fun userDictScreenShowsManagerRowAndLearningSection() {
         val activity = launch()
         activity.openScreenForTest(SettingsScreen.USER_DICT)
+
+        assertEquals("ユーザー辞書", toolbarTitle(activity))
+
+        // ユーザー辞書セクション。
+        assertNotNull(findTextView(activity, "登録語の管理"))
+        assertNotNull(findTextView(activity, "修正した語を自動で辞書に登録"))
+        assertNotNull(findTextView(activity, "登録語を先頭に固定"))
+
+        // 端末内パーソナライズ学習セクション。
+        assertNotNull(findTextView(activity, "自動パーソナライズ学習"))
+        assertNotNull(findTextView(activity, "学習データの管理"))
+
+        // 一覧・フォームはサブ画面へ移ったので、ここには無い。
+        assertNull(findTextView(activity, "登録数: 0 語"))
+        assertNull(findTextView(activity, "絞り込み"))
+    }
+
+    @Test
+    fun userDictManagerRowNavigatesToSubScreen() {
+        val activity = launch()
+        activity.openScreenForTest(SettingsScreen.USER_DICT)
+
+        val row = findTextView(activity, "登録語の管理")
+        assertNotNull(row)
+        val clickableRow = findClickableParent(row!!)
+        assertNotNull(clickableRow)
+        clickableRow!!.performClick()
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertEquals(SettingsScreen.USER_DICT_MANAGER, activity.currentScreenForTest())
+        assertEquals("ユーザー辞書", toolbarTitle(activity))
+    }
+
+    @Test
+    fun learningManagerRowOpensDialog() {
+        val activity = launch()
+        activity.openScreenForTest(SettingsScreen.USER_DICT)
+
+        val row = findTextView(activity, "学習データの管理")
+        assertNotNull(row)
+        val clickableRow = findClickableParent(row!!)
+        assertNotNull(clickableRow)
+        clickableRow!!.performClick()
+        shadowOf(Looper.getMainLooper()).idle()
+
+        val dialog = ShadowDialog.getLatestDialog() as? AlertDialog
+        assertNotNull(dialog)
+        assertTrue(dialog!!.isShowing)
+    }
+
+    // ------------------------------------------------------------------
+    // ユーザー辞書の管理（サブ画面）
+    // ------------------------------------------------------------------
+
+    @Test
+    fun userDictManagerRegistersFiltersAndDeletesEntries() {
+        val activity = launch()
+        activity.openScreenForTest(SettingsScreen.USER_DICT_MANAGER)
 
         assertEquals("ユーザー辞書", toolbarTitle(activity))
         assertNotNull(findTextView(activity, "登録数: 0 語"))
         assertNotNull(findTextView(activity, "登録した語はありません"))
 
-        // 品詞を選んで 1 語登録する。
-        findChip(activity, "地名").performClick()
-        findEditTextUnder(activity, "読み")?.setText("さくら")
-        findEditTextUnder(activity, "表記")?.setText("佐倉")
+        // 「新規登録」ボタンでダイアログを開き、品詞を選んで 1 語登録する。
         findButton(activity, "新規登録").performClick()
+        shadowOf(Looper.getMainLooper()).idle()
+
+        val dialog = ShadowDialog.getLatestDialog() as? AlertDialog
+        assertNotNull(dialog)
+        assertTrue(dialog!!.isShowing)
+
+        // ダイアログ内の品詞チップ・入力欄を操作する。
+        findChipInDialog(dialog, "地名").performClick()
+        findEditTextInDialog(dialog, "読み")?.setText("さくら")
+        findEditTextInDialog(dialog, "表記")?.setText("佐倉")
+        dialog.getButton(DialogInterface.BUTTON_POSITIVE).performClick()
         shadowOf(Looper.getMainLooper()).idle()
 
         val dictionary = UserDictionary.get(RuntimeEnvironment.getApplication())
@@ -286,14 +461,14 @@ class SettingsActivityTest {
     }
 
     @Test
-    fun userDictScreenClearsEverythingAfterConfirmation() {
+    fun userDictManagerClearsEverythingAfterConfirmation() {
         val app = RuntimeEnvironment.getApplication()
         val dictionary = UserDictionary.get(app)
         dictionary.clear()
         dictionary.add("てすと", "テスト")
 
         val activity = launch()
-        activity.openScreenForTest(SettingsScreen.USER_DICT)
+        activity.openScreenForTest(SettingsScreen.USER_DICT_MANAGER)
         assertNotNull(findTextView(activity, "登録数: 1 語"))
 
         findButton(activity, "すべて削除").performClick()
@@ -311,8 +486,19 @@ class SettingsActivityTest {
         assertNotNull(findTextView(activity, "登録数: 0 語"))
     }
 
+    @Test
+    fun userDictManagerHasExportImportButtons() {
+        val activity = launch()
+        activity.openScreenForTest(SettingsScreen.USER_DICT_MANAGER)
+
+        findButton(activity, "TSV を書き出す")
+        findButton(activity, "TSV を読み込む")
+        findButton(activity, "すべて削除")
+        findButton(activity, "新規登録")
+    }
+
     // ------------------------------------------------------------------
-    // 試打スペース
+    // 試打スペース・チュートリアル
     // ------------------------------------------------------------------
 
     @Test
@@ -338,15 +524,53 @@ class SettingsActivityTest {
     }
 
     // ------------------------------------------------------------------
-    // ステータス・アップデート
+    // アプリ情報・アップデート
     // ------------------------------------------------------------------
 
     @Test
-    fun statusScreenShowsEngineStatusAndUpdateSettings() {
+    fun statusScreenShowsUpdateSettingsAndDetailsRow() {
         val activity = launch()
         activity.openScreenForTest(SettingsScreen.STATUS)
 
         assertEquals("ステータス・アップデート", toolbarTitle(activity))
+
+        // バージョンと更新確認。
+        assertNotNull(findTextView(activity, "現在のバージョン"))
+        assertNotNull(findTextView(activity, "起動時に更新を確認"))
+        assertNotNull(findTextView(activity, "プレリリースも対象にする"))
+        findButton(activity, "今すぐ確認")
+        findButton(activity, "リリースノート")
+
+        // エンジン診断への遷移行。
+        assertNotNull(findTextView(activity, "システム詳細・プライバシー"))
+
+        // エンジンの状態はサブ画面へ移ったので、ここには無い。
+        assertNull(findTextView(activity, "エンジンの状態"))
+        assertNull(findAnyText(activity, "入力内容は端末外に送信しません"))
+    }
+
+    @Test
+    fun systemDetailsRowNavigatesToSubScreen() {
+        val activity = launch()
+        activity.openScreenForTest(SettingsScreen.STATUS)
+
+        val row = findTextView(activity, "システム詳細・プライバシー")
+        assertNotNull(row)
+        val clickableRow = findClickableParent(row!!)
+        assertNotNull(clickableRow)
+        clickableRow!!.performClick()
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertEquals(SettingsScreen.SYSTEM_DETAILS, activity.currentScreenForTest())
+        assertEquals("システム詳細・プライバシー", toolbarTitle(activity))
+    }
+
+    @Test
+    fun systemDetailsScreenShowsEngineStatusAndPrivacy() {
+        val activity = launch()
+        activity.openScreenForTest(SettingsScreen.SYSTEM_DETAILS)
+
+        assertEquals("システム詳細・プライバシー", toolbarTitle(activity))
 
         // エンジンの状態（`.so` が無いテストでは「利用できません」）。
         assertNotNull(findTextView(activity, "エンジンの状態"))
@@ -356,13 +580,6 @@ class SettingsActivityTest {
         assertNotNull(findTextView(activity, "辞書語数"))
         assertNotNull(findTextView(activity, "0 語"))
         assertNotNull(findAnyText(activity, "学習の更新回数"))
-
-        // バージョンと更新確認。
-        assertNotNull(findTextView(activity, "現在のバージョン"))
-        assertNotNull(findTextView(activity, "起動時に更新を確認"))
-        assertNotNull(findTextView(activity, "プレリリースも対象にする"))
-        findButton(activity, "今すぐ確認")
-        findButton(activity, "リリースノート")
 
         // プライバシー説明。
         assertNotNull(findAnyText(activity, "入力内容は端末外に送信しません"))
@@ -420,6 +637,23 @@ class SettingsActivityTest {
             SettingsNavigation.titleOf(SettingsScreen.ENGLISH),
             toolbarTitle(recreated),
         )
+    }
+
+    @Test
+    fun keepsSubScreenAcrossRecreation() {
+        val controller = Robolectric.buildActivity(SettingsActivity::class.java).create()
+        val before = controller.get()
+        before.openScreenForTest(SettingsScreen.USER_DICT_MANAGER)
+        assertEquals(SettingsScreen.USER_DICT_MANAGER, before.currentScreenForTest())
+
+        val state = Bundle()
+        controller.saveInstanceState(state).destroy()
+
+        val recreated = Robolectric.buildActivity(SettingsActivity::class.java)
+            .create(state)
+            .get()
+        assertEquals(SettingsScreen.USER_DICT_MANAGER, recreated.currentScreenForTest())
+        assertEquals("ユーザー辞書", toolbarTitle(recreated))
     }
 
     @Test
@@ -482,13 +716,36 @@ class SettingsActivityTest {
         findViewMatching(activity.window.decorView, text) { it is Chip } as? Chip
             ?: throw AssertionError("チップ「$text」が見つかりません")
 
+    /** ダイアログ内のチップを文言で探す。 */
+    private fun findChipInDialog(dialog: AlertDialog, text: String): Chip {
+        val root = dialog.window?.decorView
+            ?: throw AssertionError("ダイアログの View が取得できません")
+        return findViewMatching(root, text) { it is Chip } as? Chip
+            ?: throw AssertionError("ダイアログ内のチップ「$text」が見つかりません")
+    }
+
+    /** ダイアログ内の見出しの下にある EditText を探す。 */
+    private fun findEditTextInDialog(dialog: AlertDialog, label: String): EditText? {
+        val root = dialog.window?.decorView ?: return null
+        val title = findViewByText(root, label) ?: return null
+        val group = title.parent as? ViewGroup ?: return null
+        for (i in 0 until group.childCount) {
+            val child = group.getChildAt(i)
+            if (child is ViewGroup) {
+                val field = findFirstEditText(child)
+                if (field != null) return field
+            }
+        }
+        return null
+    }
+
     /** 文言が一致し、[predicate] を満たす最初の表示中の View。 */
     private fun findViewMatching(
-        root: View,
+        root: View?,
         text: String,
         predicate: (View) -> Boolean,
     ): View? {
-        if (root.visibility != View.VISIBLE) return null
+        if (root == null || root.visibility != View.VISIBLE) return null
         if (root is TextView && predicate(root) && root.text?.toString() == text) return root
         if (root is ViewGroup) {
             for (i in 0 until root.childCount) {
@@ -520,7 +777,7 @@ class SettingsActivityTest {
     /**
      * 一覧の行（`読み → 表記`）にあるチップを探す。
      *
-     * 新規登録フォームにも同じ品詞名のチップがあるため、行を限定して探す。
+     * 新規登録ダイアログにも同じ品詞名のチップがあるため、行を限定して探す。
      */
     private fun findChipInEntryRow(
         activity: SettingsActivity,
@@ -538,12 +795,25 @@ class SettingsActivityTest {
         throw AssertionError("登録語「$entry」の品詞チップ「$text」が見つかりません")
     }
 
+    /**
+     * [view] を含むクリック可能な親（categoryRow の行）を探す。
+     * サブ画面へ遷移する行は、内側の TextView ではなく行全体がクリック領域。
+     */
+    private fun findClickableParent(view: View): View? {
+        var current: View? = view
+        while (current != null) {
+            if (current.isClickable) return current
+            current = current.parent as? View
+        }
+        return null
+    }
+
     /** 画面に出ている（VISIBLE の）TextView を文言で探す。 */
     private fun findTextView(activity: SettingsActivity, text: String): TextView? =
         findViewByText(activity.window.decorView, text) as? TextView
 
-    private fun findViewByText(root: View, text: String): View? {
-        if (root.visibility != View.VISIBLE) return null
+    private fun findViewByText(root: View?, text: String): View? {
+        if (root == null || root.visibility != View.VISIBLE) return null
         if (root is TextView && root.text?.toString() == text) return root
         if (root is ViewGroup) {
             for (i in 0 until root.childCount) {
@@ -558,8 +828,8 @@ class SettingsActivityTest {
     private fun findAnyText(activity: SettingsActivity, contains: String): TextView? =
         findViewContaining(activity.window.decorView, contains)
 
-    private fun findViewContaining(root: View, contains: String): TextView? {
-        if (root.visibility != View.VISIBLE) return null
+    private fun findViewContaining(root: View?, contains: String): TextView? {
+        if (root == null || root.visibility != View.VISIBLE) return null
         if (root is TextView && root.text?.contains(contains) == true) return root
         if (root is ViewGroup) {
             for (i in 0 until root.childCount) {
@@ -579,7 +849,8 @@ class SettingsActivityTest {
     private fun firstEditText(activity: SettingsActivity): EditText? =
         findFirstEditText(activity.window.decorView)
 
-    private fun findFirstEditText(root: View): EditText? {
+    private fun findFirstEditText(root: View?): EditText? {
+        if (root == null) return null
         if (root is EditText && root !is android.widget.AutoCompleteTextView) return root
         if (root is ViewGroup) {
             for (i in 0 until root.childCount) {
