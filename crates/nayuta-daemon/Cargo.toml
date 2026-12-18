@@ -38,4 +38,6 @@ windows-sys = { version = "0.61", features = [
 
 [dev-dependencies]
 nayuta-client = { path = "../nayuta-client" }
+# `daemon_client` テストが子プロセスのデータディレクトリを隔離するのに `DATA_ENV` を使う。
+nayuta-engine = { path = "../nayuta-engine" }
 tempfile.workspace = true

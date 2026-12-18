@@ -144,6 +144,22 @@ fn status_from_code(code: u8) -> EngineStatus {
     }
 }
 
+/// 入力モードを `AtomicU8` に載せるためのコード（`InputMode` は `Copy` だが
+/// `AtomicU8` で持つとモード参照がロック不要になる）。
+fn input_mode_code(mode: InputMode) -> u8 {
+    match mode {
+        InputMode::Hiragana => 0,
+        InputMode::Alphanumeric => 1,
+    }
+}
+
+fn input_mode_from_code(code: u8) -> InputMode {
+    match code {
+        1 => InputMode::Alphanumeric,
+        _ => InputMode::Hiragana,
+    }
+}
+
 /// OS 非依存のランタイム本体。
 ///
 /// 1 プロセスにつき 1 個を持つ想定で、内部はすべて `&self` から操作できる（JNI の
@@ -156,6 +172,8 @@ pub struct NayutaRuntime {
     shutdown: AtomicBool,
     user_config: RwLock<NayutaConfig>,
     config_path: PathBuf,
+    /// 全フロントエンド・入力欄をまたいで共有する現在の入力モード（かな／英数）。
+    global_input_mode: AtomicU8,
     assets: Option<PathBuf>,
     data: Option<PathBuf>,
     intra_threads: Option<usize>,
@@ -223,6 +241,7 @@ impl NayutaRuntime {
             shutdown: AtomicBool::new(false),
             user_config: RwLock::new(user_config.sanitized()),
             config_path: config.resolved_config_path(),
+            global_input_mode: AtomicU8::new(input_mode_code(InputMode::Hiragana)),
             assets: config.assets,
             data: config.data,
             intra_threads: config.intra_threads,
@@ -394,9 +413,16 @@ impl NayutaRuntime {
     }
 
     /// 新しいセッションを作る。
+    ///
+    /// 起動直後のセッションはデーモン全体の入力モードを引き継ぐ（入力欄やアプリを
+    /// 移っても「かな／英数」が揃う。`0.3.5` の全フロント共有モード）。
     pub fn create_session(&self) -> SessionId {
         let session_id = self.next_session.fetch_add(1, Ordering::SeqCst);
-        let session = Session::from_config(&self.get_config());
+        let mut session = Session::from_config(&self.get_config());
+        let mode = self.global_input_mode();
+        if mode != InputMode::Hiragana {
+            let _ = session.set_input_mode(mode);
+        }
         self.sessions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -452,6 +478,9 @@ impl NayutaRuntime {
     }
 
     /// 物理キー入力を処理する。
+    ///
+    /// 入力前にセッションのモードをデーモン全体のモードへ揃える。揃えたのに UI 更新が
+    /// モードを持っていない場合は、インジケータ描画用にモードを載せる。
     pub fn process_key(
         &self,
         session_id: SessionId,
@@ -460,26 +489,42 @@ impl NayutaRuntime {
         surrounding_context_after: Option<&str>,
     ) -> Result<UiUpdate, RuntimeError> {
         self.with_session(session_id, |session, converter, status| {
-            session.process_key(
+            let synced = self.sync_input_mode(session);
+            let mut update = session.process_key(
                 key,
                 surrounding_context,
                 surrounding_context_after,
                 converter,
                 status,
-            )
+            );
+            if let Some(mode) = synced {
+                if update.mode.is_none() {
+                    update = update.mode(mode);
+                }
+            }
+            update
         })
     }
 
     /// 論理入力アクションを処理する（Android のソフトキーボードを含む共通経路）。
+    ///
+    /// モード同期は [`NayutaRuntime::process_key`] と同じ扱いにする。
     pub fn process_action(&self, action: &SessionAction) -> Result<UiUpdate, RuntimeError> {
         self.with_session(action.session_id, |session, converter, status| {
-            session.process_action(
+            let synced = self.sync_input_mode(session);
+            let mut update = session.process_action(
                 &action.action,
                 action.surrounding_context.as_deref(),
                 action.surrounding_context_after.as_deref(),
                 converter,
                 status,
-            )
+            );
+            if let Some(mode) = synced {
+                if update.mode.is_none() {
+                    update = update.mode(mode);
+                }
+            }
+            update
         })
     }
 
@@ -530,12 +575,40 @@ impl NayutaRuntime {
         self.with_session(session_id, |session, _converter, _status| session.reset())
     }
 
+    /// デーモン全体（全フロントエンド・全入力欄）で共有する入力モード。
+    pub fn global_input_mode(&self) -> InputMode {
+        input_mode_from_code(self.global_input_mode.load(Ordering::SeqCst))
+    }
+
+    /// セッションを作らずにデーモン全体の入力モードを更新する。
+    pub fn set_global_input_mode(&self, mode: InputMode) {
+        self.global_input_mode
+            .store(input_mode_code(mode), Ordering::SeqCst);
+    }
+
+    /// セッションのモードをデーモン全体のモードへ揃える。
+    ///
+    /// 揃えた場合はそのモードを返す。入力処理の入口（[`NayutaRuntime::process_key`] /
+    /// [`NayutaRuntime::process_action`]）で呼び、フロントエンドが自分のモードだけを
+    /// 更新した場合でも入力の解釈がずれないようにする。
+    fn sync_input_mode(&self, session: &mut Session) -> Option<InputMode> {
+        let mode = self.global_input_mode();
+        if session.input_mode() == mode {
+            return None;
+        }
+        let _ = session.set_input_mode(mode);
+        Some(mode)
+    }
+
     /// 入力モードを切り替える（未確定があれば確定する）。
+    ///
+    /// デーモン全体のモードも同時に更新するので、次に作られるセッションもこのモードで始まる。
     pub fn set_input_mode(
         &self,
         session_id: SessionId,
         mode: InputMode,
     ) -> Result<UiUpdate, RuntimeError> {
+        self.set_global_input_mode(mode);
         self.with_session(session_id, |session, _converter, _status| {
             session.set_input_mode(mode)
         })
@@ -773,6 +846,11 @@ impl NayutaRuntime {
             Request::Reset { session_id } => ui(self.reset(*session_id)),
             Request::SetInputMode { session_id, mode } => {
                 ui(self.set_input_mode(*session_id, *mode))
+            }
+            Request::GetInputMode => (Response::InputMode(self.global_input_mode()), false),
+            Request::SetGlobalInputMode { mode } => {
+                self.set_global_input_mode(*mode);
+                (Response::Ok, false)
             }
             Request::UserDictAdd { reading, surface } => {
                 done(self.user_dict_add(reading, surface).map(|_| ()))

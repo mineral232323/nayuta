@@ -61,6 +61,12 @@ pub trait Backend {
     /// The frontend never reads `config.toml` on its own: the daemon owns the file, sanitises it,
     /// and is the only side that can be authoritative when the file changes.
     fn keymap(&mut self) -> Option<Keymap>;
+
+    /// Fetches the daemon-wide input mode shared across input fields and applications.
+    fn input_mode(&mut self) -> Option<InputMode>;
+
+    /// Updates the daemon-wide input mode without requiring an active session.
+    fn set_global_input_mode(&mut self, mode: InputMode) -> bool;
 }
 
 /// [`Backend`] backed by `nayuta-client`.
@@ -207,5 +213,14 @@ impl Backend for DaemonBackend {
 
     fn keymap(&mut self) -> Option<Keymap> {
         self.with_client(|client| client.get_config().map(|config| config.keymap))
+    }
+
+    fn input_mode(&mut self) -> Option<InputMode> {
+        self.with_client(|client| client.get_input_mode())
+    }
+
+    fn set_global_input_mode(&mut self, mode: InputMode) -> bool {
+        self.with_client(|client| client.set_global_input_mode(mode))
+            .is_some()
     }
 }

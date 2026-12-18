@@ -150,7 +150,7 @@ flowchart TD
 | `crates/nayuta-runtime` | **新規** | `nayuta-daemon` から抽出した OS 非依存ランタイムコア。バックグラウンドモデル読込（`EngineStatus`）、セッション管理、`config.toml` 永続化と即時反映を一元管理 |
 | `crates/nayuta-android-jni` | **新規** | Android 向け単一ネイティブライブラリ（`libnayuta_android.so`）。`NayutaRuntime` と `nayuta-updater` を `postcard`（または JSON）単一バッファ往復 + `catch_unwind` で公開 |
 | `crates/nayuta-daemon` | 簡素化 | `nayuta-runtime` を UDS / Named Pipe サーバーとして公開する薄いバイナリクレート |
-| `crates/nayuta-client` / `nayuta-client-ffi` | 維持 | プロトコル v4（品詞付き辞書・新設定項目）への追従のみ |
+| `crates/nayuta-client` / `nayuta-client-ffi` | 維持 | プロトコル v5（品詞付き辞書・全フロント共有の入力モード・新設定項目）への追従のみ |
 | `crates/nayuta-updater` | 改修 | 通信実行部（Desktop: `curl` + 自己適用）と純粋判定部（JSON 解析・SemVer・APK/アーカイブ SHA-256 再ビルド判定・6 時間クールダウン）を分離し、Android からも純粋判定部を利用可能にする |
 | `crates/nayuta-cli` | 更新 | v2 Hybrid エンジンでの `convert` / `segments` / `repl` / `parity` / ベンチマーク実行に対応 |
 
@@ -452,7 +452,7 @@ flowchart LR
 - **内容**:
   - `nayuta-engine::user_dict` に `UserPos` と `user_dict_prefer_top` を追加（2 列 / 3 列 TSV 両対応）。
   - `nayuta-engine::english_words` に `EnglishWordPredictor`（Damerau-Levenshtein 距離 1 スペル補完・大小文字パターン継承）を統合。
-  - `nayuta-proto` に統合 `NayutaConfig`、`SettingsCatalog`、プロトコル v4（品詞付き辞書 RPC）を実装。
+  - `nayuta-proto` に統合 `NayutaConfig`、`SettingsCatalog`、プロトコル v5（品詞付き辞書 RPC・全フロント共有の入力モード）を実装。
   - `nayuta-updater` に SHA-256 再ビルド検知・クールダウン判定を含む純粋判定 API を切り出す。
   - `nayuta-daemon` から OS 非依存の `crates/nayuta-runtime` を抽出する。
 - **完了条件**:

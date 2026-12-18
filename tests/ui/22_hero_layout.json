@@ -1,0 +1,13 @@
+{
+  "name": "撮影用レイアウト（入力欄をキーボード直前へ）",
+  "description": "open --hero 相当。説明文が消え、入力欄がキーボードの直上に来てもキーボードは出たままであること。",
+  "steps": [
+    {"set": {"live_delay_ms": 0}},
+    {"open_editor": {"hero": true, "field_lines": 2}},
+    {"wait": {"ms": 800}},
+    {"expect": {"keyboard_laidOut": true, "editor_package": "com.nayuta.ime"}},
+    {"open_editor": {"hero": false}},
+    {"wait": {"ms": 800}},
+    {"expect": {"keyboard_laidOut": true, "editor_package": "com.nayuta.ime"}}
+  ]
+}

@@ -19,21 +19,22 @@
 
 ### Protocol Version
 ```rust
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 ```
-クライアントは初回接続時に `Request::Hello { protocol_version: PROTOCOL_VERSION, client_name: String }` を送り、デーモンが `Response::Hello { protocol_version, engine_status, daemon_pid }` を返す。バージョン不一致時は `Response::Error` に `protocol version mismatch: daemon 4, client 3` のようなメッセージを載せて返す（デーモン・クライアントの双方が同じ検査を行う）。
+クライアントは初回接続時に `Request::Hello { protocol_version: PROTOCOL_VERSION, client_name: String }` を送り、デーモンが `Response::Hello { protocol_version, engine_status, daemon_pid }` を返す。バージョン不一致時は `Response::Error` に `protocol version mismatch: daemon 5, client 4` のようなメッセージを載せて返す（デーモン・クライアントの双方が同じ検査を行う）。
 
 バージョン履歴:
 
 | 版 | 追加内容 |
 |---|---|
-| **4**（現行） | 品詞付きユーザー辞書（`UserDictAddWithPos` / `UserDictListWithPos` / `UserDictSetPos`、`UserPos`、`UserDictEntry`、`Response::UserDictEntriesWithPos`）、論理入力アクション（`InputAction` / `SessionAction`）、`UiUpdate::preedit_cursor` |
+| **5**（現行） | 0.3.5（全フロント共有の入力モード）と 0.3.6 系（品詞付きユーザー辞書・論理入力アクション）の統合。`Request` 末尾は `GetInputMode` / `SetGlobalInputMode` → `UserDictAddWithPos` / `UserDictListWithPos` / `SessionAction` / `UserDictSetPos` の順、`Response` 末尾は `InputMode` → `UserDictEntriesWithPos` の順 |
+| 4 | 品詞付きユーザー辞書（`UserDictAddWithPos` / `UserDictListWithPos` / `UserDictSetPos`、`UserPos`、`UserDictEntry`、`Response::UserDictEntriesWithPos`）、論理入力アクション（`InputAction` / `SessionAction`）、`UiUpdate::preedit_cursor` ／ 全フロント共有の入力モード（`GetInputMode` / `SetGlobalInputMode` / `Response::InputMode`） |
 
-v4 への引き上げは commit `40420af`（`feat(proto): PROTOCOL_VERSION を 4 へ上げ UserDictSetPos を追加`）。
+v4 への引き上げは commit `40420af`（`feat(proto): PROTOCOL_VERSION を 4 へ上げ UserDictSetPos を追加`）、v5 への引き上げは `feat/56-rust-unification` への `origin/master` 統合（両系統が同じ 4 を別々に使っていたため）。
 
 `postcard` は列挙子を**宣言順の添字**で符号化するため、`Request` / `Response` / `InputAction` のバリアント順序は wire 形式の一部である。並べ替えは破壊的変更として扱うこと。
 
-> **実装状況（v4）**: `nayuta-runtime` / `nayuta-daemon`・`nayuta-client`・`nayuta-cli` で品詞付き辞書要求（`UserDictAddWithPos` / `UserDictListWithPos` / `UserDictSetPos`）と `SessionAction` を含め全 `Request` バリアントが実装済みである。
+> **実装状況（v5）**: `nayuta-runtime` / `nayuta-daemon`・`nayuta-client`・`nayuta-cli` で品詞付き辞書要求（`UserDictAddWithPos` / `UserDictListWithPos` / `UserDictSetPos`）と `SessionAction` を含め全 `Request` バリアントが実装済みである。
 
 ---
 
@@ -268,6 +269,12 @@ pub enum Request {
     EnglishWordsSet {
         content: String,
     },
+    /// デーモン全体で共有する現在の入力モードを取得する。
+    GetInputMode,
+    /// セッションを作らずにデーモン全体の入力モードを更新する。
+    SetGlobalInputMode {
+        mode: InputMode,
+    },
     /// 品詞付きでユーザー辞書へ登録する（TSV の 3 列目に落ちる）。
     UserDictAddWithPos {
         reading: String,
@@ -379,7 +386,9 @@ pub enum Response {
     },
     Config(NayutaConfig),
     EnglishWords(String),
-    /// 品詞付きユーザー辞書の全エントリ（`Request::UserDictListWithPos` への応答、v4）。
+    /// デーモン全体の入力モード（`Request::GetInputMode` への応答）。
+    InputMode(InputMode),
+    /// 品詞付きユーザー辞書の全エントリ（`Request::UserDictListWithPos` への応答、v5）。
     UserDictEntriesWithPos(Vec<UserDictEntry>),
 }
 ```
@@ -390,12 +399,13 @@ pub enum Response {
 pub enum InputMode { Hiragana, Alphanumeric }
 ```
 
-- モードは**セッション単位**。`SetInputMode` はセッションを日本語⇄直接入力に切り替え、応答の `UiUpdate.mode` に反映後の値を返す。
+- モードはデーモン全体で現在値を共有し、セッション側にも反映する。`SetInputMode` はセッションを日本語⇄直接入力に切り替えると同時にデーモンの共有モードも更新し、応答の `UiUpdate.mode` に反映後の値を返す。
+- `SetGlobalInputMode` / `GetInputMode` により、セッション未作成のフロントエンドや別ウィンドウ・別入力欄へフォーカスが移った際も現在のモードを引き継ぐ。新規作成されるセッション（`CreateSession`）もその時点の共有モードで初期化される。
 - `Alphanumeric` のセッションはどのキーも消費せず `handled = false` で返す。つまり日本語入力が実際に止まる（ラベルだけ変わるのではない）。
 - 変換中に切り替えると、保留中の読みを**確定してから**モードを変える（MS-IME と同じ）。プリエディットは破棄しない。
 - 結果が変わらない `SetInputMode` は何もせず、現在の `UiUpdate` を `handled = true` で返す。
 
-どのキーがモード切替かは各フロントエンドではなく `nayuta-proto` の `keymap` (`NayutaConfig::keymap`) が決める。Windows TSF は TSF の open/close コンパートメントを真実の源にし、fcitx5 / IBus はこの `InputMode` を真実の源にする（詳細は `docs/HANDOFF_WINDOWS.md` §5.3 と各フロントエンドの README）。
+どのキーがモード切替かは各フロントエンドではなく `nayuta-proto` の `keymap` (`NayutaConfig::keymap`) が決める。各フロントエンド（Windows TSF / fcitx5 / IBus）はフォーカス取得時にデーモンの共有モードへ同期し、Windows TSF は TSF の open/close コンパートメントへ反映する（詳細は `docs/HANDOFF_WINDOWS.md` §5.3 と各フロントエンドの README）。
 
 ### Configuration (`NayutaConfig`)
 

@@ -76,7 +76,7 @@ curl -s http://127.0.0.1:8765/v1/state | python3 -m json.tool
 
 | コマンド | 内容 |
 |---|---|
-| `start` / `status` | 接続・IME の有効化と検査 |
+| `start` / `status` | 接続・IME の有効化と検査（`start --hero` で撮影用レイアウト） |
 | `state` | IME の状態（reading / candidates / editor） |
 | `keyboard` / `keys` | 現在のキー配列（矩形・出力） |
 | `flick KEY DIR` | フリックを本物のタッチとして送る |
@@ -92,7 +92,9 @@ curl -s http://127.0.0.1:8765/v1/state | python3 -m json.tool
 | `wait --until k=v` | ライブ変換などの非同期完了待ち |
 | `shot` | キーボードの PNG（`--full` で全画面） |
 | `log` | 直近のデバッグ操作（`--app` で logcat） |
+| `open [--hero]` | テスト入力画面を開く（`--hero` で入力欄をキーボード直上へ） |
 | `case FILE` / `test DIR` | テストケースの実行 |
+| `flicktype TEXT` | ひらがなをフリック列に開いて流す（下記） |
 | `call TOOL JSON` | 任意のツール呼び出し |
 | `build` / `install` | Gradle / インストール |
 
@@ -118,6 +120,54 @@ nayuta long-press ⌫ --hold-ms 800
 # 変換エンジンだけ
 nayuta convert きょうはいいてんき
 ```
+
+### ひらがなをまとめて打つ（`flicktype`）
+
+`scripts/nayuta/flicktype` は、ひらがなを 1 文字ずつ（キー, 方向）に開いて
+`/v1/run_case` にまとめて流す。1 回の往復で、端末側は本物のタッチとして順に叩く。
+
+```bash
+./scripts/nayuta/flicktype にほんご              # 未確定のまま読みを置く
+./scripts/nayuta/flicktype --dry-run えんじん     # ステップを出すだけ（端末を触らない）
+./scripts/nayuta/flicktype --convert きょうはいいてんき   # 変換して確定まで
+./scripts/nayuta/flicktype --commit にほんご      # 読みをそのまま確定
+./scripts/nayuta/flicktype --clear-editor こんにちは  # 入力欄のテキストも消してから
+./scripts/nayuta/flicktype --slow にほんご       # ゆっくり（待ち 120ms・押下 50ms）
+./scripts/nayuta/flicktype --slow --delay-ms 200 --hold-ms 60 にほんご    # 間隔を詰める／伸ばす
+./scripts/nayuta/flicktype --selftest            # 変換表の自己テスト
+printf 'かんじ\n' | ./scripts/nayuta/flicktype     # 標準入力から
+```
+
+- 濁点・半濁点・小書きは「直前の文字 + `DAKUTEN` / `HANDAKUTEN` / `SMALL`」に開く
+  （小゛キーの 左 / 右 / 上 と同じ）。`が` = `flick か center` + `press DAKUTEN`。
+- 打っている間だけ `live_delay_ms` を 0 にして、読みが勝手に漢字にならないようにする。
+  打ち終わりに元の値へ戻す（`--keep-live` で触らない）。
+- キーボードが英数・数字モードなら、かなへ切り替えてから打つ。
+- 打てるのは かな・カタカナ・`ー`・`〜`・`、。！？…`・`（）` だけ。漢字・英数字・空白は
+  `--skip-unknown` を付けない限りエラーにする（読みではなく、打つキーが無いため）。
+- `--slow` で「人が打つくらい」の速さになる。キーとキーの間に `wait` を挟み、
+  フリックの押下時間を伸ばす（既定は待ち 120ms・押下 50ms、`--delay-ms` / `--hold-ms` で
+  上書き）。`--convert` / `--commit` のときは変換キーの前にも同じ待ちを入れる。
+  画面収録やデモで「一気に打ち込まれた」ように見せたくないときに使う。
+  `にほんご` を打ったときの目安: オプション無し 180ms / `--slow` 840ms /
+  `--slow --delay-ms 60` 575ms / `--slow --delay-ms 200` 1170ms。
+- 打ち終わりに読みが一致したかを検証する（`PASS` / `FAIL` と `elapsed_ms` を表示）。
+
+### 撮影用のレイアウト（`open --hero`）
+
+LP のヒーローなど、入力中の文字とキーボードを 1 枚に収めたいとき:
+
+```bash
+./scripts/nayuta/nayuta start --hero            # 接続して撮影用レイアウトで開く
+./scripts/nayuta/nayuta open --hero --field-lines 1   # 入力欄を 1 行に
+./scripts/nayuta/nayuta open                    # 通常のレイアウトへ戻す
+```
+
+- 説明文を消し、入力欄を画面下（キーボードの直上）へ寄せる。入力欄の高さは
+  `--field-lines`（既定は `--hero` で 2 行、通常は 6 行）。
+- 生の intent: `adb shell am start -n com.nayuta.ime/.TestInputActivity --es hero 1 --ei field_lines 2`
+- 画面を開き直すと `onNewIntent` → `recreate()` でレイアウトを作り直す。
+- この画面は開いたときに自分でキーボードを出す（フォーカスだけでは出ないことがある）。
 
 ## 5. HTTP API
 

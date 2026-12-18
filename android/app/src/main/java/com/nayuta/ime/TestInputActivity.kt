@@ -2,6 +2,8 @@ package com.nayuta.ime
 
 import android.app.ActivityManager
 import android.content.Context
+import android.content.Intent
+import android.view.inputmethod.InputMethodManager
 import android.os.Bundle
 import android.os.Debug
 import android.os.Process
@@ -23,54 +25,99 @@ import com.nayuta.ime.rust.NayutaRustBridge
  *
  * 起動: アプリのアイコン、または
  *   adb shell am start -n com.nayuta.ime/.TestInputActivity
+ *
+ * 撮影用に「入力欄をキーボードの直前へ寄せる」モードがある:
+ *   adb shell am start -n com.nayuta.ime/.TestInputActivity --es hero 1 --ei field_lines 2
+ * 説明文を消し、入力欄を画面下（キーボードの直上）へ寄せる。LP の画面録画など、
+ * 入力中の文字とキーボードを 1 枚に収めたいときに使う。
  */
 class TestInputActivity : AppCompatActivity() {
+
+    /** `--es hero 1` / `--ez hero true` のどちらでも真偽を読む。 */
+    @Suppress("DEPRECATION") // 型を決め打ちしないので Bundle#get を使う
+    private fun boolExtra(name: String): Boolean = when (val raw = intent.extras?.get(name)) {
+        null -> false
+        is Boolean -> raw
+        is Number -> raw.toInt() != 0
+        is String -> raw.isNotEmpty() && raw != "0" && raw != "false"
+        else -> false
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val pad = (resources.displayMetrics.density * 16).toInt()
 
+        // 撮影用: 入力欄を下へ寄せ、説明文を出さない
+        val hero = boolExtra("hero")
+        val fieldLines = intent.getIntExtra("field_lines", if (hero) 2 else 6).coerceIn(1, 12)
+
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(pad, pad * 3, pad, pad)
+            setPadding(pad, if (hero) pad else pad * 3, pad, pad)
             // 背景色はテーマに任せる（ダーク/ライト両対応のため固定色をやめた）
+            if (hero) gravity = Gravity.BOTTOM
         }
 
-        root.addView(
-            TextView(this).apply {
-                text = "Nayuta テスト入力"
-                textSize = 20f
-            },
-        )
-        root.addView(
-            TextView(this).apply {
-                text = "この画面はアプリ内のテスト用です。個人情報は含みません。"
-                textSize = 12f
-                setPadding(0, pad / 2, 0, 0)
-            },
-        )
+        if (!hero) {
+            root.addView(
+                TextView(this).apply {
+                    text = "Nayuta テスト入力"
+                    textSize = 20f
+                },
+            )
+            root.addView(
+                TextView(this).apply {
+                    text = "この画面はアプリ内のテスト用です。個人情報は含みません。"
+                    textSize = 12f
+                    setPadding(0, pad / 2, 0, 0)
+                },
+            )
+        } else {
+            // 入力欄とキーボードの間の余白を潰す（上は詰めて下へ寄せる）
+            root.addView(
+                android.view.View(this),
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f),
+            )
+        }
 
         val field = EditText(this).apply {
             hint = "ここに入力してください"
             gravity = Gravity.TOP or Gravity.START
             inputType = InputType.TYPE_CLASS_TEXT or
                 InputType.TYPE_TEXT_FLAG_MULTI_LINE
-            minLines = 6
+            minLines = fieldLines
+            maxLines = fieldLines + 2
             setPadding(pad, pad, pad, pad)
         }
         root.addView(
             field,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                0,
-                1f,
-            ).apply { topMargin = pad },
+            if (hero) {
+                // 中身に合わせた高さで、キーボードの直上に置く
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                )
+            } else {
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    0,
+                    1f,
+                ).apply { topMargin = pad }
+            },
         )
 
-        // 画面下に余白を入れ、キーボードと重ならないようにする
+        // キーボードの高さぶん下を空け、入力欄と重ならないようにする。
+        // Android 15 以降は edge-to-edge が既定で、adjustResize では窓が縮まないため
+        // IME のインセットを自分で padding に反映する（撮影用モードでは下を詰める）。
         root.setOnApplyWindowInsetsListener { v, insets ->
             val bars = insets.getInsets(android.view.WindowInsets.Type.systemBars())
-            v.setPadding(pad, bars.top + pad, pad, pad)
+            val ime = insets.getInsets(android.view.WindowInsets.Type.ime())
+            v.setPadding(
+                pad,
+                bars.top + if (hero) pad else pad * 3,
+                pad,
+                ime.bottom + if (hero) 0 else pad,
+            )
             insets
         }
         setContentView(root)
@@ -149,6 +196,23 @@ class TestInputActivity : AppCompatActivity() {
             }.start()
         }
 
+        // テスト画面なので、開いたら必ずキーボードを出す。
+        // フォーカスだけでは（recreate 直後などに）出ないことがある。
         field.requestFocus()
+        field.post {
+            val imm = getSystemService(InputMethodManager::class.java)
+            imm?.showSoftInput(field, InputMethodManager.SHOW_IMPLICIT)
+        }
+    }
+
+    /**
+     * 開いたまま `--hero` などを付け直したときにレイアウトを作り直す。
+     *
+     * SINGLE_TOP で再利用されると onCreate が呼ばれず、extras が反映されないため。
+     */
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        recreate()
     }
 }

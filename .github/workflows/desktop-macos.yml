@@ -1,0 +1,329 @@
+name: macOS
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    tags: ["v*"]
+    # No `paths:` here: GitHub applies path filters to tag pushes too, so a release tag whose
+    # commit did not touch these files would silently skip the build.
+  pull_request:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/**"
+      - "frontends/macos/**"
+      - "apps/nayuta-settings/**"
+      - "packaging/macos/**"
+      - "scripts/desktop/**"
+      - ".github/workflows/desktop-macos.yml"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+  ONNXRUNTIME_VERSION: 1.31.1
+  # `@VERSION@` の埋め込み先。タグでは配布物と同じバージョンにする。
+  NAYUTA_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '0.0.0-dev' }}
+
+jobs:
+  build:
+    name: build and package (arm64)
+    # macos-latest は Apple Silicon (arm64) ランナー。バンドルも SwiftPM も arm64 専用なので、
+    # Intel ランナーに落ちたらスモークテストが走らないまま成功してしまう点に注意する。
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Confirm an Apple Silicon runner
+        run: |
+          set -euo pipefail
+          uname -m
+          xcrun --sdk macosx --show-sdk-version
+          swift --version
+          if [ "$(uname -m)" != "arm64" ]; then
+            echo "::error::macos-latest is not arm64 ($(uname -m)); the Nayuta bundle is Apple Silicon only"
+            exit 1
+          fi
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+          components: clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-arm64
+          workspaces: |
+            .
+            apps/nayuta-settings
+
+      - name: Test core crates and the C ABI
+        # nayuta-ibus は Linux 専用 (zbus / D-Bus)、nayuta-tsf は Windows 専用なので外す。
+        run: >
+          cargo test
+          --package nayuta-engine
+          --package nayuta-proto
+          --package nayuta-session
+          --package nayuta-daemon
+          --package nayuta-client
+          --package nayuta-client-ffi
+          --package nayuta-cli
+          --package nayuta-updater
+
+      - name: Clippy (all targets)
+        # フロントエンドはプラットフォーム専用なので macOS では外す (ibus = Linux / tsf = Windows)。
+        run: >
+          cargo clippy
+          --workspace
+          --exclude nayuta-ibus
+          --exclude nayuta-tsf
+          --all-targets
+          -- -D warnings
+
+      - name: Build the C ABI static library
+        run: cargo build --release --target aarch64-apple-darwin --package nayuta-client-ffi
+
+      - name: Swift unit tests (NayutaCore)
+        # 静的ライブラリの位置は絶対パスで渡す (SwiftPM はパッケージディレクトリを cwd にして
+        # リンカを起動するため、リポジトリルートからの相対パスでは届かない)。
+        # `-L... -l...` だと同ディレクトリの .dylib を ld64 が優先するため .a を直接指定する。
+        run: >
+          swift test
+          --package-path frontends/macos
+          -Xlinker "$PWD/target/aarch64-apple-darwin/release/libnayuta_client_ffi.a"
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install onnx (for asset slimming)
+        run: python3 -m pip install --quiet --disable-pip-version-check "onnx==1.23.2"
+
+      - name: Fetch dictionary and model assets
+        run: |
+          set -euo pipefail
+          # 辞書・モデルは Android と共通の取得元・sha256 固定値を持つ fetch_assets.py で揃える。
+          # CI のクリーンチェックアウトには android/app/src/main/assets が無いため、
+          # --no-local-android でベースリリース APK から english.tsv / vocab.txt を抜き出す。
+          python3 scripts/desktop/fetch_assets.py --no-local-android
+          [ -f assets/dict/nayuta_v2_p6.nv2b ] ||
+            { echo "assets/dict/nayuta_v2_p6.nv2b is missing" >&2; exit 1; }
+          [ -f assets/model/boundary_katakana.onnx ] ||
+            { echo "assets/model/boundary_katakana.onnx is missing" >&2; exit 1; }
+          du -sh assets/dict assets/model
+
+      - name: Fetch libonnxruntime.dylib (osx-arm64)
+        run: |
+          set -euo pipefail
+          # Linux / Windows と同じく NuGet の公式バイナリを使う (バージョンを 1 箇所に揃える)。
+          nupkg="$RUNNER_TEMP/microsoft.ml.onnxruntime.$ONNXRUNTIME_VERSION.nupkg"
+          url="https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/$ONNXRUNTIME_VERSION/microsoft.ml.onnxruntime.$ONNXRUNTIME_VERSION.nupkg"
+          echo "downloading $url"
+          curl -fsSL --retry 3 -o "$nupkg" "$url"
+          mkdir -p "$RUNNER_TEMP/onnxruntime"
+          # RID は ORT のバージョンで `osx-arm64` / `osx.11.0-arm64` のどちらかになる。
+          # `-j` で一括展開すると Intel (osx-x64) 側の dylib に上書きされ得るので、
+          # arm64 の RID だけを狙って展開し、最後に lipo でアーキテクチャを確認する。
+          dylib="$RUNNER_TEMP/onnxruntime/libonnxruntime.dylib"
+          rm -f "$dylib"
+          for rid in osx-arm64 osx.11.0-arm64; do
+            if unzip -q -o -j "$nupkg" "runtimes/$rid/native/libonnxruntime.dylib" \
+              -d "$RUNNER_TEMP/onnxruntime" 2>/dev/null; then
+              echo "extracted runtimes/$rid/native/libonnxruntime.dylib"
+              break
+            fi
+          done
+          [ -f "$dylib" ] || {
+            echo "::error::the nupkg has no arm64 libonnxruntime.dylib" >&2
+            unzip -l "$nupkg" >&2
+            exit 1
+          }
+          lipo -info "$dylib"
+          lipo -info "$dylib" | grep -q 'arm64' ||
+            { echo "::error::$dylib is not arm64" >&2; exit 1; }
+          ls -l "$dylib"
+          echo "NAYUTA_ORT_LIB=$dylib" >>"$GITHUB_ENV"
+
+      - name: Build the bundle
+        run: packaging/macos/build-bundle.sh
+
+      - name: Verify the bundle (otool / codesign)
+        run: |
+          set -euo pipefail
+          app="dist/nayuta-macos-arm64/Nayuta.app"
+          contents="$app/Contents"
+
+          # Apple Silicon 専用であること。
+          lipo -info "$contents/MacOS/Nayuta"
+          lipo -info "$contents/MacOS/nayuta-daemon"
+
+          # 意図しない Homebrew / /usr/local への動的リンクが混入していないこと。
+          # 混入すると、その paths が無い実機で dyld が落ちる。
+          : >"$RUNNER_TEMP/otool.txt"
+          for binary in \
+            "$contents/MacOS/Nayuta" \
+            "$contents/MacOS/nayuta-daemon" \
+            "$contents/MacOS/nayuta-cli" \
+            "$contents/MacOS/libonnxruntime.dylib" \
+            "$contents/Helpers/Nayuta Settings.app/Contents/MacOS/nayuta-settings"; do
+            [ -f "$binary" ] || continue
+            echo "== $binary" >>"$RUNNER_TEMP/otool.txt"
+            otool -L "$binary" >>"$RUNNER_TEMP/otool.txt"
+          done
+          cat "$RUNNER_TEMP/otool.txt"
+          if grep -E '^\s+/opt/homebrew|^\s+/usr/local' "$RUNNER_TEMP/otool.txt"; then
+            echo "::error::the bundle links against Homebrew or /usr/local" >&2
+            exit 1
+          fi
+          if otool -L "$contents/MacOS/Nayuta" | grep -qE 'libnayuta_client|libnayuta_session'; then
+            echo "::error::Nayuta links libnayuta_client_ffi dynamically; expected a static link" >&2
+            exit 1
+          fi
+          # 設定アプリは同梱されている (IME メニューの「設定…」が起動できなくなる)。
+          [ -x "$contents/Helpers/Nayuta Settings.app/Contents/MacOS/nayuta-settings" ] ||
+            { echo "::error::Nayuta Settings.app is missing" >&2; exit 1; }
+
+          # 署名は内側から順に施されているので、バンドル全体を --deep --strict で検証できる。
+          codesign --verify --deep --strict --verbose=2 "$app"
+          codesign -dv --verbose=2 "$app" 2>&1 | grep -E 'Identifier|Signature' || true
+
+          # 配布する zip の中身 (ditto で作るので実行権限も保たれる)。
+          unzip -l dist/nayuta-macos-arm64.zip >"$RUNNER_TEMP/zip.txt"
+          for path in \
+            nayuta-macos-arm64/install.sh \
+            nayuta-macos-arm64/uninstall.sh \
+            nayuta-macos-arm64/README.md \
+            nayuta-macos-arm64/Nayuta.app/Contents/Info.plist \
+            nayuta-macos-arm64/Nayuta.app/Contents/MacOS/nayuta-daemon \
+            nayuta-macos-arm64/Nayuta.app/Contents/MacOS/libonnxruntime.dylib \
+            nayuta-macos-arm64/Nayuta.app/Contents/Resources/assets/dict/nayuta_v2_p6.nv2b \
+            nayuta-macos-arm64/Nayuta.app/Contents/Resources/assets/model/boundary_katakana.onnx; do
+            grep -q " $path\$" "$RUNNER_TEMP/zip.txt" || { echo "the zip lacks $path" >&2; exit 1; }
+          done
+          cat dist/SHA256SUMS-macos.txt
+
+      - name: Smoke test the bundle (daemon + conversion, no environment variables)
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/smoke"
+          rm -rf "$work"
+          mkdir -p "$work/data"
+          app="$PWD/dist/nayuta-macos-arm64/Nayuta.app"
+          cli="$app/Contents/MacOS/nayuta-cli"
+          socket="$work/daemon.sock"
+          # sockaddr_un.sun_path は NUL 終端込みで 104 bytes、nayuta-proto の安全域は 100 bytes。
+          # `$RUNNER_TEMP` が長い環境でもスモークテストが原因不明で落ちないよう、先に弾く
+          # (実際のソケットは既定で短い `/tmp/nayuta-<uid>/daemon.sock` にフォールバックする)。
+          socket_len=$(printf '%s' "$socket" | wc -c | tr -d ' ')
+          [ "$socket_len" -lt 100 ] ||
+            { echo "::error::the smoke socket path is $socket_len bytes (sun_path allows 100): $socket" >&2; exit 1; }
+          echo "socket: $socket ($socket_len bytes)"
+
+          # 何もインストールせず、NAYUTA_* / ORT_DYLIB_PATH を一切設定しない。さらにリポジトリ直下の
+          # `./assets` フォールバックに頼れないよう一時ディレクトリへ cd して起動し、バイナリが
+          # <exe>/../Resources/assets と <exe>/libonnxruntime.dylib を自力解決することを検証する。
+          unset NAYUTA_ASSETS_DIR NAYUTA_DATA_DIR ORT_DYLIB_PATH NAYUTA_ORT_LIB NAYUTA_SOCKET_PATH
+          test ! -e "$HOME/Library/Input Methods/Nayuta.app" || { echo "unexpected installed Nayuta.app" >&2; exit 1; }
+          cd "$work"
+
+          "$app/Contents/MacOS/nayuta-daemon" --socket "$socket" --data "$work/data" \
+            >"$work/daemon.log" 2>&1 &
+          daemon_pid=$!
+          trap 'kill $daemon_pid 2>/dev/null || true' EXIT
+
+          for _ in $(seq 1 600); do
+            [ -S "$socket" ] && break
+            kill -0 "$daemon_pid" 2>/dev/null || { cat "$work/daemon.log"; exit 1; }
+            sleep 0.1
+          done
+          [ -S "$socket" ] || { echo "the daemon did not bind $socket" >&2; cat "$work/daemon.log"; exit 1; }
+
+          # エンジンはソケットを bind した後に辞書とモデルを非同期で読み込む。
+          # (サブコマンド名は `daemon-status`。docs/desktop/MACOS_PLAN.md §6.2 の `status` と同義)
+          ready=0
+          for _ in $(seq 1 600); do
+            NAYUTA_SOCKET_PATH="$socket" "$cli" daemon-status >"$work/status.txt" 2>&1 || true
+            if grep -qE '^engine: +ready' "$work/status.txt"; then
+              ready=1
+              break
+            fi
+            sleep 0.5
+          done
+          cat "$work/status.txt"
+          [ "$ready" -eq 1 ] || { echo "the engine never became ready" >&2; cat "$work/daemon.log"; exit 1; }
+          # v2 Hybrid は .nv2b（Stage 1 辞書）と boundary_katakana.onnx を読んで ready になる。
+          # 旧 v1 の scorer.onnx は同梱しないので `scorer:` 行では判定しない。
+          test -f "$app/Contents/Resources/assets/dict/nayuta_v2_p6.nv2b"
+          test -f "$app/Contents/Resources/assets/model/boundary_katakana.onnx"
+          grep -q 'ONNX Runtime loaded from ' "$work/daemon.log" ||
+            { echo "onnxruntime was not loaded" >&2; cat "$work/daemon.log"; exit 1; }
+          # 読み込んだ ONNX Runtime が同梱の dylib であること (Homebrew 等を拾っていない)。
+          grep -q 'Nayuta\.app/Contents/MacOS/libonnxruntime\.dylib' "$work/daemon.log" ||
+            { echo "onnxruntime came from outside the bundle" >&2; cat "$work/daemon.log"; exit 1; }
+
+          # 辞書・モデルもバンドル内から自動解決されていること (`<exe>/../Resources/assets` は
+          # canonicalize されないので、`Contents/MacOS/../Resources/assets` の形で出る)。
+          "$cli" convert --text きょうはいいてんき >"$work/convert.txt" 2>"$work/convert.err"
+          cat "$work/convert.err"
+          cat "$work/convert.txt"
+          grep -qE "assets=.*/Contents/(MacOS/\.\./)?Resources/assets" "$work/convert.err" ||
+            { echo "the CLI did not resolve the bundled assets" >&2; cat "$work/convert.err"; exit 1; }
+          best="$(head -n1 "$work/convert.txt")"
+          [ -n "$best" ] || { echo "convert produced no candidate" >&2; exit 1; }
+          [ "$best" != "きょうはいいてんき" ] ||
+            { echo "convert returned the reading unchanged" >&2; exit 1; }
+
+          # デーモンを正常終了させる。`shutdown` サブコマンドを持たないビルドでは SIGTERM に落とす
+          # (nayuta-daemon はシグナルで graceful に終わる)。
+          "$cli" shutdown >/dev/null 2>&1 || kill "$daemon_pid" 2>/dev/null || true
+          for _ in $(seq 1 300); do
+            kill -0 "$daemon_pid" 2>/dev/null || break
+            sleep 0.1
+          done
+          if kill -0 "$daemon_pid" 2>/dev/null; then
+            echo "the daemon did not exit" >&2
+            cat "$work/daemon.log"
+            exit 1
+          fi
+          echo "OK"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: nayuta-macos-arm64
+          path: |
+            dist/nayuta-macos-arm64.zip
+            dist/SHA256SUMS-macos.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        # 実機テスト完了後に有効化する (docs/desktop/HANDOFF_MACOS.md §8)。
+        if: false
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          # 同じ統合タグへ Android / Linux / Windows も並列で成果物を上げる。gh release create は
+          # 同時実行だと片方が "already exists" で落ちるため、作成に失敗しても他ジョブが作った
+          # リリースが見えれば続行して --clobber でアップロードする (冪等)。
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            title="Nayuta ${tag#v}"
+            if printf '%s' "$tag" | grep -q -- '-'; then
+              gh release create "$tag" --title "$title" --generate-notes --prerelease || true
+            else
+              gh release create "$tag" --title "$title" --generate-notes || true
+            fi
+            if ! gh release view "$tag" >/dev/null 2>&1; then
+              echo "release $tag could not be created" >&2
+              exit 1
+            fi
+          fi
+          gh release upload "$tag" dist/nayuta-macos-arm64.zip dist/SHA256SUMS-macos.txt --clobber

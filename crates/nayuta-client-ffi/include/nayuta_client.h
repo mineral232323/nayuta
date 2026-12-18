@@ -60,6 +60,10 @@ typedef enum {
   NAYUTA_KEY_HENKAN,
   NAYUTA_KEY_HIRAGANA_KATAKANA,
   NAYUTA_KEY_EISU,
+  /*
+   macOS JIS かな: a mode key (opens Japanese input), never a typed character.
+   */
+  NAYUTA_KEY_KANA,
 } NayutaKeyCode;
 
 /*
@@ -222,12 +226,21 @@ NayutaUiUpdate *nayuta_session_reset(NayutaClient *client, uint64_t session_id);
 /*
  Switches the session's input mode (`Request::SetInputMode`).
 
- The frontend owns the authoritative mode (on Windows the TSF open/close compartment); calling
- this keeps the daemon in step so it stops composing keys in direct input.
+ Also updates the daemon-wide shared input mode so other input fields and applications inherit it.
  */
 NayutaUiUpdate *nayuta_session_set_input_mode(NayutaClient *client,
                                               uint64_t session_id,
                                               NayutaInputMode mode);
+
+/*
+ Fetches the daemon-wide input mode into `out_mode`; returns `false` when unreachable.
+ */
+bool nayuta_client_get_input_mode(NayutaClient *client, NayutaInputMode *out_mode);
+
+/*
+ Updates the daemon-wide input mode without requiring an active session.
+ */
+bool nayuta_client_set_input_mode(NayutaClient *client, NayutaInputMode mode);
 
 /*
  Fetches the keymap the daemon currently has, or `NULL` when the daemon is unreachable.

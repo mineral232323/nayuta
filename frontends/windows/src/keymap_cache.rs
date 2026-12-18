@@ -35,6 +35,7 @@ use std::time::{Duration, Instant};
 use nayuta_client::{ClientConfig, NayutaClient};
 use nayuta_proto::exclusion::AppExclusions;
 use nayuta_proto::keymap::Keymap;
+use nayuta_proto::InputMode;
 
 /// How often the background thread re-reads the keymap from the daemon.
 ///
@@ -55,13 +56,15 @@ pub const SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
 /// Client name reported for these short-lived refresh connections.
 const CLIENT_NAME: &str = "nayuta-tsf-keymap";
 
-/// The parts of `NayutaConfig` the key path consults, as last fetched from the daemon.
+/// The parts of `NayutaConfig` and daemon state the key path consults, as last fetched from the daemon.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CachedSettings {
     /// Mode-switch bindings.
     pub keymap: Keymap,
     /// Applications the IME must leave alone.
     pub exclusions: AppExclusions,
+    /// Latest global input mode reported by `nayuta-daemon` (or recorded locally).
+    pub input_mode: Option<InputMode>,
 }
 
 /// Settings of the running text service, refreshed from the daemon in the background.
@@ -73,6 +76,8 @@ pub struct CachedSettings {
 pub struct KeymapCache {
     inner: Arc<RwLock<CachedSettings>>,
     generation: Arc<AtomicU64>,
+    mode_generation: Arc<AtomicU64>,
+    local_mode_seq: Arc<AtomicU64>,
 }
 
 impl KeymapCache {
@@ -83,6 +88,8 @@ impl KeymapCache {
         KeymapCache {
             inner: Arc::new(RwLock::new(CachedSettings::default())),
             generation: Arc::new(AtomicU64::new(0)),
+            mode_generation: Arc::new(AtomicU64::new(0)),
+            local_mode_seq: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -94,6 +101,8 @@ impl KeymapCache {
                 ..CachedSettings::default()
             })),
             generation: Arc::new(AtomicU64::new(0)),
+            mode_generation: Arc::new(AtomicU64::new(0)),
+            local_mode_seq: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -102,12 +111,24 @@ impl KeymapCache {
         KeymapCache {
             inner: Arc::new(RwLock::new(settings)),
             generation: Arc::new(AtomicU64::new(0)),
+            mode_generation: Arc::new(AtomicU64::new(0)),
+            local_mode_seq: Arc::new(AtomicU64::new(0)),
         }
     }
 
-    /// Monotonic counter bumped whenever the cached keymap or exclusions change.
+    /// Monotonic counter bumped whenever the cached keymap, exclusions, or input mode change.
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
+    }
+
+    /// Monotonic counter bumped whenever the cached input mode changes.
+    pub fn mode_generation(&self) -> u64 {
+        self.mode_generation.load(Ordering::Acquire)
+    }
+
+    /// Latest global input mode known to the cache, if any.
+    pub fn input_mode(&self) -> Option<InputMode> {
+        self.settings().input_mode
     }
 
     /// The keymap to use for the next keystroke.
@@ -150,28 +171,77 @@ impl KeymapCache {
         if *guard == settings {
             return false;
         }
+        let mode_changed = guard.input_mode != settings.input_mode;
         *guard = settings;
+        if mode_changed {
+            self.mode_generation.fetch_add(1, Ordering::Release);
+        }
         self.generation.fetch_add(1, Ordering::Release);
         true
     }
 
-    /// Reads the keymap from `client`, falling back to the cache on any error.
-    ///
-    /// Returns `true` when the cached keymap changed.
-    pub fn refresh_from(&self, client: &mut NayutaClient) -> bool {
-        match client.get_config() {
-            Ok(config) => {
-                let config = config.sanitized();
-                self.store_settings(CachedSettings {
-                    keymap: config.keymap,
-                    exclusions: config.exclusions,
-                })
-            }
-            Err(error) => {
-                tracing::debug!(%error, "keymap refresh failed; keeping the cached keymap");
-                false
-            }
+    /// Records a mode change initiated locally so an in-flight background refresh cannot overwrite it.
+    pub fn record_local_input_mode(&self, mode: InputMode) {
+        self.local_mode_seq.fetch_add(1, Ordering::AcqRel);
+        self.set_daemon_input_mode(mode);
+    }
+
+    /// Updates the cached global input mode when fetched from the daemon.
+    pub fn set_daemon_input_mode(&self, mode: InputMode) -> bool {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.input_mode == Some(mode) {
+            return false;
         }
+        guard.input_mode = Some(mode);
+        self.mode_generation.fetch_add(1, Ordering::Release);
+        self.generation.fetch_add(1, Ordering::Release);
+        true
+    }
+
+    /// Reads the keymap and global input mode from `client`, falling back to the cache on any error.
+    ///
+    /// Returns `true` when the cached settings or input mode changed.
+    pub fn refresh_from(&self, client: &mut NayutaClient) -> bool {
+        let seq_before = self.local_mode_seq.load(Ordering::Acquire);
+        let config_res = client.get_config();
+        let mode_res = client.get_input_mode();
+
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut next = guard.clone();
+
+        if let Ok(config) = config_res {
+            let config = config.sanitized();
+            next.keymap = config.keymap;
+            next.exclusions = config.exclusions;
+        } else if let Err(error) = config_res {
+            tracing::debug!(%error, "keymap refresh failed; keeping the cached keymap");
+        }
+
+        if let Ok(mode) = mode_res {
+            // 他の入力欄へのフォーカス中にローカルの切替と競合した場合は古い値で上書きしない。
+            if self.local_mode_seq.load(Ordering::Acquire) == seq_before {
+                next.input_mode = Some(mode);
+            }
+        } else if let Err(error) = mode_res {
+            tracing::debug!(%error, "input mode refresh failed; keeping the cached mode");
+        }
+
+        if *guard == next {
+            return false;
+        }
+        let mode_changed = guard.input_mode != next.input_mode;
+        *guard = next;
+        if mode_changed {
+            self.mode_generation.fetch_add(1, Ordering::Release);
+        }
+        self.generation.fetch_add(1, Ordering::Release);
+        true
     }
 
     /// Starts the background refresh thread.
@@ -512,6 +582,7 @@ mod tests {
         let custom = CachedSettings {
             keymap: keymap_with_ctrl_space(),
             exclusions: AppExclusions::from_patterns(["game.exe"]),
+            input_mode: None,
         };
         assert!(cache.store_settings(custom.clone()));
         assert!(
@@ -666,5 +737,23 @@ mod tests {
         let started = std::time::Instant::now();
         thread.join().expect("refresh thread");
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn mode_generation_tracks_input_mode_and_local_overrides() {
+        let cache = KeymapCache::new();
+        assert_eq!(cache.input_mode(), None);
+        assert_eq!(cache.mode_generation(), 0);
+
+        assert!(cache.set_daemon_input_mode(InputMode::Alphanumeric));
+        assert_eq!(cache.input_mode(), Some(InputMode::Alphanumeric));
+        assert_eq!(cache.mode_generation(), 1);
+        assert!(!cache.set_daemon_input_mode(InputMode::Alphanumeric));
+        assert_eq!(cache.mode_generation(), 1);
+
+        // Recording a local mode bumps mode_generation and local_mode_seq.
+        cache.record_local_input_mode(InputMode::Hiragana);
+        assert_eq!(cache.input_mode(), Some(InputMode::Hiragana));
+        assert_eq!(cache.mode_generation(), 2);
     }
 }

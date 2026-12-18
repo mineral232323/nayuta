@@ -50,6 +50,11 @@ fn candidates(explicit: Option<&Path>) -> Vec<PathBuf> {
         if let Some(dir) = exe.parent() {
             out.push(dir.join("assets"));
             out.push(dir.join("../share/nayuta/assets"));
+            // A macOS `.app` bundle keeps data out of `Contents/MacOS/` (codesign --strict rejects
+            // a data directory next to the executables), so the daemon finds its assets one level
+            // up in `Contents/Resources/assets`.
+            #[cfg(target_os = "macos")]
+            out.push(dir.join("../Resources/assets"));
         }
     }
     // `cargo test` / `cargo run` をリポジトリルートで叩いたときの便宜

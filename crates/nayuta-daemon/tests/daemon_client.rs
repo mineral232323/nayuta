@@ -53,17 +53,20 @@ struct Fixture {
     _dir: tempfile::TempDir,
     socket: PathBuf,
     data: PathBuf,
+    config_path: PathBuf,
 }
 
 fn fixture(name: &str) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join(format!("{name}.sock"));
     let data = dir.path().join("data");
+    let config_path = dir.path().join("config.toml");
     std::fs::create_dir_all(&data).unwrap();
     Fixture {
         _dir: dir,
         socket,
         data,
+        config_path,
     }
 }
 
@@ -72,6 +75,7 @@ fn start(fixture: &Fixture) -> DaemonHandle {
         socket: fixture.socket.to_string_lossy().into_owned(),
         assets: assets_dir(),
         data: Some(fixture.data.clone()),
+        config_path: fixture.config_path.clone(),
         live_ms: 500,
         intra_threads: Some(2),
         ..DaemonConfig::default()
@@ -249,6 +253,7 @@ fn a_second_daemon_on_the_same_socket_refuses_to_bind() {
         socket: fixture.socket.to_string_lossy().into_owned(),
         assets: None,
         data: Some(fixture.data.clone()),
+        config_path: fixture.config_path.clone(),
         live_ms: 500,
         intra_threads: None,
         ..DaemonConfig::default()
@@ -356,8 +361,32 @@ fn concurrent_clients_are_served_on_their_own_sessions() {
 
 #[test]
 fn client_auto_spawns_the_daemon_binary() {
+    struct EnvRestore {
+        config: Option<std::ffi::OsString>,
+        data: Option<std::ffi::OsString>,
+    }
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            match &self.config {
+                Some(v) => std::env::set_var(nayuta_proto::CONFIG_PATH_ENV, v),
+                None => std::env::remove_var(nayuta_proto::CONFIG_PATH_ENV),
+            }
+            match &self.data {
+                Some(v) => std::env::set_var(nayuta_engine::DATA_ENV, v),
+                None => std::env::remove_var(nayuta_engine::DATA_ENV),
+            }
+        }
+    }
+
     let fixture = fixture("auto-spawn");
     let binary = PathBuf::from(env!("CARGO_BIN_EXE_nayuta-daemon"));
+    let _restore = EnvRestore {
+        config: std::env::var_os(nayuta_proto::CONFIG_PATH_ENV),
+        data: std::env::var_os(nayuta_engine::DATA_ENV),
+    };
+    // 子プロセスがユーザーの本物の config.toml / data_dir を触らないよう隔離する。
+    std::env::set_var(nayuta_proto::CONFIG_PATH_ENV, &fixture.config_path);
+    std::env::set_var(nayuta_engine::DATA_ENV, &fixture.data);
 
     let mut client = NayutaClient::connect_or_spawn(ClientConfig {
         endpoint: fixture.socket.to_string_lossy().into_owned(),
@@ -414,6 +443,7 @@ fn socket_inside_a_preexisting_directory_keeps_its_permissions() {
         socket: socket.to_string_lossy().into_owned(),
         assets: None,
         data: Some(data),
+        config_path: dir.path().join("config.toml"),
         live_ms: 500,
         intra_threads: None,
         ..DaemonConfig::default()
@@ -449,6 +479,7 @@ fn socket_directly_in_the_system_temp_dir_binds() {
         socket: socket.to_string_lossy().into_owned(),
         assets: None,
         data: Some(data.path().to_path_buf()),
+        config_path: data.path().join("config.toml"),
         live_ms: 500,
         intra_threads: None,
         ..DaemonConfig::default()
@@ -535,6 +566,66 @@ fn config_persists_to_toml_and_updates_active_sessions_live() {
     client.reset_learning().unwrap();
 
     client.destroy_session(session).unwrap();
+    handle.shutdown();
+    handle.join();
+}
+
+#[test]
+fn global_input_mode_persists_across_sessions() {
+    let fixture = fixture("global-mode");
+    let handle = start(&fixture);
+    let mut client = client(&fixture);
+
+    assert_eq!(
+        client.get_input_mode().unwrap(),
+        nayuta_proto::InputMode::Hiragana
+    );
+
+    // First session switches to direct input: newly created and existing sessions follow.
+    let session1 = client.create_session().unwrap();
+    let session_existing = client.create_session().unwrap();
+    let update = client
+        .set_input_mode(session1, nayuta_proto::InputMode::Alphanumeric)
+        .unwrap();
+    assert_eq!(update.mode, Some(nayuta_proto::InputMode::Alphanumeric));
+    assert_eq!(
+        client.get_input_mode().unwrap(),
+        nayuta_proto::InputMode::Alphanumeric
+    );
+
+    let session2 = client.create_session().unwrap();
+    let pass_new = client
+        .process_key(session2, &KeyEvent::ch('a'), None, None)
+        .unwrap();
+    assert!(!pass_new.handled);
+    assert!(pass_new.preedit.is_empty());
+
+    let pass_existing = client
+        .process_key(session_existing, &KeyEvent::ch('a'), None, None)
+        .unwrap();
+    assert!(!pass_existing.handled);
+    assert_eq!(
+        pass_existing.mode,
+        Some(nayuta_proto::InputMode::Alphanumeric)
+    );
+
+    // Switching via SetGlobalInputMode without a session also carries over back to Japanese input.
+    client
+        .set_global_input_mode(nayuta_proto::InputMode::Hiragana)
+        .unwrap();
+    assert_eq!(
+        client.get_input_mode().unwrap(),
+        nayuta_proto::InputMode::Hiragana
+    );
+    let compose = client
+        .process_key(session2, &KeyEvent::ch('a'), None, None)
+        .unwrap();
+    assert!(compose.handled);
+    assert_eq!(compose.preedit[0].text, "あ");
+
+    client.destroy_session(session1).unwrap();
+    client.destroy_session(session2).unwrap();
+    client.destroy_session(session_existing).unwrap();
     handle.shutdown();
     handle.join();
 }

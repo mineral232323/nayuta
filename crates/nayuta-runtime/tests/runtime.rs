@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use nayuta_engine::{EngineConfig, NayutaEngine};
 use nayuta_proto::{
-    EngineStatus, InputAction, KeyEvent, NayutaConfig, Request, Response, SessionAction, UserDictEntry,
-    UserPos, PROTOCOL_VERSION,
+    EngineStatus, InputAction, InputMode, KeyEvent, NayutaConfig, Request, Response, SessionAction,
+    UserDictEntry, UserPos, PROTOCOL_VERSION,
 };
 use nayuta_runtime::{load_config_file, save_config_file, NayutaRuntime, RuntimeConfig};
 
@@ -540,6 +540,59 @@ fn dictionary_requests_without_an_engine_report_a_clear_error() {
         };
         assert!(message.contains("engine is not ready"), "got {message}");
     }
+}
+
+#[test]
+fn global_input_mode_is_shared_and_synced_on_every_input_path() {
+    let fixture = fixture();
+    let runtime = ready_runtime(&fixture);
+
+    assert_eq!(runtime.global_input_mode(), InputMode::Hiragana);
+    let session1 = runtime.create_session();
+    let session_existing = runtime.create_session();
+
+    // 1 つのセッションの切り替えがデーモン全体（全フロント・全入力欄）へ波及する。
+    let update = runtime
+        .set_input_mode(session1, InputMode::Alphanumeric)
+        .unwrap();
+    assert_eq!(update.mode, Some(InputMode::Alphanumeric));
+    assert_eq!(runtime.global_input_mode(), InputMode::Alphanumeric);
+    let (response, _) = runtime.handle_request(&Request::GetInputMode);
+    assert_eq!(response, Response::InputMode(InputMode::Alphanumeric));
+
+    // 新規セッションは全体モードを引き継ぐので、物理キーはそのまま素通しされる。
+    let session2 = runtime.create_session();
+    let pass_new = runtime
+        .process_key(session2, &KeyEvent::ch('a'), None, None)
+        .unwrap();
+    assert!(!pass_new.handled);
+    assert!(pass_new.preedit.is_empty());
+
+    // 既存セッションも入力の入口で全体モードへ揃う（Android の SessionAction 経路）。
+    let pass_existing = runtime
+        .process_action(&SessionAction::new(
+            session_existing,
+            InputAction::Key(KeyEvent::ch('a')),
+        ))
+        .unwrap();
+    assert!(!pass_existing.handled);
+    assert_eq!(pass_existing.mode, Some(InputMode::Alphanumeric));
+
+    // セッション無しで全体モードを戻すと、次の入力からかな入力に戻る。
+    let (response, stop) = runtime.handle_request(&Request::SetGlobalInputMode {
+        mode: InputMode::Hiragana,
+    });
+    assert_eq!(response, Response::Ok);
+    assert!(!stop);
+    assert_eq!(runtime.global_input_mode(), InputMode::Hiragana);
+    let compose = runtime
+        .process_action(&SessionAction::new(
+            session2,
+            InputAction::InsertKana("あ".to_string()),
+        ))
+        .unwrap();
+    assert!(compose.handled);
+    assert_eq!(compose.preedit[0].text, "あ");
 }
 
 #[test]

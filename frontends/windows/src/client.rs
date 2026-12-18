@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use nayuta_client::{ClientConfig, NayutaClient};
-use nayuta_proto::{KeyEvent, SessionId, UiUpdate};
+use nayuta_proto::{InputMode, KeyEvent, SessionId, UiUpdate};
 
 /// Cooldown between connection attempts after a transport failure, so a missing daemon does not
 /// add a connection attempt (and its timeout) to every key press.
@@ -35,22 +35,33 @@ pub struct TsfClient {
     config: ClientConfig,
     client: Option<NayutaClient>,
     session: Option<SessionId>,
+    session_mode: Option<InputMode>,
     last_attempt: Option<Instant>,
     attempts: u32,
 }
 
 impl TsfClient {
     /// Client connecting to the default endpoint, with `daemon_bin` auto-spawned on demand.
+    ///
+    /// AppContainer ホスト（メモ帳・Edge 等）からは `nayuta-daemon.exe` を自動起動しない。
+    /// サンドボックス内で起動したデーモンは仮想化された空の `%APPDATA%` / `%LOCALAPPDATA%` を
+    /// 参照したまま名前付きパイプを占有するため、設定や辞書が消えた状態になってしまう。
     pub fn new(daemon_bin: Option<PathBuf>) -> Self {
+        Self::with_auto_spawn(daemon_bin, !is_app_container())
+    }
+
+    fn with_auto_spawn(daemon_bin: Option<PathBuf>, auto_spawn: bool) -> Self {
         TsfClient {
             config: ClientConfig {
                 client_name: CLIENT_NAME.to_string(),
                 daemon_bin,
+                auto_spawn,
                 timeout: CONNECT_TIMEOUT,
                 ..ClientConfig::default()
             },
             client: None,
             session: None,
+            session_mode: None,
             last_attempt: None,
             attempts: 0,
         }
@@ -124,6 +135,7 @@ impl TsfClient {
     fn drop_client(&mut self) {
         self.client = None;
         self.session = None;
+        self.session_mode = None;
         self.last_attempt = Some(Instant::now());
     }
 
@@ -187,6 +199,9 @@ impl TsfClient {
         let update = self.with_client(|client| {
             client.process_key(session, key, surrounding_context, surrounding_context_after)
         });
+        if let Some(mode) = update.as_ref().and_then(|u| u.mode) {
+            self.session_mode = Some(mode);
+        }
         match &update {
             Some(update) => tracing::trace!(
                 session,
@@ -240,8 +255,40 @@ impl TsfClient {
         self.with_client(|client| client.reset(session))
     }
 
+    /// Reads the daemon-wide input mode without opening a new connection on the UI thread.
+    pub fn get_input_mode_if_connected(&mut self) -> Option<InputMode> {
+        self.client.as_ref()?;
+        self.with_client(|client| client.get_input_mode())
+    }
+
+    /// Updates the current session (if any) and the daemon-wide global input mode.
+    pub fn set_mode(&mut self, mode: InputMode) -> Option<UiUpdate> {
+        if let Some(session) = self.session {
+            let update = self.with_client(|client| client.set_input_mode(session, mode))?;
+            self.session_mode = Some(mode);
+            Some(update)
+        } else {
+            let _ = self.with_client(|client| client.set_global_input_mode(mode));
+            None
+        }
+    }
+
+    /// Ensures an existing session whose tracked mode diverged from `mode` is resynced.
+    pub fn sync_session_mode(&mut self, mode: InputMode) {
+        if let Some(session) = self.session {
+            if self.session_mode.is_some_and(|known| known != mode)
+                && self
+                    .with_client(|client| client.set_input_mode(session, mode))
+                    .is_some()
+            {
+                self.session_mode = Some(mode);
+            }
+        }
+    }
+
     /// Destroys the daemon-side session, keeping the connection for the next composition.
     pub fn destroy_session(&mut self) {
+        self.session_mode = None;
         let Some(session) = self.session.take() else {
             return;
         };
@@ -271,6 +318,12 @@ impl Default for TsfClient {
 /// UI thread on a socket round trip. Every error is ignored: a missing or hung daemon simply gets
 /// replaced by the next `connect_or_spawn` from the text service.
 pub fn restart_daemon_in_background(config: ClientConfig) {
+    if !config.auto_spawn {
+        tracing::warn!(
+            "skipping nayuta-daemon restart from AppContainer host so the user-level daemon is not replaced by a sandboxed process"
+        );
+        return;
+    }
     let _ = std::thread::Builder::new()
         .name("nayuta-daemon-restart".to_string())
         .spawn(move || {
@@ -344,6 +397,37 @@ pub fn daemon_bin_near_module() -> Option<PathBuf> {
     None
 }
 
+/// 現在のホストプロセスが Windows AppContainer サンドボックス内で動いているかを返す。
+#[cfg(windows)]
+fn is_app_container() -> bool {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{GetTokenInformation, TokenIsAppContainer, TOKEN_QUERY};
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let mut token = HANDLE::default();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.is_err() {
+        return false;
+    }
+    let mut is_ac: u32 = 0;
+    let mut returned_len: u32 = 0;
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenIsAppContainer,
+            Some((&mut is_ac as *mut u32).cast()),
+            std::mem::size_of::<u32>() as u32,
+            &mut returned_len,
+        )
+    };
+    let _ = unsafe { CloseHandle(token) };
+    ok.is_ok() && is_ac != 0
+}
+
+#[cfg(not(windows))]
+fn is_app_container() -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -364,7 +448,11 @@ mod tests {
             Some(std::path::Path::new("C:/Nayuta/nayuta-daemon.exe"))
         );
         assert_eq!(client.config().client_name, CLIENT_NAME);
+        assert!(client.config().auto_spawn);
         assert!(!client.is_connected());
+
+        let sandboxed = TsfClient::with_auto_spawn(None, false);
+        assert!(!sandboxed.config().auto_spawn);
     }
 
     #[test]

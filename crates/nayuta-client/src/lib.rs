@@ -428,6 +428,22 @@ impl NayutaClient {
         self.session_ui(&Request::SetInputMode { session_id, mode })
     }
 
+    /// `GetInputMode`: reads the daemon-wide input mode shared across sessions.
+    pub fn get_input_mode(&mut self) -> Result<InputMode, ClientError> {
+        match self.send(&Request::GetInputMode)? {
+            Response::InputMode(mode) => Ok(mode),
+            Response::Error { message } => Err(ClientError::Remote(message)),
+            _ => Err(ClientError::Unexpected {
+                expected: "InputMode",
+            }),
+        }
+    }
+
+    /// `SetGlobalInputMode`: updates the daemon-wide input mode without requiring a session.
+    pub fn set_global_input_mode(&mut self, mode: InputMode) -> Result<(), ClientError> {
+        expect_ok(self.send(&Request::SetGlobalInputMode { mode })?)
+    }
+
     /// `UserDictAdd`; returns whether the entry was new.
     pub fn user_dict_add(
         &mut self,
@@ -670,6 +686,27 @@ fn daemon_search_dirs() -> Vec<PathBuf> {
     }
     #[cfg(not(windows))]
     {
+        // macOS: the IME bundle and the settings app nested inside it do not sit in the same
+        // directory, so the daemon is looked up at the bundle's `Contents/MacOS` too.
+        #[cfg(target_os = "macos")]
+        {
+            // `Contents/Helpers/Nayuta Settings.app/Contents/MacOS/` -> `Contents/MacOS/`.
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(dir) = exe.parent() {
+                    dirs.push(dir.join("../../../MacOS"));
+                }
+            }
+            if let Some(home) = std::env::var_os("HOME") {
+                if !home.is_empty() {
+                    dirs.push(
+                        PathBuf::from(home).join("Library/Input Methods/Nayuta.app/Contents/MacOS"),
+                    );
+                }
+            }
+            dirs.push(PathBuf::from(
+                "/Library/Input Methods/Nayuta.app/Contents/MacOS",
+            ));
+        }
         if let Some(home) = std::env::var_os("HOME") {
             if !home.is_empty() {
                 dirs.push(PathBuf::from(home).join(".local").join("bin"));

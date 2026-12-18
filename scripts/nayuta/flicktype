@@ -1,0 +1,572 @@
+#!/usr/bin/env python3
+"""ひらがなをフリック入力に変換して端末へ流すツール。
+
+  ./scripts/nayuta/flicktype にほんごにゅうりょく
+  ./scripts/nayuta/flicktype --dry-run えんじん
+  ./scripts/nayuta/flicktype --convert きょうはいいてんき
+
+やっていること:
+
+  1. 引数のひらがなを 1 文字ずつ（キーのラベル, フリック方向）に変換する。
+     濁点・半濁点・小書きは「直前の文字 + DAKUTEN / HANDAKUTEN / SMALL」に開く
+     （キーボードの小゛キーの 左 / 右 / 上 と同じ）。
+  2. 全ステップを 1 つのケースにまとめて /v1/run_case に流す。打つのは往復 1 回で、
+     端末側は本物のタッチイベントとして順に叩く。
+  3. 打ち終わりに読みが一致したかを検証して表示する（--convert / --commit のときは
+     読みが残らないので検証しない）。
+
+打っている間だけライブ変換を止める（既定）。止めないと読みが勝手に漢字へ変わる。
+打ち終わったら元の設定へ戻す（ケースが途中で止まっても finally で戻す）。
+
+キーボードが英数・数字モードなら、かなへ切り替えてから打つ。
+
+依存は Python 3 の標準ライブラリと、隣の nayuta CLI だけ。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+import unicodedata
+from pathlib import Path
+
+CLI = Path(__file__).resolve().parent / "nayuta"
+DEFAULT_PORT = 8765
+
+# --slow の既定（人が打つくらいの速さ。数字を渡すと間隔だけ変えられる）
+SLOW_DELAY_MS = 120
+SLOW_HOLD_MS = 50
+
+# 方向の並びは KeyboardLayouts.kt の gojuon() と同じ
+# （第 2 引数以降が い・う・え・お = 左・上・右・下）。
+DIRECTIONS = ("center", "left", "up", "right", "down")
+
+# gojuon() で作られている行。
+ROWS = {
+    "あ": "あいうえお",
+    "か": "かきくけこ",
+    "さ": "さしすせそ",
+    "た": "たちつてと",
+    "な": "なにぬねの",
+    "は": "はひふへほ",
+    "ま": "まみむめも",
+    "ら": "らりるれろ",
+}
+
+# 左右がかなでないキー（KeyboardLayouts.kt の実装どおり）。
+ODD_ROWS = {
+    "や": {"center": "や", "up": "ゆ", "down": "よ", "left": "（", "right": "）"},
+    "わ": {"center": "わ", "left": "を", "up": "ん", "right": "ー", "down": "〜"},
+    "、。": {"center": "、", "left": "。", "up": "？", "right": "！", "down": "…"},
+}
+
+# 直前の文字を変える組（NayutaImeService の SMALL_MAP / DAKUTEN_MAP / HANDAKUTEN_MAP と同一）。
+# 「元の文字, 変えたあとの文字」の 2 文字 1 組。
+SMALL = "あぁいぃうぅえぇおぉつっやゃゆゅよょわゎ"
+DAKUTEN = "かがきぎくぐけげこごさざしじすずせぜそぞただちぢつづてでとどはばひびふぶへべほぼうゔ"
+HANDAKUTEN = "はぱひぴふぷへぺほぽ"
+
+TRANSFORM_PRESS = {
+    "SMALL": SMALL,
+    "DAKUTEN": DAKUTEN,
+    "HANDAKUTEN": HANDAKUTEN,
+}
+
+
+def _build_flick_map() -> dict[str, tuple[str, str]]:
+    """文字 -> (キーのラベル, 方向)。"""
+    table: dict[str, tuple[str, str]] = {}
+    for label, chars in ROWS.items():
+        for direction, char in zip(DIRECTIONS, chars):
+            table[char] = (label, direction)
+    for label, mapping in ODD_ROWS.items():
+        for direction, char in mapping.items():
+            table[char] = (label, direction)
+    return table
+
+
+def _build_transform_map() -> dict[str, tuple[str, str]]:
+    """文字 -> (press のアクション名, 元の文字)。"""
+    table: dict[str, tuple[str, str]] = {}
+    for action, pairs in TRANSFORM_PRESS.items():
+        for i in range(0, len(pairs), 2):
+            table[pairs[i + 1]] = (action, pairs[i])
+    return table
+
+
+FLICK_OF = _build_flick_map()
+TRANSFORM_OF = _build_transform_map()
+
+
+class UnknownChar(Exception):
+    def __init__(self, char: str, index: int, text: str):
+        super().__init__(char)
+        self.char = char
+        self.index = index
+        self.text = text
+
+
+# ---------------------------------------------------------------------------
+# 変換
+# ---------------------------------------------------------------------------
+
+
+# NFKC が ASCII へ開いてしまう記号を、キーボードのキーへ戻す
+ASCII_TO_KEY = {"(": "（", ")": "）", "!": "！", "?": "？", "~": "〜", "～": "〜"}
+
+
+def normalize(text: str) -> str:
+    """カタカナ・半角カナ・全角記号をそろえて、フリックで打てるひらがなにする。
+
+    英数字や漢字はそのまま残す（あとでエラーにする）。
+    """
+    out: list[str] = []
+    for ch in unicodedata.normalize("NFKC", text):
+        code = ord(ch)
+        if 0x30A1 <= code <= 0x30F6:  # ァ..ヶ
+            out.append(chr(code - 0x60))
+        elif ch == "ヴ":
+            out.append("ゔ")
+        else:
+            out.append(ASCII_TO_KEY.get(ch, ch))
+    return "".join(out)
+
+
+def steps_for(char: str, *, index: int = 0, text: str = "") -> list[dict]:
+    """1 文字ぶんのステップ。打てない文字は UnknownChar。"""
+    if char in FLICK_OF:
+        key, direction = FLICK_OF[char]
+        return [{"flick": key, "direction": direction}]
+    if char in TRANSFORM_OF:
+        action, base = TRANSFORM_OF[char]
+        return steps_for(base, index=index, text=text) + [{"press": action}]
+    raise UnknownChar(char, index, text)
+
+
+def to_steps(text: str, *, skip_unknown: bool = False) -> tuple[list[dict], list[str], str]:
+    """ひらがな -> ステップ列。(steps, 打てずに飛ばした文字, 実際に打つ読み)。"""
+    steps: list[dict] = []
+    skipped: list[str] = []
+    typed: list[str] = []
+    for index, char in enumerate(text):
+        try:
+            steps.extend(steps_for(char, index=index, text=text))
+        except UnknownChar:
+            if not skip_unknown:
+                raise
+            skipped.append(char)
+            continue
+        typed.append(char)
+    return steps, skipped, "".join(typed)
+
+
+def describe(step: dict) -> str:
+    """人が読む 1 行（--dry-run 用）。"""
+    if "flick" in step:
+        label = f"flick {step['flick']} {step.get('direction', 'center')}"
+        if step.get("hold_ms"):
+            label += f"（押下 {step['hold_ms']}ms）"
+        return label
+    if "press" in step:
+        return f"press {step['press']}"
+    if "wait" in step:
+        return f"wait {step['wait'].get('ms')}ms"
+    return json.dumps(step, ensure_ascii=False)
+
+
+def pace_steps(
+    steps: list[dict],
+    *,
+    delay_ms: int = 0,
+    hold_ms: int | None = None,
+) -> list[dict]:
+    """キーの間隔と押下時間を入れて「ゆっくり打った」動きにする。
+
+    `delay_ms` は 1 ステップごとに挟む待ち（0 なら何もしない）、
+    `hold_ms` はフリックの押し続ける時間（端末側の既定は 0ms）。
+    """
+    paced = [dict(step, hold_ms=hold_ms) if hold_ms and "flick" in step else step for step in steps]
+    if delay_ms <= 0 or len(paced) < 2:
+        return paced
+    out: list[dict] = []
+    for index, step in enumerate(paced):
+        out.append(step)
+        if index < len(paced) - 1:
+            out.append({"wait": {"ms": delay_ms}})
+    return out
+
+
+# ---------------------------------------------------------------------------
+# ケースの組み立て
+# ---------------------------------------------------------------------------
+
+
+def build_case(
+    steps: list[dict],
+    reading: str,
+    *,
+    clear: bool = True,
+    clear_editor: bool = False,
+    convert: bool = False,
+    commit: bool = False,
+    live_delay: int | None = None,
+    to_kana: bool = False,
+    pause_before_action_ms: int = 0,
+    name: str = "flicktype",
+) -> dict:
+    """run_case に渡すケース。
+
+    `live_delay` を渡すと打っている間だけその値（0 = ライブ変換オフ）にする。
+    元へ戻すのは呼び出し側（ケースが例外で止まっても戻せるように）。
+    """
+    case_steps: list[dict] = []
+    if live_delay is not None:
+        case_steps.append({"set": {"live_delay_ms": live_delay}})
+    if clear_editor:
+        case_steps.append({"clear_editor": True})
+    if clear:
+        case_steps.append({"clear": True})
+    if to_kana:
+        case_steps.append({"press": "KANA_TOGGLE"})
+    case_steps.extend(steps)
+
+    if pause_before_action_ms and (convert or commit):
+        case_steps.append({"wait": {"ms": pause_before_action_ms}})
+    if convert:
+        # 変換キーは単語ごと変換に入る（state は COMPOSING のまま、segment.active が立つ）。
+        # 候補が出そろってから確定する。
+        case_steps.append({"press": "CONVERT"})
+        case_steps.append({"wait": {"until": {"segment_active": True}, "timeout_ms": 30000}})
+        case_steps.append({"commit": True})
+    elif commit:
+        case_steps.append({"commit": True})
+    else:
+        case_steps.append({"expect": {"reading": reading}})
+
+    return {"name": name, "steps": case_steps}
+
+
+# ---------------------------------------------------------------------------
+# 端末
+# ---------------------------------------------------------------------------
+
+
+class CliError(Exception):
+    pass
+
+
+def run_cli(args: list[str]) -> str:
+    proc = subprocess.run([str(CLI), *args], capture_output=True, text=True)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()
+        raise CliError(detail or f"nayuta {' '.join(args)} が失敗しました")
+    return proc.stdout
+
+
+def fetch_settings(port: int) -> dict:
+    try:
+        return json.loads(run_cli(["settings", "--port", str(port)]))
+    except (CliError, ValueError):
+        return {}
+
+
+def fetch_mode(port: int) -> str | None:
+    """いまのキーボードのモード（KANA / ALPHABET / NUMBER / SYMBOL）。"""
+    try:
+        state = json.loads(run_cli(["state", "--port", str(port)]))
+    except (CliError, ValueError):
+        return None
+    return (state.get("ime") or {}).get("mode")
+
+
+def run_case(case: dict, port: int) -> dict:
+    payload = json.dumps(case, ensure_ascii=False)
+    out = run_cli(["call", "run_case", payload, "--port", str(port)])
+    try:
+        return json.loads(out)
+    except ValueError:
+        raise CliError(f"run_case の応答が JSON ではありません: {out[:200]}") from None
+
+
+# ---------------------------------------------------------------------------
+# 表示
+# ---------------------------------------------------------------------------
+
+
+def print_dry_run(
+    text: str,
+    steps: list[dict],
+    skipped: list[str],
+    hold_ms: int | None = None,
+) -> None:
+    key_count = 0
+    for char in text:
+        try:
+            char_steps = steps_for(char)
+        except UnknownChar:
+            print(f"{char}  （打てません）")
+            continue
+        key_count += len(char_steps)
+        labels = [
+            describe(dict(step, hold_ms=hold_ms) if hold_ms and "flick" in step else step)
+            for step in char_steps
+        ]
+        print(f"{char}  " + " + ".join(labels))
+    print(f"\n{len(text)} 文字 / {key_count} キー / {len(steps)} ステップ")
+    if skipped:
+        print(f"飛ばした文字: {''.join(skipped)}")
+
+
+def print_result(reading: str, step_count: int, result: dict) -> None:
+    state = result.get("state") or {}
+    ime = state.get("ime") or {}
+    passed = result.get("passed")
+    print(f"入力    {reading}（{len(reading)} 文字 / {step_count} ステップ）")
+    print(
+        f"結果    {'PASS' if passed else 'FAIL'}  {result.get('elapsed_ms', 0)}ms"
+        f"（端末側 {result.get('steps', 0)} アクション）"
+    )
+    for failure in result.get("failures") or []:
+        print(
+            f"  step {failure.get('step')}: {failure.get('field')} "
+            f"expected={json.dumps(failure.get('expected'), ensure_ascii=False)} "
+            f"actual={json.dumps(failure.get('actual'), ensure_ascii=False)}"
+        )
+    print(f"読み    {ime.get('reading')!r}  state={ime.get('state')}")
+    editor = ime.get("editor") or {}
+    if editor.get("text"):
+        print(f"欄      {editor['text']!r}")
+
+
+# ---------------------------------------------------------------------------
+# セルフテスト
+# ---------------------------------------------------------------------------
+
+
+SELFTEST = [
+    ("あ", [{"flick": "あ", "direction": "center"}]),
+    ("か", [{"flick": "か", "direction": "center"}]),
+    ("き", [{"flick": "か", "direction": "left"}]),
+    ("こ", [{"flick": "か", "direction": "down"}]),
+    ("ん", [{"flick": "わ", "direction": "up"}]),
+    ("を", [{"flick": "わ", "direction": "left"}]),
+    ("ー", [{"flick": "わ", "direction": "right"}]),
+    ("〜", [{"flick": "わ", "direction": "down"}]),
+    ("、", [{"flick": "、。", "direction": "center"}]),
+    ("。", [{"flick": "、。", "direction": "left"}]),
+    ("（", [{"flick": "や", "direction": "left"}]),
+    (
+        "が",
+        [{"flick": "か", "direction": "center"}, {"press": "DAKUTEN"}],
+    ),
+    (
+        "ぱ",
+        [{"flick": "は", "direction": "center"}, {"press": "HANDAKUTEN"}],
+    ),
+    (
+        "っ",
+        [{"flick": "た", "direction": "up"}, {"press": "SMALL"}],
+    ),
+    (
+        "ゅ",
+        [{"flick": "や", "direction": "up"}, {"press": "SMALL"}],
+    ),
+    (
+        "ゔ",
+        [{"flick": "あ", "direction": "up"}, {"press": "DAKUTEN"}],
+    ),
+    # カタカナ・長音・半角は正規化して同じステップになる
+    (
+        "ガ",
+        [{"flick": "か", "direction": "center"}, {"press": "DAKUTEN"}],
+    ),
+    (
+        "ｷﾞ",
+        [{"flick": "か", "direction": "left"}, {"press": "DAKUTEN"}],
+    ),
+]
+
+
+def selftest() -> int:
+    failures = 0
+    for source, expected in SELFTEST:
+        text = normalize(source)
+        got, _, _ = to_steps(text)
+        if got != expected:
+            failures += 1
+            print(f"FAIL  {source} -> {text}")
+            print(f"  expected {[describe(s) for s in expected]}")
+            print(f"  actual   {[describe(s) for s in got]}")
+
+    # 長文（LP の見出し）: カタカナから同じステップ列になること
+    h1 = "にほんごにゅうりょくのための、あたらしいへんかんえんじん"
+    if normalize("ニホンゴニュウリョクノタメノ、アタラシイヘンカンエンジン") != h1:
+        failures += 1
+        print("FAIL  カタカナの正規化")
+    got, _, _ = to_steps(h1)
+    if len(got) != 32:  # 28 文字 + 小書き/濁点 4 回
+        failures += 1
+        print(f"FAIL  見出しのステップ数: {len(got)}（期待 32）")
+
+    total = len(SELFTEST) + 2
+    print(f"{total - failures}/{total} passed")
+    return 0 if failures == 0 else 1
+
+
+# ---------------------------------------------------------------------------
+# main
+# ---------------------------------------------------------------------------
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="flicktype",
+        description="ひらがなをフリック入力に変換して端末へ流す",
+        epilog=(
+            "例:\n"
+            "  flicktype にほんご\n"
+            "  flicktype --dry-run えんじん          # ステップを出すだけ\n"
+            "  flicktype --convert きょうはいいてんき  # 変換して確定まで\n"
+            "  flicktype --slow にほんご             # ゆっくり（待ち 120ms・押下 50ms）\n"
+            "  flicktype --slow --delay-ms 60 にほんご  # もっと速く（待ち 60ms）\n"
+            "  flicktype --selftest                   # 変換表の自己テスト\n"
+            "\n"
+            "打てるのはかな・カタカナ・ー・〜・、。！？…・（）だけ。\n"
+            "漢字・英数字・空白は打てない（--skip-unknown で飛ばせる）。"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("text", nargs="*", help="打ちたい文字（省略時は標準入力）")
+    parser.add_argument("--dry-run", action="store_true", help="ステップを表示するだけ")
+    parser.add_argument("--json", action="store_true", help="結果を JSON で出す")
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    parser.add_argument("--no-clear", action="store_true", help="未確定を消さずに続けて打つ")
+    parser.add_argument("--clear-editor", action="store_true", help="入力欄のテキストも消す")
+    parser.add_argument("--commit", action="store_true", help="読みを確定する")
+    parser.add_argument("--convert", action="store_true", help="変換して先頭候補を確定する")
+    parser.add_argument(
+        "--keep-live",
+        action="store_true",
+        help="ライブ変換の設定を触らない（既定は打っている間だけ 0 にする）",
+    )
+    parser.add_argument(
+        "--slow",
+        action="store_true",
+        help=f"ゆっくり打つ（待ち {SLOW_DELAY_MS}ms・押下 {SLOW_HOLD_MS}ms。--delay-ms で調整）",
+    )
+    parser.add_argument(
+        "--delay-ms",
+        type=int,
+        default=None,
+        help="キーとキーの間の待ち（ミリ秒）。既定は 0（最速）",
+    )
+    parser.add_argument(
+        "--hold-ms",
+        type=int,
+        default=None,
+        help="フリックで押し続ける時間（ミリ秒）。既定は端末任せ",
+    )
+    parser.add_argument("--skip-unknown", action="store_true", help="打てない文字を飛ばす")
+    parser.add_argument("--selftest", action="store_true", help="変換表の自己テスト")
+    args = parser.parse_args(argv)
+
+    if args.selftest:
+        return selftest()
+
+    # 引数は連結する（シェルで分割されても 1 続きの読みとして扱う）。
+    # 標準入力のときは末尾の改行だけ落とす。
+    if args.text:
+        source = "".join(args.text)
+    else:
+        source = sys.stdin.read().strip()
+    if not source:
+        parser.error("打ちたい文字を指定してください")
+
+    text = normalize(source)
+    try:
+        steps, skipped, reading = to_steps(text, skip_unknown=args.skip_unknown)
+    except UnknownChar as err:
+        print(
+            f"打てない文字があります: {err.char!r}（{err.index + 1} 文字目）\n"
+            f"  {text}\n"
+            f"  {' ' * err.index}^\n"
+            "かな・カタカナ・ー・〜・、。！？…・（）だけが打てます。"
+            "飛ばすなら --skip-unknown。",
+            file=sys.stderr,
+        )
+        return 2
+
+    # 間隔と押下時間（--slow は既定値、--delay-ms / --hold-ms が優先）
+    delay_ms = args.delay_ms if args.delay_ms is not None else (SLOW_DELAY_MS if args.slow else 0)
+    hold_ms = args.hold_ms if args.hold_ms is not None else (SLOW_HOLD_MS if args.slow else None)
+    paced = pace_steps(steps, delay_ms=delay_ms, hold_ms=hold_ms)
+
+    if args.dry_run:
+        print_dry_run(reading, paced, skipped, hold_ms)
+        if delay_ms or hold_ms:
+            print(f"ゆっくり: 待ち {delay_ms}ms / 押下 {hold_ms or 0}ms（端末側 {len(paced)} ステップ）")
+        if args.json:
+            print(json.dumps(build_case(paced, reading), ensure_ascii=False, indent=2))
+        return 0
+
+    # 打っている間だけライブ変換を止める（打ち終わったら元へ戻す）
+    live_delay = None
+    restore = None
+    if not args.keep_live:
+        current = fetch_settings(args.port)
+        restore = current.get("live_delay_ms")
+        if restore is None:
+            # 元の値が分からないと戻せないので、設定は触らない
+            print("ライブ変換の設定が読めないので、そのままにします", file=sys.stderr)
+        else:
+            live_delay = 0
+            if restore == 0:
+                restore = None  # すでにオフ。戻す必要はない
+
+    # 英数・数字のキーボードのままだとかな入力にならないので、かなへ戻す
+    mode = fetch_mode(args.port)
+    to_kana = mode not in (None, "KANA")
+    if to_kana:
+        print(f"キーボードが {mode} なので、かなへ切り替えてから打ちます", file=sys.stderr)
+
+    case = build_case(
+        paced,
+        reading,
+        clear=not args.no_clear,
+        clear_editor=args.clear_editor,
+        convert=args.convert,
+        commit=args.commit,
+        live_delay=live_delay,
+        to_kana=to_kana,
+        pause_before_action_ms=delay_ms,
+    )
+
+    try:
+        result = run_case(case, args.port)
+    except CliError as err:
+        print(f"端末に届きませんでした: {err}", file=sys.stderr)
+        print("  ./scripts/nayuta/nayuta start  で接続を確認してください", file=sys.stderr)
+        return 1
+    finally:
+        # ケースが例外で止まっても、ライブ変換の設定だけは元へ戻す
+        if restore is not None:
+            try:
+                run_cli(["settings", "--set", f"live_delay_ms={restore}"])
+            except CliError as err:
+                print(f"ライブ変換の設定を戻せませんでした: {err}", file=sys.stderr)
+
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        print_result(reading, len(steps), result)
+        if delay_ms or hold_ms:
+            print(f"速度    待ち {delay_ms}ms / 押下 {hold_ms or 0}ms")
+        if skipped:
+            print(f"飛ばした文字: {''.join(skipped)}")
+    return 0 if result.get("passed") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -52,6 +52,8 @@ pub enum NayutaKeyCode {
     NayutaKeyHenkan,
     NayutaKeyHiraganaKatakana,
     NayutaKeyEisu,
+    /// macOS JIS かな: a mode key (opens Japanese input), never a typed character.
+    NayutaKeyKana,
 }
 
 /// Input mode (`NayutaInputMode`).
@@ -190,6 +192,19 @@ fn owned_string(value: Option<String>) -> *const c_char {
     }
 }
 
+/// Modifier bits of a C key event, in the protocol's shape.
+///
+/// Shared by [`key_event`] and [`nayuta_keymap_resolve`], so a mode key that never becomes a
+/// [`KeyEvent`] still carries the same modifiers.
+fn modifiers_from_event(event: &NayutaKeyEvent) -> Modifiers {
+    Modifiers {
+        shift: event.shift,
+        ctrl: event.ctrl,
+        alt: event.alt,
+        super_key: event.super_key,
+    }
+}
+
 fn key_event(event: &NayutaKeyEvent) -> Option<KeyEvent> {
     let code = match event.code {
         NayutaKeyCode::NayutaKeyChar => KeyCode::Char(char::from_u32(event.unicode_char)?),
@@ -216,15 +231,14 @@ fn key_event(event: &NayutaKeyEvent) -> Option<KeyEvent> {
         NayutaKeyCode::NayutaKeyHenkan => KeyCode::Henkan,
         NayutaKeyCode::NayutaKeyHiraganaKatakana => KeyCode::HiraganaKatakana,
         NayutaKeyCode::NayutaKeyEisu => KeyCode::Eisu,
+        // `NAYUTA_KEY_KANA` is a frontend-side mode key: `KeyCode` has no kana variant with that
+        // meaning (its `HiraganaKatakana` is 半角/全角, a toggle), and the key types no character,
+        // so a session treats a stray one as pass-through.
+        NayutaKeyCode::NayutaKeyKana => return None,
     };
     Some(KeyEvent {
         code,
-        modifiers: Modifiers {
-            shift: event.shift,
-            ctrl: event.ctrl,
-            alt: event.alt,
-            super_key: event.super_key,
-        },
+        modifiers: modifiers_from_event(event),
     })
 }
 
@@ -512,8 +526,7 @@ pub extern "C" fn nayuta_session_reset(
 
 /// Switches the session's input mode (`Request::SetInputMode`).
 ///
-/// The frontend owns the authoritative mode (on Windows the TSF open/close compartment); calling
-/// this keeps the daemon in step so it stops composing keys in direct input.
+/// Also updates the daemon-wide shared input mode so other input fields and applications inherit it.
 #[no_mangle]
 pub extern "C" fn nayuta_session_set_input_mode(
     client: *mut NayutaClient,
@@ -522,6 +535,52 @@ pub extern "C" fn nayuta_session_set_input_mode(
 ) -> *mut NayutaUiUpdate {
     update_from(client, |client| {
         client.set_input_mode(session_id, proto_input_mode(mode))
+    })
+}
+
+/// Fetches the daemon-wide input mode into `out_mode`; returns `false` when unreachable.
+#[no_mangle]
+pub extern "C" fn nayuta_client_get_input_mode(
+    client: *mut NayutaClient,
+    out_mode: *mut NayutaInputMode,
+) -> bool {
+    catch(false, || {
+        if out_mode.is_null() {
+            return false;
+        }
+        let Some(client) = (unsafe { handle(client) }) else {
+            return false;
+        };
+        match lock(client).get_input_mode() {
+            Ok(mode) => {
+                unsafe { *out_mode = input_mode(mode) };
+                true
+            }
+            Err(error) => {
+                tracing_error(&error.to_string());
+                false
+            }
+        }
+    })
+}
+
+/// Updates the daemon-wide input mode without requiring an active session.
+#[no_mangle]
+pub extern "C" fn nayuta_client_set_input_mode(
+    client: *mut NayutaClient,
+    mode: NayutaInputMode,
+) -> bool {
+    catch(false, || {
+        let Some(client) = (unsafe { handle(client) }) else {
+            return false;
+        };
+        match lock(client).set_global_input_mode(proto_input_mode(mode)) {
+            Ok(()) => true,
+            Err(error) => {
+                tracing_error(&error.to_string());
+                false
+            }
+        }
     })
 }
 
@@ -630,14 +689,22 @@ pub extern "C" fn nayuta_keymap_resolve(
             return NayutaModeAction::NayutaModeNone;
         }
         let (keymap, event) = (unsafe { &*keymap }, unsafe { &*event });
-        let Some(key) = key_event(event) else {
-            return NayutaModeAction::NayutaModeNone;
-        };
-        let Some(name) = KeyName::from_key_code(&key.code) else {
-            return NayutaModeAction::NayutaModeNone;
+        let modifiers = modifiers_from_event(event);
+        let name = if event.code == NayutaKeyCode::NayutaKeyKana {
+            // macOS JIS かな: the only way to reach `KeyName::Kana` (`ToHiragana`, i.e. Japanese
+            // input on without toggling) from a C frontend.
+            KeyName::Kana
+        } else {
+            let Some(key) = key_event(event) else {
+                return NayutaModeAction::NayutaModeNone;
+            };
+            let Some(name) = KeyName::from_key_code(&key.code) else {
+                return NayutaModeAction::NayutaModeNone;
+            };
+            name
         };
         let ctx = Ctx { open, composing };
-        match keymap.keymap.resolve(name, key.modifiers, ctx) {
+        match keymap.keymap.resolve(name, modifiers, ctx) {
             Resolution::Pass => NayutaModeAction::NayutaModeNone,
             Resolution::Consume(Action::ToggleOpen) => NayutaModeAction::NayutaModeToggle,
             Resolution::Consume(Action::ToAlphanumeric) => {
