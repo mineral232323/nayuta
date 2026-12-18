@@ -557,7 +557,24 @@ internal class FakeRustBridge(
 
     private fun backspace(session: FakeSession): String = when (session.state) {
         "Idle" -> PASSTHROUGH
-        "LiveConverted", "SegmentConverting" -> {
+        "LiveConverted" -> {
+            // ライブ変換中の ⌫ は変換の取り消しではなく 1 文字削除（Rust と同じ）
+            session.clearSegments()
+            session.state = "Composing"
+            session.cursor = session.reading.length
+            if (session.reading.isNotEmpty()) {
+                session.reading.deleteCharAt(session.cursor - 1)
+                session.cursor--
+            }
+            if (session.reading.isEmpty()) {
+                session.reset()
+                emptyUi(true)
+            } else {
+                composingUi(session)
+            }
+        }
+
+        "SegmentConverting" -> {
             // 文節モードを抜けて読みの編集に戻る（文字は消さない）
             session.clearSegments()
             session.state = "Composing"

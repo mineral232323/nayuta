@@ -1153,7 +1153,7 @@ impl Session {
         key: &KeyEvent,
         surrounding_context: Option<&str>,
         converter: &dyn Converter,
-        _engine_status: EngineStatus,
+        engine_status: EngineStatus,
     ) -> UiUpdate {
         if key.modifiers.has_command() {
             return self.current_ui(false);
@@ -1215,7 +1215,13 @@ impl Session {
                 self.focus_initial_segment(true);
                 self.current_ui(true)
             }
-            KeyCode::Escape | KeyCode::Backspace | KeyCode::Muhenkan => {
+            // ライブ変換中の ⌫ は「変換の取り消し」ではなく 1 文字削除。読みを保ったまま
+            // `Composing` へ戻して、かな入力と同じ削除処理へ流す（削除後にタイマーも張り直す）。
+            KeyCode::Backspace => {
+                self.return_to_composing();
+                self.key_composing(key, surrounding_context, converter, engine_status)
+            }
+            KeyCode::Escape | KeyCode::Muhenkan => {
                 self.state = SessionState::Composing;
                 self.segments.clear();
                 self.selected.clear();

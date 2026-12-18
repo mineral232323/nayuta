@@ -1634,6 +1634,30 @@ fn insert_kana_keeps_composing_through_a_live_conversion() {
 }
 
 #[test]
+fn escape_in_a_live_conversion_only_cancels_without_deleting() {
+    let converter = MockConverter::with_segments(
+        "きょう",
+        vec![(3, vec!["今日".to_string()], false)],
+    );
+    let mut session = session();
+    type_text(&mut session, "kyou", &converter, READY);
+    session.trigger_live_convert(Some(""), None, &converter, READY);
+    assert_eq!(session.state(), SessionState::LiveConverted);
+
+    let update = send(
+        &mut session,
+        KeyEvent::plain(KeyCode::Escape),
+        &converter,
+        READY,
+    );
+    assert_eq!(update.commit_text, None);
+    assert_eq!(session.state(), SessionState::Composing);
+    assert_eq!(session.reading(), "きょう");
+    // 明示的な取り消しのあとはライブ変換を仕掛け直さない（Enter で読みのまま確定できる）。
+    assert_eq!(update.live_convert_after_ms, None);
+}
+
+#[test]
 fn insert_kana_commits_an_active_segment_conversion_first() {
     let converter = MockConverter::with_segments(
         "きょう",
@@ -1973,7 +1997,7 @@ fn backspace_action_edits_the_reading_and_defers_when_idle() {
 }
 
 #[test]
-fn backspace_action_releases_a_conversion_without_committing() {
+fn backspace_action_deletes_one_char_in_a_live_conversion_without_committing() {
     let converter = MockConverter::with_segments(
         "きょう",
         vec![(3, vec!["今日".to_string()], false)],
@@ -1983,9 +2007,17 @@ fn backspace_action_releases_a_conversion_without_committing() {
     session.trigger_live_convert(Some(""), None, &converter, READY);
     assert_eq!(session.state(), SessionState::LiveConverted);
 
+    // ライブ変換中の ⌫ は「変換の取り消し」ではなく 1 文字削除。確定もしない。
     let update = send_action(&mut session, InputAction::Backspace, &converter);
     assert_eq!(session.state(), SessionState::Composing);
+    assert_eq!(session.reading(), "きょ");
+    assert_eq!(span_texts(&update), vec!["きょ"]);
+    assert_eq!(update.commit_text, None);
+
+    // 打ち直すと読みに続く（消した文字が戻ったり、変換結果が確定したりしない）。
+    let update = send_action(&mut session, InputAction::InsertKana("う".to_string()), &converter);
     assert_eq!(session.reading(), "きょう");
+    assert_eq!(span_texts(&update), vec!["きょう"]);
     assert_eq!(update.commit_text, None);
 }
 
