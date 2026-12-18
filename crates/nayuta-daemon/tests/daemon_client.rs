@@ -510,6 +510,66 @@ fn config_persists_to_toml_and_updates_active_sessions_live() {
 }
 
 #[test]
+fn global_input_mode_persists_across_sessions() {
+    let fixture = fixture("global-mode");
+    let handle = start(&fixture);
+    let mut client = client(&fixture);
+
+    assert_eq!(
+        client.get_input_mode().unwrap(),
+        nayuta_proto::InputMode::Hiragana
+    );
+
+    // First session switches to direct input: newly created and existing sessions follow.
+    let session1 = client.create_session().unwrap();
+    let session_existing = client.create_session().unwrap();
+    let update = client
+        .set_input_mode(session1, nayuta_proto::InputMode::Alphanumeric)
+        .unwrap();
+    assert_eq!(update.mode, Some(nayuta_proto::InputMode::Alphanumeric));
+    assert_eq!(
+        client.get_input_mode().unwrap(),
+        nayuta_proto::InputMode::Alphanumeric
+    );
+
+    let session2 = client.create_session().unwrap();
+    let pass_new = client
+        .process_key(session2, &KeyEvent::ch('a'), None, None)
+        .unwrap();
+    assert!(!pass_new.handled);
+    assert!(pass_new.preedit.is_empty());
+
+    let pass_existing = client
+        .process_key(session_existing, &KeyEvent::ch('a'), None, None)
+        .unwrap();
+    assert!(!pass_existing.handled);
+    assert_eq!(
+        pass_existing.mode,
+        Some(nayuta_proto::InputMode::Alphanumeric)
+    );
+
+    // Switching via SetGlobalInputMode without a session also carries over back to Japanese input.
+    client
+        .set_global_input_mode(nayuta_proto::InputMode::Hiragana)
+        .unwrap();
+    assert_eq!(
+        client.get_input_mode().unwrap(),
+        nayuta_proto::InputMode::Hiragana
+    );
+    let compose = client
+        .process_key(session2, &KeyEvent::ch('a'), None, None)
+        .unwrap();
+    assert!(compose.handled);
+    assert_eq!(compose.preedit[0].text, "あ");
+
+    client.destroy_session(session1).unwrap();
+    client.destroy_session(session2).unwrap();
+    client.destroy_session(session_existing).unwrap();
+    handle.shutdown();
+    handle.join();
+}
+
+#[test]
 fn keymap_survives_a_set_config_round_trip_and_drops_reserved_chords() {
     // P2: the TSF frontend never reads `config.toml` (an AppContainer host cannot see it) and
     // fetches `Keymap` from this daemon instead, so the daemon's sanitisation is what the user

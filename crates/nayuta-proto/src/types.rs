@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::NayutaConfig;
 
 /// Version of the wire protocol. Sent in [`Request::Hello`].
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// Largest accepted `postcard` payload, in bytes. Larger frames are rejected and the connection
 /// dropped.
@@ -108,9 +108,9 @@ pub type SessionId = u64;
 
 /// Whether a session composes Japanese or leaves the keys to the application.
 ///
-/// The frontend owns the authoritative flag (on Windows that is the TSF
-/// `GUID_COMPARTMENT_KEYBOARD_OPENCLOSE` compartment, which the OS also shows in its language
-/// indicator); the daemon only needs to know whether to consume keys.
+/// The daemon tracks the active global [`InputMode`] across sessions so switching input fields
+/// or applications preserves Japanese/direct input; Windows TSF mirrors it with its
+/// `GUID_COMPARTMENT_KEYBOARD_OPENCLOSE` compartment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InputMode {
@@ -213,6 +213,12 @@ pub enum Request {
     EnglishWordsGet,
     EnglishWordsSet {
         content: String,
+    },
+    /// Returns the daemon-wide input mode shared across input fields and applications.
+    GetInputMode,
+    /// Updates the daemon-wide input mode without requiring an active session.
+    SetGlobalInputMode {
+        mode: InputMode,
     },
 }
 
@@ -411,4 +417,5 @@ pub enum Response {
     },
     Config(NayutaConfig),
     EnglishWords(String),
+    InputMode(InputMode),
 }

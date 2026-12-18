@@ -405,6 +405,7 @@ public:
     instance_->inputContextManager().registerProperty("nayuta-state",
                                                       &factory_);
     refreshKeymap();
+    refreshInputMode();
   }
 
   ~NayutaEngine() override { disarmLiveTimer(); }
@@ -424,6 +425,10 @@ public:
 private:
   /// (Re)loads the mode-key map from the daemon; keeps the current one when it is unreachable.
   void refreshKeymap();
+  /// Reads the daemon-wide input mode into `open_`; keeps the current value when unreachable.
+  void refreshInputMode();
+  /// Aligns `state->open` (and any existing daemon session) with `open_`.
+  void syncContextMode(fcitx::InputContext *inputContext, NayutaState *state);
   /// what `key` means as a mode key for `state`, resolved by the shared keymap in nayuta-proto.
   NayutaModeAction resolveModeKey(const NayutaKeyEvent &key, const NayutaState &state) const;
   /// Switches the input mode (commit-then-switch, like MS-IME) and repaints.
@@ -445,6 +450,8 @@ private:
   /// shares one snapshot; `nullptr` means "daemon unreachable, use the defaults baked into the
   /// daemon-side keymap" -- a mode key simply does nothing until the next successful fetch.
   KeymapPtr keymap_{nullptr, &nayuta_keymap_free};
+  /// Addon-wide Japanese/direct input mode synced with `nayuta-daemon` across input contexts.
+  bool open_ = true;
   std::unique_ptr<fcitx::EventSourceTime> liveTimer_;
   fcitx::ICUUID liveUuid_{};
   std::uint64_t liveGeneration_ = 0;
@@ -506,6 +513,43 @@ void NayutaEngine::refreshKeymap() {
   }
 }
 
+void NayutaEngine::refreshInputMode() {
+  NayutaClient *client = Connection::instance().client();
+  if (client == nullptr) {
+    return;
+  }
+  NayutaInputMode mode = NAYUTA_INPUT_HIRAGANA;
+  if (nayuta_client_get_input_mode(client, &mode)) {
+    open_ = (mode != NAYUTA_INPUT_ALPHANUMERIC);
+  }
+}
+
+void NayutaEngine::syncContextMode(fcitx::InputContext *inputContext,
+                                   NayutaState *state) {
+  if (state == nullptr || state->open == open_) {
+    return;
+  }
+  state->open = open_;
+  if (state->session == 0) {
+    return;
+  }
+  NayutaClient *client = Connection::instance().client();
+  if (client == nullptr) {
+    return;
+  }
+  UiUpdatePtr update = wrapUpdate(nayuta_session_set_input_mode(
+      client, state->session,
+      open_ ? NAYUTA_INPUT_HIRAGANA : NAYUTA_INPUT_ALPHANUMERIC));
+  if (!update || !update->ok) {
+    Connection::instance().invalidate();
+    resetSession(state);
+    return;
+  }
+  if (inputContext != nullptr) {
+    render(inputContext, update.get());
+  }
+}
+
 NayutaModeAction NayutaEngine::resolveModeKey(const NayutaKeyEvent &key,
                                               const NayutaState &state) const {
   if (keymap_ == nullptr) {
@@ -526,15 +570,19 @@ void NayutaEngine::applyModeAction(fcitx::InputContext *inputContext,
                           ? !state->open
                           : action == NAYUTA_MODE_HIRAGANA;
   if (target == state->open) {
+    open_ = target;
     return;
   }
+  open_ = target;
   state->open = target;
 
   NayutaClient *client = Connection::instance().client();
-  if (state->session == 0) {
+  if (client == nullptr) {
     return;
   }
-  if (client == nullptr) {
+  if (state->session == 0) {
+    nayuta_client_set_input_mode(
+        client, target ? NAYUTA_INPUT_HIRAGANA : NAYUTA_INPUT_ALPHANUMERIC);
     return;
   }
   // The daemon commits a pending composition and stops composing in direct input, so the mode on
@@ -573,6 +621,7 @@ void NayutaEngine::keyEvent(const fcitx::InputMethodEntry & /*entry*/,
   if (state == nullptr) {
     return;
   }
+  syncContextMode(inputContext, state);
   // Mode keys are resolved against the shared keymap before anything else: `Ctrl+Space` must be
   // claimable even though the daemon would ignore a ctrl-modified key as typing.
   const NayutaModeAction mode = resolveModeKey(key, *state);
@@ -656,8 +705,11 @@ void NayutaEngine::render(fcitx::InputContext *inputContext,
   if (state == nullptr) {
     return;
   }
+  syncContextMode(inputContext, state);
   if (update->has_mode) {
-    state->open = update->mode != NAYUTA_INPUT_ALPHANUMERIC;
+    const bool modeOpen = update->mode != NAYUTA_INPUT_ALPHANUMERIC;
+    state->open = modeOpen;
+    open_ = modeOpen;
   }
   fcitx::InputPanel &panel = inputContext->inputPanel();
 
@@ -763,6 +815,7 @@ void NayutaEngine::clearUi(fcitx::InputContext *inputContext) {
   if (state == nullptr) {
     return;
   }
+  syncContextMode(inputContext, state);
   fcitx::InputPanel &panel = inputContext->inputPanel();
   if (state->preeditVisible) {
     panel.setPreedit(fcitx::Text());
@@ -850,7 +903,9 @@ void NayutaEngine::activate(const fcitx::InputMethodEntry & /*entry*/,
   // activate costs one `GetConfig` round trip per focus change, which is where bindings are most
   // likely to have just changed.
   refreshKeymap();
+  refreshInputMode();
   if (fcitx::InputContext *inputContext = event.inputContext()) {
+    syncContextMode(inputContext, stateFor(inputContext));
     clearUi(inputContext);
   }
 }

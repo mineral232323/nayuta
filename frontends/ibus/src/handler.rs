@@ -4,6 +4,9 @@
 //! request against the daemon, and renders the returned `UiUpdate` as [`EngineEvent`]s. It owns no
 //! D-Bus object and no async runtime, so it is exercised directly by the unit tests.
 
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
+
 use nayuta_proto::keymap::{Action, Ctx, KeyName, Keymap, Resolution};
 use nayuta_proto::{InputMode, KeyCode, KeyEvent, SessionId, UiUpdate};
 
@@ -11,6 +14,47 @@ use crate::backend::Backend;
 use crate::events::{EngineEvent, EventSink};
 use crate::keysym;
 use crate::types::{char_len, IBusLookupTable, IBusText};
+
+/// Process-wide fallback for the current [`InputMode`], shared across IBus engine objects.
+#[derive(Debug, Clone)]
+pub struct SharedInputMode(Arc<AtomicU8>);
+
+impl Default for SharedInputMode {
+    fn default() -> Self {
+        SharedInputMode::new(InputMode::Hiragana)
+    }
+}
+
+impl SharedInputMode {
+    /// Creates a shared mode initialized to `mode`.
+    pub fn new(mode: InputMode) -> Self {
+        SharedInputMode(Arc::new(AtomicU8::new(Self::encode(mode))))
+    }
+
+    fn encode(mode: InputMode) -> u8 {
+        match mode {
+            InputMode::Hiragana => 0,
+            InputMode::Alphanumeric => 1,
+        }
+    }
+
+    fn decode(code: u8) -> InputMode {
+        match code {
+            1 => InputMode::Alphanumeric,
+            _ => InputMode::Hiragana,
+        }
+    }
+
+    /// Reads the shared mode.
+    pub fn get(&self) -> InputMode {
+        Self::decode(self.0.load(Ordering::Acquire))
+    }
+
+    /// Updates the shared mode.
+    pub fn set(&self, mode: InputMode) {
+        self.0.store(Self::encode(mode), Ordering::Release);
+    }
+}
 
 /// How many characters of confirmed text before the cursor are sent as surrounding context.
 pub const MAX_SURROUNDING_CHARS: usize = 64;
@@ -42,11 +86,18 @@ pub struct EngineHandler<B: Backend, S: EventSink> {
     enabled: bool,
     keymap: Keymap,
     mode: InputMode,
+    shared_mode: SharedInputMode,
 }
 
 impl<B: Backend, S: EventSink> EngineHandler<B, S> {
     /// Handler sending to `sink` and asking `backend` for conversions.
     pub fn new(backend: B, sink: S) -> Self {
+        Self::with_shared_mode(backend, sink, SharedInputMode::default())
+    }
+
+    /// Handler sharing `shared_mode` with sibling engine instances in the same IBus process.
+    pub fn with_shared_mode(backend: B, sink: S, shared_mode: SharedInputMode) -> Self {
+        let initial_mode = shared_mode.get();
         EngineHandler {
             backend,
             sink,
@@ -60,7 +111,8 @@ impl<B: Backend, S: EventSink> EngineHandler<B, S> {
             aux_visible: false,
             enabled: true,
             keymap: Keymap::default(),
-            mode: InputMode::Hiragana,
+            mode: initial_mode,
+            shared_mode,
         }
     }
 
@@ -146,6 +198,11 @@ impl<B: Backend, S: EventSink> EngineHandler<B, S> {
         }
         let session = self.backend.create_session()?;
         self.session = Some(session);
+        if self.mode == InputMode::Alphanumeric {
+            if let Some(update) = self.backend.set_input_mode(session, InputMode::Alphanumeric) {
+                self.apply(update);
+            }
+        }
         Some(session)
     }
 
@@ -176,6 +233,10 @@ impl<B: Backend, S: EventSink> EngineHandler<B, S> {
     pub fn process_key(&mut self, key: &KeyEvent) -> bool {
         if !self.enabled {
             return false;
+        }
+        let shared = self.shared_mode.get();
+        if self.mode != shared {
+            self.sync_mode(shared);
         }
         // Mode keys are resolved before the `has_command` guard: a user who binds `Ctrl+Space`
         // must get it even though every other Ctrl combination belongs to the application.
@@ -225,16 +286,39 @@ impl<B: Backend, S: EventSink> EngineHandler<B, S> {
             Action::ToAlphanumeric => InputMode::Alphanumeric,
             Action::ToHiragana | Action::ToHiraganaOnly => InputMode::Hiragana,
         };
+        self.shared_mode.set(target);
         let Some(session) = self.ensure_session() else {
+            self.mode = target;
+            let _ = self.backend.set_global_input_mode(target);
             return false;
         };
         let Some(update) = self.backend.set_input_mode(session, target) else {
             self.fail();
             return false;
         };
-        self.mode = update.mode.unwrap_or(target);
+        let effective = update.mode.unwrap_or(target);
+        self.mode = effective;
+        self.shared_mode.set(effective);
         self.apply(update);
         true
+    }
+
+    /// Aligns this handler (and its active daemon session, if any) with `target`.
+    fn sync_mode(&mut self, target: InputMode) {
+        self.shared_mode.set(target);
+        if self.mode == target {
+            return;
+        }
+        self.mode = target;
+        if let Some(session) = self.session {
+            match self.backend.set_input_mode(session, target) {
+                Some(update) => self.apply(update),
+                None => {
+                    self.fail();
+                    self.clear_ui();
+                }
+            }
+        }
     }
 
     /// Fires the live-conversion timer `generation`.
@@ -310,6 +394,11 @@ impl<B: Backend, S: EventSink> EngineHandler<B, S> {
         // The window the user just switched to is also the natural moment to pick up a keymap the
         // settings app changed; doing it here keeps every key press free of extra IPC.
         self.reload_keymap();
+        let target = self
+            .backend
+            .input_mode()
+            .unwrap_or_else(|| self.shared_mode.get());
+        self.sync_mode(target);
     }
 
     /// Handles `FocusOut`.
@@ -363,6 +452,10 @@ impl<B: Backend, S: EventSink> EngineHandler<B, S> {
 
     /// Turns a `UiUpdate` into the events IBus needs.
     fn apply(&mut self, update: UiUpdate) {
+        if let Some(mode) = update.mode {
+            self.mode = mode;
+            self.shared_mode.set(mode);
+        }
         // Any new update invalidates a timer armed by an earlier one.
         self.live_generation += 1;
         self.live_armed = update.live_convert_after_ms;
@@ -457,6 +550,8 @@ mod tests {
     struct MockBackend {
         keys: Vec<KeyEvent>,
         modes: Vec<InputMode>,
+        global_modes: Vec<InputMode>,
+        daemon_mode: Option<InputMode>,
         keymap: Option<Keymap>,
         updates: VecDeque<Option<UiUpdate>>,
         live_updates: VecDeque<Option<UiUpdate>>,
@@ -552,6 +647,16 @@ mod tests {
 
         fn keymap(&mut self) -> Option<Keymap> {
             self.keymap.clone()
+        }
+
+        fn input_mode(&mut self) -> Option<InputMode> {
+            self.daemon_mode
+        }
+
+        fn set_global_input_mode(&mut self, mode: InputMode) -> bool {
+            self.global_modes.push(mode);
+            self.daemon_mode = Some(mode);
+            true
         }
     }
 
@@ -869,6 +974,43 @@ mod tests {
         assert_eq!(
             handler.backend.surrounding[0].as_deref(),
             Some("今日は")
+        );
+    }
+
+    #[test]
+    fn input_mode_carries_over_across_focus_changes() {
+        let shared = SharedInputMode::default();
+        let mut first = EngineHandler::with_shared_mode(
+            MockBackend::default(),
+            RecordingSink::new(),
+            shared.clone(),
+        );
+        let mut second_backend = MockBackend::with_updates([UiUpdate::passthrough().handled(true)]);
+        second_backend.daemon_mode = Some(InputMode::Alphanumeric);
+        let mut second = EngineHandler::with_shared_mode(
+            second_backend,
+            RecordingSink::new(),
+            shared.clone(),
+        );
+
+        // First input field toggles to direct input.
+        assert!(first.process_key(&KeyEvent::plain(KeyCode::Eisu)));
+        assert_eq!(first.input_mode(), InputMode::Alphanumeric);
+
+        // Moving focus to a second input field adopts Alphanumeric via daemon / shared state.
+        second.focus_in();
+        assert_eq!(second.input_mode(), InputMode::Alphanumeric);
+
+        // Switching back to Japanese in the second field carries back to the first on focus_in.
+        assert!(second.process_key(&KeyEvent::plain(KeyCode::HiraganaKatakana)));
+        assert_eq!(second.input_mode(), InputMode::Hiragana);
+
+        first.backend.daemon_mode = Some(InputMode::Hiragana);
+        first.focus_in();
+        assert_eq!(first.input_mode(), InputMode::Hiragana);
+        assert_eq!(
+            first.backend.modes,
+            vec![InputMode::Alphanumeric, InputMode::Hiragana]
         );
     }
 }

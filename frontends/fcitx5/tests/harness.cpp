@@ -441,6 +441,52 @@ int main(int argc, char *argv[]) {
         "actual=" + quote(harness.clientPreedit()));
   harness.sendKey(FcitxKey_Escape);
 
+  // --- 9. Input mode carries over across different InputContexts -----------
+  Harness harness2(instance);
+  harness2.testfrontend = testfrontend;
+  harness2.uuid = testfrontend->call<fcitx::ITestFrontend::createInputContext>(
+      std::string("nayuta-fcitx5-e2e-second"));
+  harness2.ic = instance.inputContextManager().findByUUID(harness2.uuid);
+  check(harness2.ic != nullptr, "second_input_context_created");
+  if (harness2.ic != nullptr) {
+    harness2.ic->setCapabilityFlags(fcitx::CapabilityFlag::Preedit);
+    harness2.commitWatcher = instance.watchEvent(
+        fcitx::EventType::InputContextCommitString,
+        fcitx::EventWatcherPhase::PreInputMethod,
+        [&harness2](fcitx::Event &event) {
+          auto &commitEvent = static_cast<fcitx::CommitStringEvent &>(event);
+          if (commitEvent.inputContext() == harness2.ic) {
+            harness2.lastCommit = commitEvent.text();
+            ++harness2.commitCount;
+          }
+        });
+    instance.setCurrentInputMethod(harness2.ic, "nayuta", false);
+
+    // Switch IC1 to direct input, then focus IC2 and type: must stay direct.
+    harness.ic->focusIn();
+    harness.sendKey(FcitxKey_Eisu_toggle);
+    harness2.ic->focusIn();
+    harness2.clearCommits();
+    harness2.typeAscii("ka");
+    check(harness2.clientPreedit().empty(),
+          "second_ic_inherits_direct_input",
+          "actual=" + quote(harness2.clientPreedit()));
+
+    // Toggle back to Japanese in IC2, then return to IC1: IC1 must compose again.
+    harness2.sendKey(FcitxKey_Hiragana_Katakana);
+    harness.ic->focusIn();
+    harness.sendKey(FcitxKey_a);
+    check(harness.clientPreedit() == "あ",
+          "first_ic_inherits_japanese_mode_back",
+          "actual=" + quote(harness.clientPreedit()));
+    harness.sendKey(FcitxKey_Escape);
+
+    testfrontend->call<fcitx::ITestFrontend::destroyInputContext>(
+        harness2.uuid);
+    harness2.ic = nullptr;
+    harness2.commitWatcher.reset();
+  }
+
   // --- Cleanup ------------------------------------------------------------
   if (harness.ic != nullptr) {
     testfrontend->call<fcitx::ITestFrontend::destroyInputContext>(harness.uuid);

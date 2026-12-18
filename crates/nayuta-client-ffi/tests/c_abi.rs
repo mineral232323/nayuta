@@ -9,8 +9,9 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use nayuta_client_ffi::{
-    nayuta_client_free, nayuta_client_keymap, nayuta_client_new, nayuta_client_status_code,
-    nayuta_keymap_free, nayuta_keymap_resolve, nayuta_session_create, nayuta_session_destroy,
+    nayuta_client_free, nayuta_client_get_input_mode, nayuta_client_keymap, nayuta_client_new,
+    nayuta_client_set_input_mode, nayuta_client_status_code, nayuta_keymap_free,
+    nayuta_keymap_resolve, nayuta_session_create, nayuta_session_destroy,
     nayuta_session_focus_out, nayuta_session_process_key, nayuta_session_reset,
     nayuta_session_select_candidate, nayuta_session_set_input_mode,
     nayuta_session_trigger_live_convert, nayuta_ui_update_free, NayutaClient, NayutaInputMode,
@@ -546,6 +547,30 @@ fn keymap_and_input_mode_reach_a_cpp_frontend() {
         ptr::null(),
     ));
     assert!(update.handled, "Japanese input composes again");
+
+    // Global input mode helpers carry over direct input to newly created sessions.
+    assert!(nayuta_client_set_input_mode(
+        client,
+        NayutaInputMode::NayutaInputAlphanumeric
+    ));
+    let mut mode = NayutaInputMode::NayutaInputHiragana;
+    assert!(nayuta_client_get_input_mode(client, &mut mode));
+    assert_eq!(mode, NayutaInputMode::NayutaInputAlphanumeric);
+
+    let session2 = nayuta_session_create(client);
+    assert_ne!(session2, 0);
+    update = take_update(nayuta_session_process_key(
+        client,
+        session2,
+        char_key('k'),
+        ptr::null(),
+        ptr::null(),
+    ));
+    assert!(
+        !update.handled,
+        "a new session inherits global direct input mode"
+    );
+    nayuta_session_destroy(client, session2);
 
     nayuta_session_destroy(client, session);
     nayuta_client_free(client);

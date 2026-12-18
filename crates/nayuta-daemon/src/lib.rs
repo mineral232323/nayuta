@@ -28,7 +28,7 @@ use nayuta_engine::{Converter, EngineConfig, NayutaEngine};
 use nayuta_proto::endpoint_parent_dir;
 use nayuta_proto::{
     default_config_path, default_endpoint, read_frame, to_name, write_frame, EngineStatus,
-    NayutaConfig, Request, Response, SessionId, PROTOCOL_VERSION,
+    InputMode, NayutaConfig, Request, Response, SessionId, PROTOCOL_VERSION,
 };
 use nayuta_session::{
     auto_english_from_env, live_delay_from_env, AutoEnglishMode, NullConverter, Session,
@@ -151,6 +151,20 @@ fn status_from_code(code: u8) -> EngineStatus {
     }
 }
 
+fn input_mode_code(mode: InputMode) -> u8 {
+    match mode {
+        InputMode::Hiragana => 0,
+        InputMode::Alphanumeric => 1,
+    }
+}
+
+fn input_mode_from_code(code: u8) -> InputMode {
+    match code {
+        1 => InputMode::Alphanumeric,
+        _ => InputMode::Hiragana,
+    }
+}
+
 /// State shared by the accept loop and every connection thread.
 #[derive(Debug)]
 struct Shared {
@@ -161,6 +175,8 @@ struct Shared {
     shutdown: AtomicBool,
     user_config: RwLock<NayutaConfig>,
     config_path: PathBuf,
+    /// 全フロントエンド・入力欄をまたいで共有する現在の入力モード（かな／英数）。
+    global_input_mode: AtomicU8,
 }
 
 impl Shared {
@@ -173,7 +189,17 @@ impl Shared {
             shutdown: AtomicBool::new(false),
             user_config: RwLock::new(user_config),
             config_path,
+            global_input_mode: AtomicU8::new(input_mode_code(InputMode::Hiragana)),
         }
+    }
+
+    fn global_input_mode(&self) -> InputMode {
+        input_mode_from_code(self.global_input_mode.load(Ordering::SeqCst))
+    }
+
+    fn set_global_input_mode(&self, mode: InputMode) {
+        self.global_input_mode
+            .store(input_mode_code(mode), Ordering::SeqCst);
     }
 
     fn current_config(&self) -> NayutaConfig {
@@ -301,7 +327,11 @@ impl Shared {
             Request::CreateSession => {
                 let session_id = self.next_session.fetch_add(1, Ordering::SeqCst);
                 let cfg = self.current_config();
-                let session = Session::from_config(&cfg);
+                let mut session = Session::from_config(&cfg);
+                let mode = self.global_input_mode();
+                if mode != InputMode::Hiragana {
+                    let _ = session.set_input_mode(mode);
+                }
                 self.sessions
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -325,16 +355,24 @@ impl Shared {
                     return (unknown_session(*session_id), false);
                 };
                 let status = self.engine_status();
+                let global_mode = self.global_input_mode();
                 let mut session = session
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let update = session.process_key(
+                let mode_synced = session.input_mode() != global_mode;
+                if mode_synced {
+                    let _ = session.set_input_mode(global_mode);
+                }
+                let mut update = session.process_key(
                     key,
                     surrounding_context.as_deref(),
                     surrounding_context_after.as_deref(),
                     converter,
                     status,
                 );
+                if mode_synced && update.mode.is_none() {
+                    update = update.mode(global_mode);
+                }
                 (Response::Ui(update), false)
             }
             Request::TriggerLiveConvert {
@@ -401,12 +439,18 @@ impl Shared {
                 let Some(session) = self.session(*session_id) else {
                     return (unknown_session(*session_id), false);
                 };
+                self.set_global_input_mode(*mode);
                 // Commits a pending composition, like a mode key in MS-IME.
                 let update = session
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .set_input_mode(*mode);
                 (Response::Ui(update), false)
+            }
+            Request::GetInputMode => (Response::InputMode(self.global_input_mode()), false),
+            Request::SetGlobalInputMode { mode } => {
+                self.set_global_input_mode(*mode);
+                (Response::Ok, false)
             }
             Request::UserDictAdd { reading, surface } => {
                 let Some(engine) = engine.as_deref() else {

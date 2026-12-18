@@ -419,6 +419,22 @@ impl NayutaClient {
         self.session_ui(&Request::SetInputMode { session_id, mode })
     }
 
+    /// `GetInputMode`: reads the daemon-wide input mode shared across sessions.
+    pub fn get_input_mode(&mut self) -> Result<InputMode, ClientError> {
+        match self.send(&Request::GetInputMode)? {
+            Response::InputMode(mode) => Ok(mode),
+            Response::Error { message } => Err(ClientError::Remote(message)),
+            _ => Err(ClientError::Unexpected {
+                expected: "InputMode",
+            }),
+        }
+    }
+
+    /// `SetGlobalInputMode`: updates the daemon-wide input mode without requiring a session.
+    pub fn set_global_input_mode(&mut self, mode: InputMode) -> Result<(), ClientError> {
+        expect_ok(self.send(&Request::SetGlobalInputMode { mode })?)
+    }
+
     /// `UserDictAdd`; returns whether the entry was new.
     pub fn user_dict_add(
         &mut self,

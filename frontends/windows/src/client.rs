@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use nayuta_client::{ClientConfig, NayutaClient};
-use nayuta_proto::{KeyEvent, SessionId, UiUpdate};
+use nayuta_proto::{InputMode, KeyEvent, SessionId, UiUpdate};
 
 /// Cooldown between connection attempts after a transport failure, so a missing daemon does not
 /// add a connection attempt (and its timeout) to every key press.
@@ -35,6 +35,7 @@ pub struct TsfClient {
     config: ClientConfig,
     client: Option<NayutaClient>,
     session: Option<SessionId>,
+    session_mode: Option<InputMode>,
     last_attempt: Option<Instant>,
     attempts: u32,
 }
@@ -51,6 +52,7 @@ impl TsfClient {
             },
             client: None,
             session: None,
+            session_mode: None,
             last_attempt: None,
             attempts: 0,
         }
@@ -124,6 +126,7 @@ impl TsfClient {
     fn drop_client(&mut self) {
         self.client = None;
         self.session = None;
+        self.session_mode = None;
         self.last_attempt = Some(Instant::now());
     }
 
@@ -187,6 +190,9 @@ impl TsfClient {
         let update = self.with_client(|client| {
             client.process_key(session, key, surrounding_context, surrounding_context_after)
         });
+        if let Some(mode) = update.as_ref().and_then(|u| u.mode) {
+            self.session_mode = Some(mode);
+        }
         match &update {
             Some(update) => tracing::trace!(
                 session,
@@ -240,8 +246,40 @@ impl TsfClient {
         self.with_client(|client| client.reset(session))
     }
 
+    /// Reads the daemon-wide input mode without opening a new connection on the UI thread.
+    pub fn get_input_mode_if_connected(&mut self) -> Option<InputMode> {
+        self.client.as_ref()?;
+        self.with_client(|client| client.get_input_mode())
+    }
+
+    /// Updates the current session (if any) and the daemon-wide global input mode.
+    pub fn set_mode(&mut self, mode: InputMode) -> Option<UiUpdate> {
+        if let Some(session) = self.session {
+            let update = self.with_client(|client| client.set_input_mode(session, mode))?;
+            self.session_mode = Some(mode);
+            Some(update)
+        } else {
+            let _ = self.with_client(|client| client.set_global_input_mode(mode));
+            None
+        }
+    }
+
+    /// Ensures an existing session whose tracked mode diverged from `mode` is resynced.
+    pub fn sync_session_mode(&mut self, mode: InputMode) {
+        if let Some(session) = self.session {
+            if self.session_mode.is_some_and(|known| known != mode)
+                && self
+                    .with_client(|client| client.set_input_mode(session, mode))
+                    .is_some()
+            {
+                self.session_mode = Some(mode);
+            }
+        }
+    }
+
     /// Destroys the daemon-side session, keeping the connection for the next composition.
     pub fn destroy_session(&mut self) {
+        self.session_mode = None;
         let Some(session) = self.session.take() else {
             return;
         };

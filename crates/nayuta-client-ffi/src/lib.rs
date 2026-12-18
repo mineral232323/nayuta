@@ -512,8 +512,7 @@ pub extern "C" fn nayuta_session_reset(
 
 /// Switches the session's input mode (`Request::SetInputMode`).
 ///
-/// The frontend owns the authoritative mode (on Windows the TSF open/close compartment); calling
-/// this keeps the daemon in step so it stops composing keys in direct input.
+/// Also updates the daemon-wide shared input mode so other input fields and applications inherit it.
 #[no_mangle]
 pub extern "C" fn nayuta_session_set_input_mode(
     client: *mut NayutaClient,
@@ -522,6 +521,52 @@ pub extern "C" fn nayuta_session_set_input_mode(
 ) -> *mut NayutaUiUpdate {
     update_from(client, |client| {
         client.set_input_mode(session_id, proto_input_mode(mode))
+    })
+}
+
+/// Fetches the daemon-wide input mode into `out_mode`; returns `false` when unreachable.
+#[no_mangle]
+pub extern "C" fn nayuta_client_get_input_mode(
+    client: *mut NayutaClient,
+    out_mode: *mut NayutaInputMode,
+) -> bool {
+    catch(false, || {
+        if out_mode.is_null() {
+            return false;
+        }
+        let Some(client) = (unsafe { handle(client) }) else {
+            return false;
+        };
+        match lock(client).get_input_mode() {
+            Ok(mode) => {
+                unsafe { *out_mode = input_mode(mode) };
+                true
+            }
+            Err(error) => {
+                tracing_error(&error.to_string());
+                false
+            }
+        }
+    })
+}
+
+/// Updates the daemon-wide input mode without requiring an active session.
+#[no_mangle]
+pub extern "C" fn nayuta_client_set_input_mode(
+    client: *mut NayutaClient,
+    mode: NayutaInputMode,
+) -> bool {
+    catch(false, || {
+        let Some(client) = (unsafe { handle(client) }) else {
+            return false;
+        };
+        match lock(client).set_global_input_mode(proto_input_mode(mode)) {
+            Ok(()) => true,
+            Err(error) => {
+                tracing_error(&error.to_string());
+                false
+            }
+        }
     })
 }
 
