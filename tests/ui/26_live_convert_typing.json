@@ -1,0 +1,24 @@
+{
+  "name": "ライブ変換中に打ち続けても確定しない",
+  "description": "ライブ変換の候補が出ている間に次のかなを打っても、変換結果が確定せずに未確定のまま読みが伸びること（打鍵で勝手に確定していかない）。",
+  "steps": [
+    {"set": {"live_delay_ms": 1000}},
+    {"clear": true},
+    {"clear_editor": true},
+    {"press": "KANA_TOGGLE"},
+    {"expect": {"mode": "KANA"}},
+    {"flick": "は", "direction": "center"},
+    {"flick": "さ", "direction": "left"},
+    {"expect": {"reading": "はし", "state": "COMPOSING"}},
+    {"wait": {"until": {"state": "CONVERTING"}, "timeout_ms": 5000}},
+    {"flick": "わ", "direction": "left"},
+    {"expect": {"state": "COMPOSING", "reading": "はしを", "editor_not_contains": "橋"}},
+    {"press": "CONVERT"},
+    {"expect": {"state": "CONVERTING", "reading": "はしを"}},
+    {"commit": true},
+    {"expect": {"editor_contains": "を"}},
+    {"clear": true},
+    {"clear_editor": true},
+    {"set": {"live_delay_ms": 500}}
+  ]
+}

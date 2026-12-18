@@ -1614,7 +1614,7 @@ fn insert_kana_builds_the_reading_and_arms_the_live_timer() {
 }
 
 #[test]
-fn insert_kana_commits_an_active_conversion_first() {
+fn insert_kana_keeps_composing_through_a_live_conversion() {
     let converter = MockConverter::with_segments(
         "きょう",
         vec![(3, vec!["今日".to_string()], false)],
@@ -1624,12 +1624,32 @@ fn insert_kana_commits_an_active_conversion_first() {
     session.trigger_live_convert(Some(""), None, &converter, READY);
     assert_eq!(session.state(), SessionState::LiveConverted);
 
+    // ライブ変換中に打ったかなは確定させず、読みに続ける（打鍵で確定していかない）。
+    let update = send_action(&mut session, InputAction::InsertKana("は".to_string()), &converter);
+    assert_eq!(update.commit_text, None);
+    assert_eq!(session.state(), SessionState::Composing);
+    assert_eq!(session.reading(), "きょうは");
+    assert_eq!(span_texts(&update), vec!["きょうは"]);
+    assert_eq!(update.live_convert_after_ms, Some(500));
+}
+
+#[test]
+fn insert_kana_commits_an_active_segment_conversion_first() {
+    let converter = MockConverter::with_segments(
+        "きょう",
+        vec![(3, vec!["今日".to_string()], false)],
+    );
+    let mut session = session();
+    type_text(&mut session, "kyou", &converter, READY);
+    send(&mut session, KeyEvent::plain(KeyCode::Space), &converter, READY);
+    assert_eq!(session.state(), SessionState::SegmentConverting);
+
+    // 候補を選んでいる最中の文字入力は、MS-IME と同じく確定してから次を打つ。
     let update = send_action(&mut session, InputAction::InsertKana("は".to_string()), &converter);
     assert_eq!(update.commit_text.as_deref(), Some("今日"));
     assert_eq!(session.state(), SessionState::Composing);
     assert_eq!(session.reading(), "は");
     assert_eq!(span_texts(&update), vec!["は"]);
-    assert_eq!(update.live_convert_after_ms, Some(500));
 }
 
 #[test]
