@@ -179,7 +179,7 @@ fn dup_asset_fds(assets: &mut EngineAssetOverrides) -> Vec<std::os::fd::OwnedFd>
 ///
 /// 返るハンドルは [`destroy_runtime`] で破棄する。 エンジンの読み込み完了は
 /// [`await_engine_ready`] で待てる（待たずに [`status_json`] を叩いてもよい）。
-pub fn create_runtime(mut params: CreateRuntimeParams) -> u64 {
+pub fn create_runtime(params: CreateRuntimeParams) -> u64 {
     #[cfg(target_os = "android")]
     crate::android_log::init_once();
     let intra_threads = params.intra_threads.unwrap_or(DEFAULT_INTRA_THREADS);
@@ -189,10 +189,15 @@ pub fn create_runtime(mut params: CreateRuntimeParams) -> u64 {
         config_path: params.config_path,
         intra_threads: params.intra_threads,
     };
+    // fd の複製は unix だけで行う。Windows まで `mut` を付けると `unused_mut` で落ちる。
     #[cfg(unix)]
-    let owned_fds = dup_asset_fds(&mut params.assets);
+    let mut assets = params.assets;
+    #[cfg(not(unix))]
+    let assets = params.assets;
+    #[cfg(unix)]
+    let owned_fds = dup_asset_fds(&mut assets);
     // 上書きが 1 つも無ければ Desktop と同じファイル読み込みへ戻す。
-    let assets_override = Some(params.assets).filter(|assets| !assets.is_empty());
+    let assets_override = Some(assets).filter(|assets| !assets.is_empty());
     let runtime = Arc::new(NayutaRuntime::new_with_engine_assets(
         runtime_config,
         assets_override,
