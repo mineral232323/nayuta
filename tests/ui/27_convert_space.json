@@ -1,0 +1,21 @@
+{
+  "name": "未確定が無いときの変換キーは空白を入れる",
+  "description": "かな入力で読みが無いときに 変換（スペース）キーを押すと半角スペースが入る。未確定があるときは変換が始まり、スペースは入らない。",
+  "steps": [
+    {"set": {"live_delay_ms": 0}},
+    {"clear": true},
+    {"clear_editor": true},
+    {"press": "KANA_TOGGLE"},
+    {"expect": {"mode": "KANA"}},
+    {"press": "CONVERT"},
+    {"expect": {"state": "IDLE", "editor_text": " "}},
+    {"flick": "か", "direction": "center"},
+    {"expect": {"reading": "か", "state": "COMPOSING"}},
+    {"press": "CONVERT"},
+    {"expect": {"state": "CONVERTING", "reading": "か"}},
+    {"commit": true},
+    {"expect": {"reading": "", "state": "IDLE"}},
+    {"clear": true},
+    {"clear_editor": true}
+  ]
+}

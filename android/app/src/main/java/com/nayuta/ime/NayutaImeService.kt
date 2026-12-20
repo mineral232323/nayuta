@@ -688,7 +688,8 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
             commitDirectSpace()
             return
         }
-        submitSessionAction(InputActions.convert)
+        // 変換する読みが無ければ、空白キーとして半角スペースを入れる（Gboard と同じ）。
+        submitSessionAction(InputActions.convert, onUnhandled = { commitSpaceWhenIdle() })
     }
 
     override fun onSpace() {
@@ -698,7 +699,18 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
             return
         }
         // かな入力中は空白キー = 変換（文節ごとの変換へ入る）。Rust 側が同じ規則で扱う。
-        submitSessionAction(InputActions.convert)
+        submitSessionAction(InputActions.convert, onUnhandled = { commitSpaceWhenIdle() })
+    }
+
+    /**
+     * 変換する読みが無いときの空白入力をアプリへ渡す。
+     *
+     * Rust の `Convert` は `Idle` で `handled=false` を返すので、そのときだけ
+     * 半角スペースをコミットする（未確定があるときは Rust の状態を壊さないため何もしない）。
+     */
+    private fun commitSpaceWhenIdle() {
+        if (lastSnapshot.isComposing) return
+        currentInputConnection?.commitText(" ", 1)
     }
 
     private fun commitDirectSpace() {
@@ -1015,13 +1027,18 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
             if (bar.visibility == View.VISIBLE) dp(48).toFloat() else 0f
     }
 
-    /** 候補バーに今まさに出ている候補があるか（[CandidateView] に問い合わせる代わりの判定）。 */
+    /**
+     * 候補バーに今まさに出ている候補があるか。
+     *
+     * かな入力では [CandidateView] に実際に出ている候補で判定する。Rust はライブ変換の
+     * 候補を `live_ambiguous_candidates` がオフ（または曖昧な文節が無い）ときは返さないのに、
+     * スナップショットの `focusedCandidates` には候補が残るため、スナップショットで判定すると
+     * 中身が空の帯だけが表示されてしまう。
+     */
     private fun candidateBarHasItems(): Boolean = if (directInputMode) {
         englishCandidates.isNotEmpty()
     } else {
-        val snapshot = lastSnapshot
-        (snapshot.isSegmentConverting || snapshot.isLiveConverted) &&
-            snapshot.focusedCandidates.isNotEmpty()
+        candidateView?.hasItems == true
     }
 
     // ------------------------------------------------------------------
