@@ -62,6 +62,9 @@ class CandidateView @JvmOverloads constructor(
         visibility = View.GONE
     }
 
+    /** 候補を 1 つ以上出しているか（[submit] に空を渡すと `false`）。 */
+    val hasItems: Boolean get() = candidateViews.isNotEmpty()
+
     /** 候補を差し替える。[selectedIndex] の候補を選択状態で描く。 */
     fun submit(candidates: List<String>, selectedIndex: Int) {
         lastCandidates = candidates
