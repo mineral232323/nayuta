@@ -26,9 +26,11 @@ data class KeyboardMetrics(
     val numberRowLabelSp: Float,
     /** 機能キー（Shift / Enter / 空白など）のラベルサイズ。 */
     val functionLabelSp: Float,
+    /** 1 文字のアイコン機能キー（`⌫` `✓` `◀` `▶` `⇧` など）のラベルサイズ。 */
+    val iconLabelSp: Float,
     /** キー右上の長押しヒントのラベルサイズ。 */
     val hintLabelSp: Float,
-    /** キー下端に 1dp の立体エッジを描くか（QWERTY のみ true）。 */
+    /** キー下端に 1dp の立体エッジを描くか（かな 12 キー・QWERTY 共通）。 */
     val drawKeyElevationEdge: Boolean,
     /**
      * 従来の「列数ぶんの隙間を引いてから分割する」横幅計算を使うか。
@@ -50,8 +52,9 @@ data class KeyboardMetrics(
             letterLabelSp = 20f,
             numberRowLabelSp = 20f,
             functionLabelSp = 13.5f,
+            iconLabelSp = 19f,
             hintLabelSp = 9.5f,
-            drawKeyElevationEdge = false,
+            drawKeyElevationEdge = true,
             useLegacyColumnGap = true,
         )
 
@@ -65,6 +68,7 @@ data class KeyboardMetrics(
             letterLabelSp = 21f,
             numberRowLabelSp = 18f,
             functionLabelSp = 13f,
+            iconLabelSp = 19f,
             hintLabelSp = 9f,
             drawKeyElevationEdge = true,
             useLegacyColumnGap = false,
@@ -87,27 +91,26 @@ data class KeyboardMetrics(
 object KeyboardLayoutCalculator {
 
     /**
+     * 本体高さの基準行数（かな 12 キーの 4 行）。
+     *
+     * IME のウィンドウは画面下端基準なので、**本体の高さを全モードで揃えれば**
+     * モードを切り替えてもキーの画面上の位置が動かない（上部 48dp バーは
+     * キーボードの上に足されるだけで、本体の底は動かない）。
+     */
+    private const val BODY_ROW_UNITS = 4f
+
+    /** かな 12 キーの外周余白（`4dp × 2`）と行間（`4dp × 3`）の合計（dp）。 */
+    private const val BODY_EXTRA_DP = 20f
+
+    /**
      * レイアウトが必要とする高さ（px）。
      *
-     * [rowUnitDp] は `heightWeight = 1` の 1 行ぶんの高さ（dp）。
-     * [layout] の [KeyboardLayout.heightScale] を掛けたうえで、
-     * 上下の外周余白と行間を足し込む。
+     * **行数・モードによらず一定**（`4 × rowUnitDp + 20dp`）。かな 12 キー・数字テンキー・
+     * 英字 12 キーは 1 行が `rowUnitDp` そのもの、QWERTY / 記号は行数で割った高さになる。
+     * 行ごとの配分は [computeKeyRects] が `heightWeight` の比で行う。
      */
-    fun desiredHeightPx(
-        layout: KeyboardLayout,
-        rowUnitDp: Float,
-        metrics: KeyboardMetrics,
-        density: Float,
-    ): Float {
-        val rows = layout.rows
-        if (rows.isEmpty()) return 240f * density
-        val unit = rowUnitDp * density * layout.heightScale
-        val rowGap = metrics.rowGapDp * density
-        var total = metrics.edgePaddingVerticalDp * density * 2f
-        rows.forEach { total += unit * it.heightWeight }
-        total += rowGap * (rows.size - 1)
-        return total
-    }
+    fun desiredHeightPx(rowUnitDp: Float, density: Float): Float =
+        (BODY_ROW_UNITS * rowUnitDp + BODY_EXTRA_DP) * density
 
     /**
      * 各キーの矩形を `rows × cols` で返す。

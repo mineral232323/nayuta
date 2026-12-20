@@ -81,7 +81,6 @@ class Wave0ContractTest {
         assertEquals(InputBehavior.FLICK, layout.inputBehavior)
         assertEquals(ShiftState.OFF, layout.shiftState)
         assertEquals(EnterActionType.DONE, layout.enterAction)
-        assertEquals(1f, layout.heightScale, 1e-6f)
     }
 
     @Test

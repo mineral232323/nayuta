@@ -46,6 +46,9 @@ class FlickKeyboardViewTest {
         view.layout(0, 0, 1080, 760)
     }
 
+    private fun key(label: String): KeyGeometry =
+        KeyboardDriver.resolve(view, KeyboardDriver.Spec(label = label)).key
+
     private fun flick(label: String, direction: FlickDirection, distanceDp: Double? = null) {
         val key = KeyboardDriver.resolve(view, KeyboardDriver.Spec(label = label)).key
         val density = view.resources.displayMetrics.density
@@ -63,7 +66,7 @@ class FlickKeyboardViewTest {
         assertTrue(view.isReadyForInput())
         assertNotNull(keys.firstOrNull { it.label == "か" })
         assertNotNull(keys.firstOrNull { it.label == "小゛" })
-        assertNotNull(keys.firstOrNull { it.label == "変換" })
+        assertNotNull(keys.firstOrNull { it.label == "空白" })
         assertEquals(20, keys.size)
     }
 
@@ -117,9 +120,34 @@ class FlickKeyboardViewTest {
     }
 
     @Test
+    fun `2 本目の指が先に着いても入力が抜けない`() {
+        // 1 本目（た）を離す前に 2 本目（か）が着地するロールオーバー入力
+        KeyboardDriver.rollover(view, key("た"), key("か"))
+
+        assertEquals(listOf("text:た", "text:か"), listener.events)
+    }
+
+    @Test
+    fun `空白キーの上フリックで前の候補が要求される`() {
+        flick("空白", FlickDirection.UP)
+
+        assertEquals(listOf("previousCandidate"), listener.events)
+    }
+
+    @Test
+    fun `削除キーの左スワイプは 1 回だけ一括削除を要求する`() {
+        val density = view.resources.displayMetrics.density
+        KeyboardDriver.swipe(view, key("⌫"), dxPx = -60f * density, dyPx = 0f, steps = 5)
+
+        // 通常の 1 文字削除（delete）は重ねて発火しない
+        assertEquals(listOf("deleteWord"), listener.events)
+    }
+
+    @Test
     fun `labels are unique enough to resolve by name`() {
-        val resolution = KeyboardDriver.resolve(view, KeyboardDriver.Spec(label = "変換"))
-        assertEquals("変換", resolution.key.label)
+        // 未確定が無いときの SPACE キーは「空白」（未確定があると「変換」に変わる）
+        val resolution = KeyboardDriver.resolve(view, KeyboardDriver.Spec(label = "空白"))
+        assertEquals("空白", resolution.key.label)
         assertTrue(resolution.matchCount >= 1)
     }
 
@@ -173,6 +201,14 @@ class FlickKeyboardViewTest {
 
         override fun onDelete() {
             events += "delete"
+        }
+
+        override fun onDeleteWord() {
+            events += "deleteWord"
+        }
+
+        override fun onPreviousCandidate() {
+            events += "previousCandidate"
         }
 
         override fun onConvert() {

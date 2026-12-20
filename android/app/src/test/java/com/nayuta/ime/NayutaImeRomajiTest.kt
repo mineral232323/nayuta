@@ -93,6 +93,59 @@ class NayutaImeRomajiTest {
     }
 
     @Test
+    fun `かな QWERTY の長音キーはローマ字を通さず ー を積む`() {
+        NayutaSettings.kanaLayoutMode = NayutaSettings.KANA_LAYOUT_QWERTY
+        kanaPage()
+
+        ime.service.onText("ー")
+        ime.drain()
+
+        assertTrue(
+            "ー は Char のキーとして流れる（実際: ${ime.bridge.actions}）",
+            keyActions().any { it.contains("\"Char\":\"ー\"") },
+        )
+        assertEquals("読みに積まれる", "ー", ime.reading())
+        assertFalse("確定はしない（実際: ${ime.committed}）", ime.committed.contains("ー"))
+    }
+
+    @Test
+    fun `かなローマ字のスペーススワイプは読みの中のカーソルを動かす`() {
+        NayutaSettings.kanaLayoutMode = NayutaSettings.KANA_LAYOUT_QWERTY
+        kanaPage()
+
+        ime.service.onText("k")
+        ime.service.onText("a")
+        ime.drain()
+        // フェイクのセッションはローマ字変換をしないので、打った文字がそのまま読みに積まれる
+        assertEquals("ka", ime.reading())
+
+        ime.service.onSpaceSwipeCursor(-1)
+        ime.drain()
+
+        assertTrue(
+            "読みの中のカーソル移動として流れる（実際: ${ime.bridge.actions}）",
+            ime.bridge.actions.any { it.contains("MoveComposingCursor") },
+        )
+    }
+
+    @Test
+    fun `かな入力中の 削除スワイプは未確定をまとめて捨てる`() {
+        NayutaSettings.kanaLayoutMode = NayutaSettings.KANA_LAYOUT_FLICK
+        kanaPage()
+
+        ime.service.onText("か")
+        ime.service.onText("ん")
+        ime.drain()
+        assertEquals("かん", ime.reading())
+
+        ime.service.onDeleteWord()
+        ime.drain()
+
+        assertEquals("未確定をまとめて捨てる", "", ime.reading())
+        assertFalse("アプリへは何も確定しない（実際: ${ime.committed}）", ime.committed.contains("かん"))
+    }
+
+    @Test
     fun `英字ページはローマ字にしない`() {
         NayutaSettings.kanaLayoutMode = NayutaSettings.KANA_LAYOUT_QWERTY
         ime.service.onAlphabetToggle()

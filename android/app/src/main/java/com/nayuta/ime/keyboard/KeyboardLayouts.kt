@@ -26,14 +26,33 @@ package com.nayuta.ime.keyboard
  * 英字・記号は QWERTY（[InputBehavior.QWERTY]）で、**どの行も `widthWeight` の合計が
  * 10.0** になるように組む。行をまたいでキーの縦位置が揃うので、指ズレによる誤爆が減る。
  * 英字 12 キーフリック（片手打ち向け）は [alphabet] の `use12Key = true` で切り替える。
+ *
+ * QWERTY の最下段はスペースバーを縮めて、その左右にカーソル移動キー（`◀` `▶`）を置く。
+ * 英字・記号ページ・かな QWERTY のどれでも同じ位相なので、ページを切り替えても
+ * スペースの位置と幅が動かない。かな QWERTY はさらにホーム行（`a` の段）をわずかに
+ * 詰めて、右端に長音キー（`ー`）を足す。
  */
 object KeyboardLayouts {
 
     /** 左右の補助キーの幅比（中央のキーを 1.0 としたとき）。 */
     private const val AUX = 0.72f
 
-    /** 英字・記号ページの行の高さ倍率（かなは 1.0）。 */
-    private const val ALPHA_HEIGHT_SCALE = 0.82f
+    /**
+     * 数字行（英字の 5 行構成の先頭行）の高さ比。
+     *
+     * 本体高さは全モードで一定なので、5 行のときは数字行だけを低くして
+     * 文字キーの打鍵面積を確保する（Gboard と同じ配分）。
+     */
+    private const val NUMBER_ROW_HEIGHT_WEIGHT = 0.8f
+
+    /** 最下段でスペースバーを挟むカーソル移動キー（`◀` `▶`）の幅比。 */
+    private const val CURSOR_KEY_WIDTH = 0.9f
+
+    /** かな QWERTY のホーム行で文字キーを詰める幅比（右端に `ー` を足すぶん）。 */
+    private const val KANA_HOME_LETTER_WIDTH = 0.95f
+
+    /** かな QWERTY のホーム行の左余白（`ー` を足しても合計 10.0 に収める）。 */
+    private const val KANA_HOME_PAD = 0.5f
 
     private fun gojuon(label: String, i: String, u: String, e: String, o: String): FlickKey =
         FlickKey(
@@ -50,19 +69,31 @@ object KeyboardLayouts {
 
     /**
      * カーソル移動キー。タップは左右、フリックは上下左右に動く（Gboard と同じ）。
+     *
+     * @param segmentHints 文節変換中は上下フリックが「前 / 次の文節」に変わるので、
+     *   そのサブラベルを出す（タップの区切り伸縮と合わせて操作が分かるようにする）。
      */
-    private fun cursorKey(label: String, action: KeyAction, weight: Float = AUX): FunctionKey =
-        FunctionKey(
-            label = label,
-            action = action,
-            widthWeight = weight,
-            flickActions = mapOf(
-                FlickDirection.UP to KeyAction.CURSOR_UP,
-                FlickDirection.DOWN to KeyAction.CURSOR_DOWN,
-                FlickDirection.LEFT to KeyAction.CURSOR_LEFT,
-                FlickDirection.RIGHT to KeyAction.CURSOR_RIGHT,
-            ),
-        )
+    private fun cursorKey(
+        label: String,
+        action: KeyAction,
+        weight: Float = AUX,
+        segmentHints: Boolean = false,
+    ): FunctionKey = FunctionKey(
+        label = label,
+        action = action,
+        widthWeight = weight,
+        flickActions = mapOf(
+            FlickDirection.UP to KeyAction.CURSOR_UP,
+            FlickDirection.DOWN to KeyAction.CURSOR_DOWN,
+            FlickDirection.LEFT to KeyAction.CURSOR_LEFT,
+            FlickDirection.RIGHT to KeyAction.CURSOR_RIGHT,
+        ),
+        flickLabels = if (segmentHints) {
+            mapOf(FlickDirection.UP to "前文節", FlickDirection.DOWN to "次文節")
+        } else {
+            emptyMap()
+        },
+    )
 
     /**
      * 直前の文字を小文字/濁点/半濁点に変えるキー。中央グリッド（ま の下）に置くので
@@ -91,11 +122,31 @@ object KeyboardLayouts {
         ),
     )
 
-    /** 変換と空白を兼ねるキー（未確定なら変換、確定済みなら半角スペース）。 */
-    private val convertOrSpaceKey = FunctionKey(
-        label = "変換",
+    /**
+     * 変換と空白を兼ねるキー（未確定なら変換、確定済みなら半角スペース）。
+     *
+     * 未確定があるときは機能キーの面で `変換`、無いときは文字キーと同じ明るい面で
+     * `空白` と出して、押すと何が起きるかを常に見せる（[KeyAction.SPACE] が両方を兼ねる）。
+     */
+    private fun convertOrSpaceKey(isComposing: Boolean): FunctionKey = FunctionKey(
+        label = if (isComposing) "変換" else "空白",
         action = KeyAction.SPACE,
         widthWeight = AUX,
+        visualStyle = if (isComposing) KeyVisualStyle.FUNCTION else KeyVisualStyle.NORMAL,
+        // 上フリックで 1 つ前の候補へ戻る（連打で行き過ぎた候補を戻せる）
+        flickActions = mapOf(FlickDirection.UP to KeyAction.PREVIOUS_CANDIDATE),
+        flickLabels = mapOf(FlickDirection.UP to "前候補"),
+    )
+
+    /**
+     * 12 キーの削除キー。左スワイプで未確定をまとめて捨てる
+     * （英字ページの `⌫` 単語削除と同じ操作）。
+     */
+    private fun deleteAuxKey(): FunctionKey = FunctionKey(
+        label = "⌫",
+        action = KeyAction.DELETE,
+        widthWeight = AUX,
+        supportsSwipeDelete = true,
     )
 
     /**
@@ -118,18 +169,29 @@ object KeyboardLayouts {
         doubleTapText = "。",
     )
 
+    /**
+     * かな QWERTY のホーム行右端に置く長音キー（`ー`）。
+     *
+     * QWERTY 入力方式はフリック方向を扱わないので、代替の約物は長押しポップアップに載せる。
+     * 出力する `ー` はローマ字を通らず（`is_romaji_char` の対象外）、そのまま読みに積まれる。
+     */
     private val longVowelKey = FlickKey(
         label = "ー",
         center = "ー",
-        up = "〜",
-        right = "…",
-        left = "「",
-        down = "」",
+        widthWeight = KANA_HOME_LETTER_WIDTH,
+        longPressPopup = listOf("〜", "…"),
     )
 
     // ---------------- かな ----------------
 
-    private val kanaRows: List<KeyboardRow> = listOf(
+    /**
+     * かな 12 キーの 4 行。[isComposing] で `変換 / 空白` と Enter のラベルを切り替える。
+     */
+    private fun kanaRows(
+        editorContext: EditorContext,
+        isComposing: Boolean,
+        isSegmentConverting: Boolean,
+    ): List<KeyboardRow> = listOf(
         KeyboardRow(
             listOf(
                 // 数字・記号ページを呼び出す
@@ -141,16 +203,16 @@ object KeyboardLayouts {
                 gojuon("あ", "い", "う", "え", "お"),
                 gojuon("か", "き", "く", "け", "こ"),
                 gojuon("さ", "し", "す", "せ", "そ"),
-                aux("⌫", KeyAction.DELETE),
+                deleteAuxKey(),
             ),
         ),
         KeyboardRow(
             listOf(
-                cursorKey("◀", KeyAction.CURSOR_LEFT),
+                cursorKey("◀", KeyAction.CURSOR_LEFT, segmentHints = isSegmentConverting),
                 gojuon("た", "ち", "つ", "て", "と"),
                 gojuon("な", "に", "ぬ", "ね", "の"),
                 gojuon("は", "ひ", "ふ", "へ", "ほ"),
-                cursorKey("▶", KeyAction.CURSOR_RIGHT),
+                cursorKey("▶", KeyAction.CURSOR_RIGHT, segmentHints = isSegmentConverting),
             ),
         ),
         KeyboardRow(
@@ -167,7 +229,7 @@ object KeyboardLayouts {
                     right = "）",
                 ),
                 gojuon("ら", "り", "る", "れ", "ろ"),
-                convertOrSpaceKey,
+                convertOrSpaceKey(isComposing),
             ),
         ),
         KeyboardRow(
@@ -184,7 +246,7 @@ object KeyboardLayouts {
                     down = "〜",
                 ),
                 commaKey,
-                aux("✓", KeyAction.ENTER),
+                statefulEnterKey(editorContext, isComposing),
             ),
         ),
     )
@@ -200,7 +262,7 @@ object KeyboardLayouts {
 
     private fun digit(label: String): FlickKey = FlickKey(label = label, center = label)
 
-    private val numberRows: List<KeyboardRow> = listOf(
+    private fun numberRows(editorContext: EditorContext, isComposing: Boolean): List<KeyboardRow> = listOf(
         KeyboardRow(
             listOf(
                 numAux("あa", KeyAction.KANA_TOGGLE),
@@ -208,7 +270,7 @@ object KeyboardLayouts {
                 digit("2"),
                 digit("3"),
                 // 「3 の隣」に削除
-                numAux("⌫", KeyAction.DELETE),
+                deleteAuxKey(),
             ),
         ),
         KeyboardRow(
@@ -262,7 +324,7 @@ object KeyboardLayouts {
                 ),
                 digit("0"),
                 FlickKey(label = "00", center = "00"),
-                numAux("✓", KeyAction.ENTER),
+                statefulEnterKey(editorContext, isComposing),
             ),
         ),
     )
@@ -302,6 +364,34 @@ object KeyboardLayouts {
             supportsSwipeDelete = true,
         )
 
+    /**
+     * 最下段のキー列の `Space` を挟むようにカーソル移動キー（`◀` `▶`）を差し込む。
+     *
+     * スペースバーは左右に `CURSOR_KEY_WIDTH` ずつ縮めて、行の合計 10.0 を保つ
+     * （キーの縦位置が全行で揃う）。QWERTY 入力方式はフリック方向を扱わないので、
+     * かな 12 キーの矢印と違ってタップで 1 文字ずつ動かす機能キーにする。
+     */
+    private fun withCursorKeys(keys: List<KeySpec>): List<KeySpec> {
+        val index = keys.indexOfFirst { it is FunctionKey && it.action == KeyAction.SPACE }
+        if (index < 0) return keys
+        val space = keys[index] as FunctionKey
+        return keys.subList(0, index) +
+            listOf(
+                FunctionKey(
+                    label = "◀",
+                    action = KeyAction.CURSOR_LEFT,
+                    widthWeight = CURSOR_KEY_WIDTH,
+                ),
+                space.copy(widthWeight = space.widthWeight - CURSOR_KEY_WIDTH * 2f),
+                FunctionKey(
+                    label = "▶",
+                    action = KeyAction.CURSOR_RIGHT,
+                    widthWeight = CURSOR_KEY_WIDTH,
+                ),
+            ) +
+            keys.subList(index + 1, keys.size)
+    }
+
     /** Shift キー。状態に応じてラベルと見た目を変える（ダブルタップで CapsLock）。 */
     private fun shiftKey(shiftState: ShiftState, weight: Float): FunctionKey =
         FunctionKey(
@@ -319,6 +409,23 @@ object KeyboardLayouts {
                 ShiftState.CAPS_LOCK -> KeyVisualStyle.LOCKED
             },
         )
+
+    /**
+     * かな・数字テンキーの Enter キー。
+     *
+     * 英字と同じくアクセント色にし、未確定があるときは `確定` と出して
+     * 「今押しても送信・改行にならず文字確定になる」ことを示す。
+     */
+    private fun statefulEnterKey(
+        editorContext: EditorContext,
+        isComposing: Boolean,
+        weight: Float = AUX,
+    ): FunctionKey = FunctionKey(
+        label = if (isComposing) "確定" else enterLabel(editorContext.enterAction),
+        action = KeyAction.ENTER,
+        widthWeight = weight,
+        visualStyle = KeyVisualStyle.ACCENT,
+    )
 
     /** Enter キーのラベル（入力欄の `imeOptions` に追従する）。 */
     private fun enterLabel(type: EnterActionType): String = when (type) {
@@ -455,62 +562,62 @@ object KeyboardLayouts {
      * 英字 QWERTY / Dvorak の 4 段目（下段）。入力欄の用途に応じて `,` `.` の位置に専用キーを置く。
      * 左下はかな 12 キーと同じ「あa」に揃え、隣に「123」を置く。
      *
-     * - `TEXT` / `PASSWORD` / `NUMBER`: `あa 123 , Space . Enter`
-     * - `EMAIL`: `あa 123 @ Space . Enter`
-     * - `URI`: `あa 123 / Space . Enter`
+     * - `TEXT` / `PASSWORD` / `NUMBER`: `あa 123 , ◀ Space ▶ . Enter`
+     * - `EMAIL`: `あa 123 @ ◀ Space ▶ . Enter`
+     * - `URI`: `あa 123 / ◀ Space ▶ . Enter`
+     *
+     * スペースバーは左右のカーソルキー（[withCursorKeys]）のぶんだけ縮む。
      */
-    private fun alphabetBottomRow(editorContext: EditorContext): KeyboardRow {
+    private fun alphabetBottomRow(
+        editorContext: EditorContext,
+        spaceLabel: String,
+    ): KeyboardRow {
         val enter = enterKey(editorContext, 1.5f)
-        return when (editorContext.fieldKind) {
-            EditorFieldKind.EMAIL -> KeyboardRow(
-                listOf(
-                    kanaToggleKey(1.4f, KeyAction.MODE_TOGGLE),
-                    symbolToggleKey(1.1f),
-                    FlickKey(
-                        label = "@",
-                        center = "@",
-                        widthWeight = 1.0f,
-                        longPressPopup = listOf("_", "-", "+", "."),
-                    ),
-                    spaceKey(3.6f),
-                    periodKey(editorContext, 1.4f),
-                    enter,
+        val keys = when (editorContext.fieldKind) {
+            EditorFieldKind.EMAIL -> listOf(
+                kanaToggleKey(1.4f, KeyAction.MODE_TOGGLE),
+                symbolToggleKey(1.1f),
+                FlickKey(
+                    label = "@",
+                    center = "@",
+                    widthWeight = 1.0f,
+                    longPressPopup = listOf("_", "-", "+", "."),
                 ),
+                spaceKey(3.6f, label = spaceLabel),
+                periodKey(editorContext, 1.4f),
+                enter,
             )
 
-            EditorFieldKind.URI -> KeyboardRow(
-                listOf(
-                    kanaToggleKey(1.4f, KeyAction.MODE_TOGGLE),
-                    symbolToggleKey(1.1f),
-                    FlickKey(
-                        label = "/",
-                        center = "/",
-                        widthWeight = 1.0f,
-                        longPressPopup = listOf(":", "?", "&", "=", "#", "_"),
-                    ),
-                    spaceKey(3.6f),
-                    periodKey(editorContext, 1.4f),
-                    enter,
+            EditorFieldKind.URI -> listOf(
+                kanaToggleKey(1.4f, KeyAction.MODE_TOGGLE),
+                symbolToggleKey(1.1f),
+                FlickKey(
+                    label = "/",
+                    center = "/",
+                    widthWeight = 1.0f,
+                    longPressPopup = listOf(":", "?", "&", "=", "#", "_"),
                 ),
+                spaceKey(3.6f, label = spaceLabel),
+                periodKey(editorContext, 1.4f),
+                enter,
             )
 
             // TEXT / PASSWORD / NUMBER は同じ並び
-            else -> KeyboardRow(
-                listOf(
-                    kanaToggleKey(1.5f, KeyAction.MODE_TOGGLE),
-                    symbolToggleKey(1.2f),
-                    FlickKey(
-                        label = ",",
-                        center = ",",
-                        widthWeight = 0.9f,
-                        longPressPopup = listOf(";", ":", "'", "\""),
-                    ),
-                    spaceKey(4.0f),
-                    periodKey(editorContext, 0.9f),
-                    enter,
+            else -> listOf(
+                kanaToggleKey(1.5f, KeyAction.MODE_TOGGLE),
+                symbolToggleKey(1.2f),
+                FlickKey(
+                    label = ",",
+                    center = ",",
+                    widthWeight = 0.9f,
+                    longPressPopup = listOf(";", ":", "'", "\""),
                 ),
+                spaceKey(4.0f, label = spaceLabel),
+                periodKey(editorContext, 0.9f),
+                enter,
             )
         }
+        return KeyboardRow(withCursorKeys(keys))
     }
 
     /** ピリオドキー。長押しで `?` や `.com` などのドメイン補完を出す。 */
@@ -547,12 +654,18 @@ object KeyboardLayouts {
      * 3 段目は Gboard と同じく 7 キー（`j k x b m w v`）だけにする。`q` と `z` は
      * 最下段のスペース左右へ移す（[dvorakBottomRow]）。こうすると全段が 10 幅のまま
      * 1 キーの幅を揃えられる。`;` は記号ページにある。
+     *
+     * @param longVowelInHomeRow かなページとして描くとき `true`。ホーム行をわずかに詰めて
+     *   右端に長音キー（`ー`）を足す（[kanaHomeRow]）。Dvorak のホーム行は 10 キーで
+     *   埋まっているため、この指定は QWERTY のときだけ意味を持つ。
      */
     private fun alphabetQwerty(
         shiftState: ShiftState,
         numberRow: Boolean,
         editorContext: EditorContext,
         arrangement: AlphabetArrangement = AlphabetArrangement.QWERTY,
+        longVowelInHomeRow: Boolean = false,
+        spaceLabel: String = "Space",
     ): KeyboardLayout {
         val upper = shiftState != ShiftState.OFF
         val rows = mutableListOf<KeyboardRow>()
@@ -560,7 +673,12 @@ object KeyboardLayouts {
         val hints = if (dvorak) dvorakNumberRowHints else numberRowHints
 
         if (numberRow) {
-            rows.add(KeyboardRow("1234567890".map { longPressDigitKey(it) }))
+            rows.add(
+                KeyboardRow(
+                    "1234567890".map { longPressDigitKey(it) },
+                    heightWeight = NUMBER_ROW_HEIGHT_WEIGHT,
+                ),
+            )
         }
 
         val letterRows = if (dvorak) {
@@ -578,9 +696,14 @@ object KeyboardLayouts {
             ),
         )
         // 2 段目。QWERTY は 9 キーなので左右に余白、Dvorak は 10 キーで埋まる。
+        // かな QWERTY は余白の代わりに右端へ長音キー（ー）を置く。
         rows.add(
             KeyboardRow(
-                letterKeysWithSidePadding(letterRows[1], upper),
+                if (longVowelInHomeRow && !dvorak) {
+                    kanaHomeRow(letterRows[1], upper)
+                } else {
+                    letterKeysWithSidePadding(letterRows[1], upper)
+                },
             ),
         )
         // 3 段目。QWERTY は 7 キー、Dvorak は Gboard と同じ 7 キー（q と z は最下段）。
@@ -595,11 +718,16 @@ object KeyboardLayouts {
                     listOf(deleteKey(1.5f)),
             ),
         )
-        rows.add(if (dvorak) dvorakBottomRow(editorContext, upper) else alphabetBottomRow(editorContext))
+        rows.add(
+            if (dvorak) {
+                dvorakBottomRow(editorContext, upper, spaceLabel)
+            } else {
+                alphabetBottomRow(editorContext, spaceLabel)
+            },
+        )
 
         return KeyboardLayout(
             rows = rows,
-            heightScale = ALPHA_HEIGHT_SCALE,
             inputBehavior = InputBehavior.QWERTY,
             shiftState = shiftState,
             enterAction = editorContext.enterAction,
@@ -611,8 +739,13 @@ object KeyboardLayouts {
      *
      * メール / URL 欄では QWERTY と同じく `@` / `/` を出す。そのぶんスペースを詰める
      * （合計はどの欄でも 10.0）。`.` は 1 段目に、`;` は記号ページにある。
+     * カーソルキー（`◀` `▶`）は QWERTY と同じくスペースを挟んで置く。
      */
-    private fun dvorakBottomRow(editorContext: EditorContext, upper: Boolean): KeyboardRow {
+    private fun dvorakBottomRow(
+        editorContext: EditorContext,
+        upper: Boolean,
+        spaceLabel: String,
+    ): KeyboardRow {
         fun q(weight: Float = 0.9f) = letterKey(DVORAK_BOTTOM_LEFT, upper, null, weight)
         fun z(weight: Float = 0.9f) = letterKey(DVORAK_BOTTOM_RIGHT, upper, null, weight)
 
@@ -635,18 +768,24 @@ object KeyboardLayouts {
         }
 
         val keys = if (fieldKey == null) {
-            listOf(kanaToggleKey(1.5f, KeyAction.MODE_TOGGLE), symbolToggleKey(1.2f), q(), spaceKey(4.0f), z())
+            listOf(
+                kanaToggleKey(1.5f, KeyAction.MODE_TOGGLE),
+                symbolToggleKey(1.2f),
+                q(),
+                spaceKey(4.0f, label = spaceLabel),
+                z(),
+            )
         } else {
             listOf(
                 kanaToggleKey(1.4f, KeyAction.MODE_TOGGLE),
                 symbolToggleKey(1.1f),
                 q(),
-                spaceKey(3.3f),
+                spaceKey(3.3f, label = spaceLabel),
                 fieldKey,
                 z(),
             )
         }
-        return KeyboardRow(keys + enterKey(editorContext, 1.5f))
+        return KeyboardRow(withCursorKeys(keys) + enterKey(editorContext, 1.5f))
     }
 
     /** 中央寄せの英字行。端数は左右の余白に配す（QWERTY の 2 段目など）。 */
@@ -657,6 +796,21 @@ object KeyboardLayouts {
             row.map { letterKey(it, upper, null) } +
             listOf(SpacerKey(padding))
     }
+
+    /**
+     * かな QWERTY のホーム行。左右の余白の代わりに、右端へ長音キー（`ー`）を置く。
+     *
+     * ```text
+     *  [0.5] a s d f g h j k l ー     (0.5 + 9 × 0.95 + 0.95 = 10.0)
+     * ```
+     *
+     * ローマ字かな入力では `-` のキーが無く `ー` を打てなかったので、英字をわずかに
+     * 詰めて（0.95）1 タップで出せる位置を空ける。数字行の有無には影響しない。
+     */
+    private fun kanaHomeRow(row: String, upper: Boolean): List<KeySpec> =
+        listOf(SpacerKey(KANA_HOME_PAD)) +
+            row.map { letterKey(it, upper, null, widthWeight = KANA_HOME_LETTER_WIDTH) } +
+            listOf(longVowelKey)
 
     // ---------------- 英字 12 キーフリック ----------------
 
@@ -758,7 +912,6 @@ object KeyboardLayouts {
 
         return KeyboardLayout(
             rows = rows,
-            heightScale = 1f,
             inputBehavior = InputBehavior.FLICK,
             shiftState = shiftState,
             enterAction = editorContext.enterAction,
@@ -800,15 +953,20 @@ object KeyboardLayouts {
 
     // ---------------- 記号 1 / 2 ページ目 ----------------
 
-    /** 記号ページの下段（左下の「あa」と隣の「ABC」の位置を英字の「あa」「123」と揃える）。 */
+    /**
+     * 記号ページの下段（左下の「あa」と隣の「ABC」の位置を英字の「あa」「123」と揃える）。
+     * スペース左右のカーソルキーも英字ページと同じ位置に出す（位相を変えない）。
+     */
     private fun symbolBottomRow(editorContext: EditorContext): KeyboardRow = KeyboardRow(
-        listOf(
-            kanaToggleKey(1.5f),
-            alphabetToggleKey(1.2f),
-            FlickKey(label = ",", center = ",", widthWeight = 0.9f),
-            spaceKey(4.0f),
-            FlickKey(label = ".", center = ".", widthWeight = 0.9f),
-            enterKey(editorContext, 1.5f),
+        withCursorKeys(
+            listOf(
+                kanaToggleKey(1.5f),
+                alphabetToggleKey(1.2f),
+                FlickKey(label = ",", center = ",", widthWeight = 0.9f),
+                spaceKey(4.0f),
+                FlickKey(label = ".", center = ".", widthWeight = 0.9f),
+                enterKey(editorContext, 1.5f),
+            ),
         ),
     )
 
@@ -888,7 +1046,6 @@ object KeyboardLayouts {
 
         return KeyboardLayout(
             rows = rows,
-            heightScale = ALPHA_HEIGHT_SCALE,
             inputBehavior = InputBehavior.QWERTY,
             enterAction = editorContext.enterAction,
             mode = KeyboardMode.SYMBOL,
@@ -934,20 +1091,21 @@ object KeyboardLayouts {
                 ),
             ),
             KeyboardRow(
-                listOf(
-                    kanaToggleKey(1.5f),
-                    alphabetToggleKey(1.2f),
-                    FlickKey(label = "<", center = "<", widthWeight = 0.9f),
-                    spaceKey(4.0f),
-                    FlickKey(label = ">", center = ">", widthWeight = 0.9f),
-                    enterKey(editorContext, 1.5f),
+                withCursorKeys(
+                    listOf(
+                        kanaToggleKey(1.5f),
+                        alphabetToggleKey(1.2f),
+                        FlickKey(label = "<", center = "<", widthWeight = 0.9f),
+                        spaceKey(4.0f),
+                        FlickKey(label = ">", center = ">", widthWeight = 0.9f),
+                        enterKey(editorContext, 1.5f),
+                    ),
                 ),
             ),
         )
 
         return KeyboardLayout(
             rows = rows,
-            heightScale = ALPHA_HEIGHT_SCALE,
             inputBehavior = InputBehavior.QWERTY,
             enterAction = editorContext.enterAction,
             mode = KeyboardMode.SYMBOL_2,
@@ -961,7 +1119,8 @@ object KeyboardLayouts {
      *
      * かなは [kanaArrangement] で配列を選べる（フリック / かな QWERTY / かな Dvorak）。
      * QWERTY / Dvorak を選んだときは英字配列をかなページとして描くので、入力方式は
-     * [InputBehavior.QWERTY] になる。英字と記号ページは従来どおり。
+     * [InputBehavior.QWERTY] になる。英字と記号ページは従来どおり。かな QWERTY だけは
+     * ローマ字で `ー` を打てるよう、ホーム行右端に長音キーを足す。
      */
     fun forMode(
         mode: KeyboardMode,
@@ -972,14 +1131,21 @@ object KeyboardLayouts {
         arrangement: AlphabetArrangement =
             if (use12KeyAlphabet) AlphabetArrangement.TWELVE_KEY else AlphabetArrangement.QWERTY,
         kanaArrangement: KanaArrangement = KanaArrangement.FLICK,
+        isComposing: Boolean = false,
+        isSegmentConverting: Boolean = false,
     ): KeyboardLayout = when (mode) {
         KeyboardMode.KANA -> when (kanaArrangement) {
-            KanaArrangement.FLICK -> KeyboardLayout(kanaRows)
+            KanaArrangement.FLICK -> KeyboardLayout(
+                kanaRows(editorContext, isComposing, isSegmentConverting),
+            )
+
             KanaArrangement.QWERTY -> alphabetQwerty(
                 shiftState = shiftState,
                 numberRow = numberRow,
                 editorContext = editorContext,
                 arrangement = AlphabetArrangement.QWERTY,
+                longVowelInHomeRow = true,
+                spaceLabel = kanaSpaceLabel(isComposing),
             )
 
             KanaArrangement.DVORAK -> alphabetQwerty(
@@ -987,6 +1153,7 @@ object KeyboardLayouts {
                 numberRow = numberRow,
                 editorContext = editorContext,
                 arrangement = AlphabetArrangement.DVORAK,
+                spaceLabel = kanaSpaceLabel(isComposing),
             )
         }
 
@@ -997,10 +1164,22 @@ object KeyboardLayouts {
             arrangement = arrangement,
         )
 
-        KeyboardMode.NUMBER -> KeyboardLayout(numberRows, mode = KeyboardMode.NUMBER)
+        KeyboardMode.NUMBER -> KeyboardLayout(
+            numberRows(editorContext, isComposing),
+            mode = KeyboardMode.NUMBER,
+        )
         KeyboardMode.SYMBOL -> symbolPage1(editorContext)
         KeyboardMode.SYMBOL_2 -> symbolPage2(editorContext)
     }.copy(mode = mode)
+
+    /**
+     * かなローマ字ページのスペースキーのラベル。
+     *
+     * 英字ページの `Space` と同じ見た目だが、押すとかなの変換・空白になるので
+     * 「日本語」/「変換」と出してモードの取り違えを防ぐ。
+     */
+    private fun kanaSpaceLabel(isComposing: Boolean): String =
+        if (isComposing) "変換" else "日本語"
 
     /** 既存互換オーバーロード。 */
     fun forMode(mode: KeyboardMode): KeyboardLayout =

@@ -1,0 +1,41 @@
+{
+  "name": "候補タップの自動文節送り・前候補フリック・⌫ スワイプの一括破棄",
+  "description": "候補バーのタップは 1 文節なら即確定、複数文節の途中なら表記を差し替えて次の文節へ進む。変換キーの上フリックで 1 つ前の候補へ戻り、⌫ の左スワイプで未確定をまとめて捨てられる。",
+  "steps": [
+    {"set": {"live_delay_ms": 0, "ambiguous_focus_beta": true}},
+    {"clear": true},
+    {"clear_editor": true},
+    {"press": "KANA_TOGGLE"},
+    {"expect": {"mode": "KANA", "state": "IDLE"}},
+
+    {"flick": "て", "direction": "center"},
+    {"flick": "ん", "direction": "center"},
+    {"flick": "き", "direction": "center"},
+    {"expect": {"reading": "てんき"}},
+
+    {"press": "CONVERT"},
+    {"expect": {"state": "CONVERTING"}},
+    {"select": 0},
+    {"expect": {"state": "IDLE", "reading": ""}},
+
+    {"clear": true},
+    {"clear_editor": true},
+    {"set_reading": "かんじ"},
+    {"press": "CONVERT"},
+    {"expect": {"state": "CONVERTING", "selected": 0}},
+    {"flick": "変換", "direction": "up"},
+    {"expect": {"state": "CONVERTING", "selected": {"not": 0}}},
+
+    {"clear": true},
+    {"clear_editor": true},
+    {"flick": "は", "direction": "center"},
+    {"flick": "さ", "direction": "left"},
+    {"expect": {"reading": "はし", "state": "COMPOSING"}},
+    {"swipe": {"key": "⌫", "dx_dp": -40, "dy_dp": 0, "steps": 5}},
+    {"expect": {"reading": "", "state": "IDLE"}},
+
+    {"clear": true},
+    {"clear_editor": true},
+    {"set": {"live_delay_ms": 500}}
+  ]
+}

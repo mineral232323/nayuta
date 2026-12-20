@@ -292,6 +292,9 @@ pub enum InputAction {
     },
     /// 変換開始 / 次候補（Android「変換」キー、Desktop の Space 相当）。
     Convert,
+    /// 文節変換中に 1 つ前の候補へ戻る（Android「変換」キーの上フリック）。
+    /// 先頭の候補では末尾へ巡回する。変換中でなければ何もしない。
+    PreviousCandidate,
     /// 注目文節の区切り伸縮（`-1` で 1 文字縮め、`+1` で 1 文字伸ばして再変換）。
     ResizeSegment(i32),
     /// 注目文節の移動（`-1` で前、`+1` で次）。

@@ -997,6 +997,9 @@ object NayutaRustBridge {
             ),
         )
 
+        /** 文節変換中に 1 つ前の候補へ戻る（「変換」キーの上フリック）。 */
+        val previousCandidate: String get() = unit("PreviousCandidate")
+
         /** 変換開始 / 次候補。 */
         val convert: String get() = unit("Convert")
 

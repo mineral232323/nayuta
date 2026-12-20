@@ -556,6 +556,7 @@ impl Session {
             InputAction::Convert => {
                 self.action_convert(surrounding_context, converter, engine_status)
             }
+            InputAction::PreviousCandidate => self.action_previous_candidate(),
             InputAction::ResizeSegment(delta) => {
                 self.action_resize_segment(*delta, surrounding_context, converter)
             }
@@ -755,6 +756,18 @@ impl Session {
                 self.segment_ui(true)
             }
         }
+    }
+
+    /// 「変換」キーの上フリック: 文節変換中に 1 つ前の候補へ戻る。
+    ///
+    /// 先頭の候補では末尾へ巡回する（連打で行き過ぎた候補を 1 つずつ戻せる）。
+    /// 変換中でなければ何もしない（読みを勝手に確定しない）。
+    fn action_previous_candidate(&mut self) -> UiUpdate {
+        if self.state != SessionState::SegmentConverting {
+            return self.current_ui(false);
+        }
+        self.cycle_candidate(false);
+        self.segment_ui(true)
     }
 
     /// 注目文節の区切り伸縮（`-1` で縮める、`+1` で伸ばす）。
@@ -2002,7 +2015,16 @@ impl Session {
         }
     }
 
-    /// 注目文節の表記だけを候補から差し替え、全文確定もフォーカス移動もしない（タッチ UI 向け）。
+    /// 候補バーのタップ（タッチ UI 向け）。文節を 1 つずつ整えていく。
+    ///
+    /// | 状態 | 遷移 |
+    /// |---|---|
+    /// | 1 文節だけ | 候補を採用して即確定（`Idle`。単語変換で ✓ を押す手間を無くす） |
+    /// | 複数文節の途中 | 表記を差し替えて注目を次の文節へ進める（`SegmentConverting` を維持） |
+    /// | 複数文節の末尾 | 候補を採用して全文確定 |
+    ///
+    /// 変換キー（[InputAction::Convert]）の巡回と違い、曖昧語を飛ばして次へ進めたりはしない。
+    /// 先頭から順に選ぶだけで全文が整う。
     fn replace_segment_candidate(
         &mut self,
         index: usize,
@@ -2039,6 +2061,13 @@ impl Session {
             seg.ambiguous = false;
             seg.ambiguity_score = f32::NEG_INFINITY;
         }
+        // 1 文節だけ、または末尾の文節を選び終えたら全文確定する。
+        if self.segments.len() == 1 || self.focused + 1 >= self.segments.len() {
+            let text = self.commit_segments(context(surrounding_context), converter);
+            return self.commit_ui(text, true);
+        }
+        // 途中の文節は、注目を次の文節へ進めて変換を続ける。
+        self.focused += 1;
         self.segment_ui(true)
     }
 

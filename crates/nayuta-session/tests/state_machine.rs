@@ -2144,7 +2144,7 @@ fn kana_actions_pass_through_in_alphanumeric_mode() {
 }
 
 #[test]
-fn replace_segment_candidate_edits_without_committing_even_when_confident() {
+fn tapping_a_candidate_advances_segment_by_segment_and_commits_at_the_end() {
     let converter = MockConverter::with_segments(
         "あしたのてんき",
         vec![
@@ -2158,7 +2158,6 @@ fn replace_segment_candidate_edits_without_committing_even_when_confident() {
     send_action(&mut session, InputAction::InsertKana("あしたのてんき".to_string()), &converter);
     session.trigger_live_convert(Some(""), None, &converter, READY);
 
-    // 文節 0 をタップ選択して ReplaceSegmentCandidate しても、勝手に全文確定されない。
     send_action(
         &mut session,
         InputAction::SelectSegmentAtSurfaceOffset {
@@ -2167,16 +2166,84 @@ fn replace_segment_candidate_edits_without_committing_even_when_confident() {
         },
         &converter,
     );
+    assert_eq!(session.focused_segment(), 0);
+
+    // 途中の文節: 表記を差し替えて次の文節へ進む（曖昧語ジャンプはせず、全文確定もしない）。
     let updated = send_action(&mut session, InputAction::ReplaceSegmentCandidate(1), &converter);
     assert_eq!(session.state(), SessionState::SegmentConverting);
-    assert_eq!(session.focused_segment(), 0);
+    assert_eq!(session.focused_segment(), 1);
     assert_eq!(span_texts(&updated), vec!["あした", "の", "天気"]);
+    assert_eq!(updated.commit_text, None);
 
-    // 続けて別文節を選んで差し替え、明示的な Commit で全体を確定できる。
-    send_action(&mut session, InputAction::FocusSegment(2), &converter);
-    send_action(&mut session, InputAction::ReplaceSegmentCandidate(1), &converter);
-    assert_eq!(session.state(), SessionState::SegmentConverting);
-    let committed = send_action(&mut session, InputAction::Commit, &converter);
+    // 末尾の文節を選び終えたら全文確定する。
+    send_action(&mut session, InputAction::FocusSegment(1), &converter);
+    assert_eq!(session.focused_segment(), 2);
+    let committed = send_action(&mut session, InputAction::ReplaceSegmentCandidate(1), &converter);
     assert_eq!(session.state(), SessionState::Idle);
     assert_eq!(committed.commit_text.as_deref(), Some("あしたのてんき"));
+}
+
+#[test]
+fn tapping_a_candidate_in_a_single_segment_commits_it() {
+    let converter = MockConverter::with_segments(
+        "てんき",
+        vec![(3, vec!["天気".to_string(), "てんき".to_string()], false)],
+    );
+    let mut session = session();
+    send_action(&mut session, InputAction::InsertKana("てんき".to_string()), &converter);
+    send_action(&mut session, InputAction::Convert, &converter);
+    assert_eq!(session.state(), SessionState::SegmentConverting);
+
+    // 1 文節だけなら、候補をタップした瞬間に確定して Idle へ戻る（✓ を押す手間が無い）。
+    let committed = send_action(&mut session, InputAction::ReplaceSegmentCandidate(0), &converter);
+    assert_eq!(session.state(), SessionState::Idle);
+    assert_eq!(committed.commit_text.as_deref(), Some("天気"));
+}
+
+#[test]
+fn previous_candidate_moves_back_and_wraps_to_the_last() {
+    let converter = MockConverter::with_segments(
+        "かんじ",
+        vec![
+            (3, vec!["漢字".to_string(), "感じ".to_string(), "幹事".to_string()], false),
+        ],
+    );
+    let mut session = session();
+    send_action(&mut session, InputAction::InsertKana("かんじ".to_string()), &converter);
+    send_action(&mut session, InputAction::Convert, &converter);
+    assert_eq!(session.state(), SessionState::SegmentConverting);
+
+    // 先頭の候補から 1 つ戻ると末尾へ巡回する。
+    let wrapped = send_action(&mut session, InputAction::PreviousCandidate, &converter);
+    assert!(wrapped.handled);
+    assert_eq!(span_texts(&wrapped), vec!["幹事"]);
+
+    // さらに戻ると 1 つずつ遡る。
+    let back = send_action(&mut session, InputAction::PreviousCandidate, &converter);
+    assert_eq!(span_texts(&back), vec!["感じ"]);
+
+    // 変換中でなければ読みを勝手に確定しない。
+    let mut idle = self::session();
+    let ignored = send_action(&mut idle, InputAction::PreviousCandidate, &converter);
+    assert!(!ignored.handled);
+    assert_eq!(idle.state(), SessionState::Idle);
+}
+
+#[test]
+fn long_vowel_key_inserts_chokon_without_going_through_romaji() {
+    // かな QWERTY のホーム行右端の `ー` キーは、かなページの文字キーと同じく
+    // `KeyCode::Char('ー')` として届く。`is_romaji_char` の対象外なので、
+    // ローマ字テーブルを通らずに未確定の読みへそのまま積まれる。
+    let converter = MockConverter::default();
+    let mut session = session();
+
+    type_text(&mut session, "ko", &converter, READY);
+    let update = type_text(&mut session, "ー", &converter, READY);
+
+    assert!(update.handled);
+    assert_eq!(session.state(), SessionState::Composing);
+    assert_eq!(session.reading(), "こー");
+    assert_eq!(span_texts(&update), vec!["こー"]);
+    assert_eq!(update.commit_text, None);
+    assert_eq!(session.pending_romaji(), "");
 }

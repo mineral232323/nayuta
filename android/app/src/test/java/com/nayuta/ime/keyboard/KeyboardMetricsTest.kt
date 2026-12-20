@@ -109,10 +109,11 @@ class KeyboardMetricsTest {
         val flick = KeyboardMetrics.FLICK
         assertTrue(qwerty.colGapDp < flick.colGapDp)
         assertTrue(qwerty.cornerRadiusDp < flick.cornerRadiusDp)
-        // QWERTY は行間を広めに取り、立体エッジを描く
+        // QWERTY は行間を広めに取る。立体エッジとアイコンの大きさは両方式で共通
         assertTrue(qwerty.rowGapDp > flick.rowGapDp)
         assertTrue(qwerty.drawKeyElevationEdge)
-        assertTrue(!flick.drawKeyElevationEdge)
+        assertTrue(flick.drawKeyElevationEdge)
+        assertEquals(qwerty.iconLabelSp, flick.iconLabelSp, 1e-4f)
     }
 
     @Test
@@ -168,30 +169,59 @@ class KeyboardMetricsTest {
     }
 
     @Test
-    fun `必要な高さは従来の計算と一致する`() {
-        val layout = KeyboardLayouts.forMode(KeyboardMode.KANA)
-        val expected = density * 4f * 2f +
-            layout.rows.sumOf { (44f * density * layout.heightScale * it.heightWeight).toDouble() }
-                .toFloat() +
-            density * 4f * (layout.rows.size - 1)
-        val actual = KeyboardLayoutCalculator.desiredHeightPx(
-            layout = layout,
-            rowUnitDp = 44f,
-            metrics = KeyboardMetrics.FLICK,
-            density = density,
+    fun `必要な高さは 4 行ぶんプラス外周と行間`() {
+        // かな 12 キーの見た目（4 行 × 44dp + 外周 8dp + 行間 12dp）を基準にする
+        val expected = (4f * 44f + 20f) * density
+        assertEquals(expected, KeyboardLayoutCalculator.desiredHeightPx(44f, density), 1e-2f)
+
+        val kana = KeyboardLayouts.forMode(KeyboardMode.KANA)
+        val rows = kana.rows.size
+        assertEquals(4, rows)
+        val gap = KeyboardMetrics.FLICK.rowGapDp * density
+        val edge = KeyboardMetrics.FLICK.edgePaddingVerticalDp * density
+        val unit = (expected - edge * 2f - gap * (rows - 1)) / rows
+        assertEquals(44f * density, unit, 1e-2f)
+    }
+
+    @Test
+    fun `どのモードでも本体の高さが一致する`() {
+        val layouts = listOf(
+            KeyboardLayouts.forMode(KeyboardMode.KANA),
+            KeyboardLayouts.forMode(KeyboardMode.NUMBER),
+            KeyboardLayouts.alphabet(numberRow = true),
+            KeyboardLayouts.alphabet(numberRow = false),
+            KeyboardLayouts.symbolPage1(),
+            KeyboardLayouts.symbolPage2(),
+            KeyboardLayouts.alphabet(use12Key = true),
+            KeyboardLayouts.forMode(KeyboardMode.KANA, kanaArrangement = KanaArrangement.QWERTY),
+            KeyboardLayouts.alphabet(arrangement = AlphabetArrangement.DVORAK),
         )
-        assertEquals(expected, actual, 1e-2f)
+        val expected = KeyboardLayoutCalculator.desiredHeightPx(44f, density)
+        layouts.forEach { layout ->
+            assertEquals(
+                "本体の高さが違う: ${layout.mode}/${layout.inputBehavior}",
+                expected,
+                KeyboardLayoutCalculator.desiredHeightPx(44f, density),
+                1e-2f,
+            )
+            // キー矩形が実際にその高さに収まっている
+            val rects = KeyboardLayoutCalculator.computeKeyRects(
+                widthPx = 1080,
+                heightPx = expected.toInt(),
+                layout = layout,
+                metrics = KeyboardMetrics.forBehavior(layout.inputBehavior),
+                density = density,
+            )
+            val bottom = rects.last().maxOf { it.bottom }
+            val top = rects.first().minOf { it.top }
+            assertTrue("キーがはみ出している: ${layout.mode}", bottom <= expected && top >= 0f)
+        }
     }
 
     @Test
     fun `行が無いレイアウトでも高さを返す`() {
-        val actual = KeyboardLayoutCalculator.desiredHeightPx(
-            layout = KeyboardLayout(rows = emptyList()),
-            rowUnitDp = 44f,
-            metrics = KeyboardMetrics.QWERTY,
-            density = density,
-        )
-        assertEquals(240f * density, actual, 1e-2f)
+        val actual = KeyboardLayoutCalculator.desiredHeightPx(44f, density)
+        assertEquals((4f * 44f + 20f) * density, actual, 1e-2f)
         assertTrue(
             KeyboardLayoutCalculator.computeKeyRects(
                 widthPx = 0,

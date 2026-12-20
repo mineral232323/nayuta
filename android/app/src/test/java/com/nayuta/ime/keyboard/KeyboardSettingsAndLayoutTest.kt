@@ -37,13 +37,11 @@ class KeyboardSettingsAndLayoutTest {
     }
 
     @Test
-    fun twelveKeyPalettesUseUniformKeyWeightsAndHeightScale() {
+    fun twelveKeyPalettesUseUniformKeyWeightsAndRowCounts() {
         val kana = KeyboardLayouts.forMode(KeyboardMode.KANA)
         val number = KeyboardLayouts.forMode(KeyboardMode.NUMBER)
         val alpha12 = KeyboardLayouts.alphabet(use12Key = true)
 
-        assertEquals(kana.heightScale, number.heightScale, 1e-4f)
-        assertEquals(kana.heightScale, alpha12.heightScale, 1e-4f)
         assertEquals(kana.rows.size, number.rows.size)
         assertEquals(kana.rows.size, alpha12.rows.size)
 

@@ -108,6 +108,12 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
     /** 直近に適用した `/snapshot`（タップ判定とデバッグ表示に使う）。 */
     private var lastSnapshot: SessionSnapshot = SessionSnapshot()
 
+    /** 直近にキー配列へ反映した「未確定あり」の状態（ラベルの塗り替え判定用）。 */
+    private var layoutComposing: Boolean = false
+
+    /** 直近にキー配列へ反映した「文節変換中」の状態。 */
+    private var layoutSegmentConverting: Boolean = false
+
     /** 直近に `InputConnection` へ書いた未確定テキスト（文脈から差し引くため）。 */
     private var lastPreeditText: String = ""
 
@@ -130,9 +136,6 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
 
     /** `setComposingText` によるカーソル移動エコーを 1 回だけ無視するフラグ。 */
     private var awaitingSelectionEcho: Boolean = false
-
-    /** 候補バーに出しているページの先頭インデックス（タップ位置の補正に使う）。 */
-    private var candidatePageStart: Int = 0
 
     // ------------------------------------------------------------------
     // ライフサイクル
@@ -671,7 +674,13 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         submitSessionAction(InputActions.backspace, onUnhandled = { deleteOneCharBeforeCursor() })
     }
 
-    /** `⌫` の左スワイプによる単語削除（英字のみ。かなは 1 文字削除へ委譲する）。 */
+    /**
+     * `⌫` の左スワイプ。
+     *
+     * - 英字・記号: 直前の単語を削除する
+     * - かな入力・変換中: 未確定をまとめて捨てる（読みを打ち直すときに `⌫` を連打しなくて済む）
+     * - かな入力で未確定が無い: 通常の 1 文字削除
+     */
     override fun onDeleteWord() {
         if (directInputMode) {
             val result = alphabetController.onDeleteWord(currentAlphabetSettings())
@@ -679,7 +688,17 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
             updateEnglishPredictions()
             return
         }
+        if (lastSnapshot.isComposing) {
+            submitSessionReset(eraseComposing = true)
+            return
+        }
         submitSessionAction(InputActions.backspace, onUnhandled = { deleteOneCharBeforeCursor() })
+    }
+
+    /** 「変換」キーの上フリック: 文節変換中に 1 つ前の候補へ戻る。 */
+    override fun onPreviousCandidate() {
+        if (directInputMode) return
+        submitSessionAction(InputActions.previousCandidate)
     }
 
     override fun onConvert() {
@@ -838,9 +857,31 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         refreshKeyboardLayout()
     }
 
-    /** スペースバーの左右スワイプによるカーソル移動（負=左、正=右）。 */
+    /**
+     * スペースバーの左右スワイプによるカーソル移動（負=左、正=右）。
+     *
+     * - 英字・記号: エディタのカーソル（＋自動大文字化の再評価）
+     * - かなローマ字ページ: 文節変換中は注目文節、読み入力中は読みの中、未確定が無ければ
+     *   エディタのカーソルを動かす（英字ページと同じ操作で日本語も直せる）
+     */
     override fun onSpaceSwipeCursor(steps: Int) {
-        if (!directInputMode) return
+        if (steps == 0) return
+        if (!directInputMode) {
+            val snapshot = lastSnapshot
+            when {
+                snapshot.isSegmentConverting -> {
+                    val delta = if (steps < 0) -1 else 1
+                    repeat(abs(steps)) { submitSessionAction(InputActions.focusSegment(delta)) }
+                }
+
+                snapshot.isComposing -> {
+                    submitSessionAction(InputActions.moveComposingCursor(steps))
+                }
+
+                else -> sendCursorKey(if (steps < 0) FlickDirection.LEFT else FlickDirection.RIGHT)
+            }
+            return
+        }
         if (alphabetController.onSpaceSwipeCursor(steps, currentAlphabetSettings())) {
             refreshKeyboardLayout()
         }
@@ -962,6 +1003,8 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         editorContext = alphabetController.editorContext,
         arrangement = alphabetArrangement(),
         kanaArrangement = kanaArrangement(),
+        isComposing = lastSnapshot.isComposing,
+        isSegmentConverting = lastSnapshot.isSegmentConverting,
     )
 
     /** 設定値から英字配列を決める。 */
@@ -978,9 +1021,32 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         else -> KanaArrangement.FLICK
     }
 
-    /** 現在のモード・Shift 状態でキーボードを作り直す。 */
-    private fun refreshKeyboardLayout() {
-        keyboardView?.setLayout(layoutFor(mode))
+    /**
+     * 現在のモード・Shift 状態でキーボードを作り直す。
+     *
+     * @param keepPress ラベルだけが変わるとき（未確定の有無・文節変換中の切り替え）は
+     *   `true`。押下中の指の入力を取りこぼさない。
+     */
+    private fun refreshKeyboardLayout(keepPress: Boolean = false) {
+        layoutComposing = lastSnapshot.isComposing
+        layoutSegmentConverting = lastSnapshot.isSegmentConverting
+        keyboardView?.setLayout(layoutFor(mode), keepPress = keepPress)
+    }
+
+    /**
+     * 未確定の有無・文節変換中かどうかが変わったときだけキー配列を作り直す。
+     *
+     * かな 12 キーの `変換 / 空白`、Enter の `確定 / 送信・改行`、かなローマ字の
+     * `変換 / 日本語` は未確定の有無で、`◀` `▶` のフリックヒントは文節変換中かで
+     * 変わる。本体の高さは全モードで一定なので、組み直してもキーの位置は動かない。
+     */
+    private fun syncComposingLabels() {
+        if (layoutComposing == lastSnapshot.isComposing &&
+            layoutSegmentConverting == lastSnapshot.isSegmentConverting
+        ) {
+            return
+        }
+        refreshKeyboardLayout(keepPress = true)
     }
 
     /**
@@ -1076,7 +1142,6 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
             val items = update.candidates?.surfaces.orEmpty()
             uiHandler.post {
                 englishCandidates = items
-                candidatePageStart = 0
                 if (items.isEmpty()) candidateView?.clear() else candidateView?.submit(items, -1)
                 updateTopBar()
             }
@@ -1113,8 +1178,9 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
             updateEnglishPredictions()
             return
         }
-        // 日本語: Rust が注目文節の表記を差し替える（勝手に全文確定はしない）
-        submitSessionAction(InputActions.replaceSegmentCandidate(candidatePageStart + index))
+        // 日本語: Rust が注目文節の表記を差し替える
+        // （1 文節・末尾なら確定、途中なら次の文節へ進む）
+        submitSessionAction(InputActions.replaceSegmentCandidate(index))
     }
 
     // ------------------------------------------------------------------
@@ -1353,15 +1419,12 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
 
         val candidates = update.candidates
         if (candidates != null) {
-            // 1 ページ分だけ出し、タップされた候補を全体のインデックスへ戻せるようにする
-            val pageSize = candidates.pageSize.coerceAtLeast(1)
-            val pageStart = (candidates.cursor / pageSize) * pageSize
-            val page = candidates.surfaces.drop(pageStart).take(pageSize)
-            candidatePageStart = pageStart
-            val selected = (candidates.cursor - pageStart).coerceIn(0, (page.size - 1).coerceAtLeast(0))
-            candidateView?.submit(page, if (page.isEmpty()) -1 else selected)
+            // 9 件で切り捨てず全候補を横スクロールで出す（選択は自動追従）。
+            // インデックスは候補列の並びとそのまま対応する。
+            val surfaces = candidates.surfaces
+            val selected = candidates.cursor.coerceIn(0, (surfaces.size - 1).coerceAtLeast(0))
+            candidateView?.submit(surfaces, if (surfaces.isEmpty()) -1 else selected)
         } else if (!directInputMode) {
-            candidatePageStart = 0
             candidateView?.clear()
         }
 
@@ -1380,6 +1443,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         val delay = update.liveConvertAfterMs
         if (delay != null && delay > 0) scheduleLiveConvert(delay) else cancelLiveConvert()
 
+        syncComposingLabels()
         updateTopBar()
     }
 

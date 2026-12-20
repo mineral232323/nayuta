@@ -158,6 +158,9 @@ data class FunctionKey(
 enum class KeyAction {
     DELETE,
     CONVERT,
+
+    /** 文節変換中に 1 つ前の候補へ戻る（「変換」キーの上フリック）。 */
+    PREVIOUS_CANDIDATE,
     SPACE,
     MODE_TOGGLE,
     CURSOR_LEFT,
@@ -247,12 +250,11 @@ data class KeyboardRow(
 /**
  * キーボード全体のレイアウト定義。描画は FlickKeyboardView が行う。
  *
- * [heightScale] は行の高さの倍率。QWERTY のように 1 行のキーが小さい配列は
- * 1.0 未満にしてキーボード全体を低くできる。
+ * 本体の高さは [KeyboardLayoutCalculator.desiredHeightPx] がモードによらず一定に決めるので、
+ * 配列ごとに高さの倍率は持たない（行数が違う配列は行の高さを `heightWeight` で配分する）。
  */
 data class KeyboardLayout(
     val rows: List<KeyboardRow>,
-    val heightScale: Float = 1f,
     /** 入力方式。既定は FLICK（既存のかな・数字の挙動を変えない）。 */
     val inputBehavior: InputBehavior = InputBehavior.FLICK,
     /** 現在の Shift 状態（描画・テスト参照用）。 */

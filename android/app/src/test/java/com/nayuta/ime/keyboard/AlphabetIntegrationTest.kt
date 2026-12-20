@@ -173,6 +173,20 @@ class AlphabetIntegrationTest {
     }
 
     @Test
+    fun `スペース左右の矢印キーでカーソル移動が要求される`() {
+        tap("◀")
+        tap("▶")
+        tap("▶")
+
+        assertEquals(
+            listOf(FlickDirection.LEFT, FlickDirection.RIGHT, FlickDirection.RIGHT),
+            bridge.cursorMoves,
+        )
+        // 矢印キーは文字を入力しない
+        assertEquals("", editor.value())
+    }
+
+    @Test
     fun `Backspace の左スワイプで直前の単語が削除される`() {
         tap("o")
         tap("k")
@@ -231,26 +245,22 @@ class AlphabetIntegrationTest {
     // ------------------------------------------------------------------
 
     @Test
-    fun `QWERTY の高さは QWERTY の寸法トークンで計算される`() {
+    fun `英字ページの本体高さはかな 12 キーと一致する`() {
         val layout = bridge.layout()
         assertEquals(InputBehavior.QWERTY, layout.inputBehavior)
 
-        val qwertyHeight = KeyboardLayoutCalculator.desiredHeightPx(
-            layout = layout,
+        val expected = KeyboardLayoutCalculator.desiredHeightPx(
             rowUnitDp = NayutaSettings.rowUnitDp,
-            metrics = KeyboardMetrics.QWERTY,
             density = density,
         )
-        val flickHeight = KeyboardLayoutCalculator.desiredHeightPx(
-            layout = layout,
+        val kanaHeight = KeyboardLayoutCalculator.desiredHeightPx(
             rowUnitDp = NayutaSettings.rowUnitDp,
-            metrics = KeyboardMetrics.FLICK,
             density = density,
         )
 
-        // View は QWERTY 寸法（行間 6dp・外周 5dp）で測られている
-        assertEquals(qwertyHeight, view.measuredHeight.toFloat(), 0.5f)
-        assertNotEquals(qwertyHeight, flickHeight, 0.5f)
+        // モードを切り替えても本体の高さが動かない（キーの位置が跳ねない）
+        assertEquals(expected, kanaHeight, 0.01f)
+        assertEquals(expected, view.measuredHeight.toFloat(), 0.5f)
     }
 
     @Test
@@ -331,6 +341,9 @@ class AlphabetIntegrationTest {
 
         var predictions: List<String> = emptyList()
 
+        /** 矢印キー（◀ ▶）で要求されたカーソル移動の履歴。 */
+        val cursorMoves: MutableList<FlickDirection> = mutableListOf()
+
         /** 現在のモード・Shift 状態・入力欄に応じたレイアウト。 */
         fun layout(): KeyboardLayout = KeyboardLayouts.forMode(
             mode = KeyboardMode.ALPHABET,
@@ -395,7 +408,9 @@ class AlphabetIntegrationTest {
 
         override fun onModeToggle() = Unit
 
-        override fun onCursorMove(direction: FlickDirection) = Unit
+        override fun onCursorMove(direction: FlickDirection) {
+            cursorMoves.add(direction)
+        }
 
         override fun onTransformPrevious() = Unit
 

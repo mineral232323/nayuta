@@ -122,6 +122,7 @@ class CaseRunner(private val execute: (String, Json.Obj) -> Json.Obj) {
         step.obj("double_tap")?.let { return Action("double_tap", argsFrom(step, "key" to it)) }
         step.string("double_tap")?.let { return Action("double_tap", json("key" to it)) }
         step.string("type")?.let { return Action("type", json("text" to it)) }
+        step.obj("swipe")?.let { return Action("swipe", it) }
         step.string("press")?.let { return Action("press", json("action" to it)) }
         step.string("set_reading")?.let { return Action("set_reading", json("text" to it)) }
         step.int("select")?.let { return Action("select", json("index" to it)) }

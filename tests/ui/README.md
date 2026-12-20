@@ -25,6 +25,7 @@ JSON 1 ファイル = 1 ケース。実機のキーボードを**本物のタッ
 | `flick.distance_dp` | フリックの距離。18dp 未満はタップ扱いになる（閾値のテスト） |
 | `flick.hold_ms` | 押し続ける時間 |
 | `tap` / `long_press` / `double_tap` | キーのタップ・長押し・ダブルタップ |
+| `swipe` | `{"swipe": {"key": "⌫", "dx_dp": -40, "dy_dp": 0, "steps": 5}}`。キーに指を置いて滑らせる（`⌫` の左スワイプ等） |
 | `type` | 読みを直接入れる（UI を介さない） |
 | `press` | `CONVERT` / `DELETE` / `ENTER` / `CURSOR_LEFT` / `LIVE_CONVERT` など |
 | `set_reading` | 読みを置き換える（セットアップ用） |

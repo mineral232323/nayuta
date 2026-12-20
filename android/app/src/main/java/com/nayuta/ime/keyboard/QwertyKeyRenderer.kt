@@ -127,7 +127,7 @@ class QwertyKeyRenderer(
         }
     }
 
-    /** キー面を描く。QWERTY では下端 1dp の薄いエッジを敷いて立体感を出す。 */
+    /** キー面を描く（立体エッジ・配色は 12 キーと共通の [KeySurfaceRenderer]）。 */
     private fun drawKeySurface(
         canvas: Canvas,
         rect: RectF,
@@ -136,57 +136,21 @@ class QwertyKeyRenderer(
         radius: Float,
         metrics: KeyboardMetrics,
     ) {
-        if (metrics.drawKeyElevationEdge) {
-            shadowPaint.color = KeyboardColors.keyBottomShadow
-            val edge = dp(1f)
-            canvas.drawRoundRect(
-                rect.left,
-                rect.top + edge,
-                rect.right,
-                rect.bottom + edge,
-                radius,
-                radius,
-                shadowPaint,
-            )
-        }
-        surfacePaint.color = fillColorOf(key, pressed)
-        canvas.drawRoundRect(rect, radius, radius, surfacePaint)
-    }
-
-    /** [KeyVisualStyle] に応じたキー面の色。 */
-    private fun fillColorOf(key: KeySpec, pressed: Boolean): Int = when (key) {
-        is FunctionKey -> when (key.visualStyle) {
-            KeyVisualStyle.NORMAL ->
-                if (pressed) KeyboardColors.keyPressed else KeyboardColors.key
-
-            KeyVisualStyle.FUNCTION ->
-                if (pressed) KeyboardColors.functionKeyPressed else KeyboardColors.functionKey
-
-            KeyVisualStyle.ACCENT ->
-                if (pressed) KeyboardColors.accentKeyPressed else KeyboardColors.accentKey
-
-            KeyVisualStyle.ACTIVE ->
-                if (pressed) KeyboardColors.activeKeyPressed else KeyboardColors.activeKey
-
-            KeyVisualStyle.LOCKED ->
-                if (pressed) KeyboardColors.lockedKeyPressed else KeyboardColors.lockedKey
-        }
-
-        is FlickKey -> if (pressed) KeyboardColors.keyPressed else KeyboardColors.key
-        is SpacerKey -> KeyboardColors.keyboardBackground
+        KeySurfaceRenderer.drawKeySurface(
+            canvas = canvas,
+            rect = rect,
+            key = key,
+            pressed = pressed,
+            radius = radius,
+            metrics = metrics,
+            fillPaint = surfacePaint,
+            edgePaint = shadowPaint,
+            density = density,
+        )
     }
 
     /** [KeyVisualStyle] に応じた文字色。 */
-    private fun textColorOf(key: KeySpec): Int = when (key) {
-        is FunctionKey -> when (key.visualStyle) {
-            KeyVisualStyle.ACCENT -> KeyboardColors.accentKeyText
-            KeyVisualStyle.ACTIVE -> KeyboardColors.activeKeyText
-            KeyVisualStyle.LOCKED -> KeyboardColors.lockedKeyText
-            KeyVisualStyle.NORMAL, KeyVisualStyle.FUNCTION -> KeyboardColors.keyText
-        }
-
-        else -> KeyboardColors.keyText
-    }
+    private fun textColorOf(key: KeySpec): Int = KeySurfaceRenderer.textColorOf(key)
 
     /**
      * 1 文字キーのラベル。
@@ -251,7 +215,7 @@ class QwertyKeyRenderer(
         } else {
             functionLabelPaint.color = textColor
             val isSingleSymbol = key.label.length == 1
-            val textSp = if (isSingleSymbol) ICON_FUNCTION_LABEL_SP else metrics.functionLabelSp
+            val textSp = if (isSingleSymbol) metrics.iconLabelSp else metrics.functionLabelSp
             functionLabelPaint.textSize = sp(textSp)
             drawFittedText(canvas, key.label, rect, functionLabelPaint, rect.centerY())
         }
@@ -266,27 +230,14 @@ class QwertyKeyRenderer(
 
     /** Enter（改行）キーの折れ矢印アイコンをベクターパスで描く。 */
     private fun drawReturnIcon(canvas: Canvas, rect: RectF, color: Int) {
-        val cx = rect.centerX()
-        val cy = rect.centerY()
-        val rightX = cx + dp(8f)
-        val leftX = cx - dp(8f)
-        val topY = cy - dp(5f)
-        val midY = cy + dp(1.5f)
-        val head = dp(4.5f)
-
-        iconPath.reset()
-        // 右上から下に降りて左へ伸びる軸
-        iconPath.moveTo(rightX, topY)
-        iconPath.lineTo(rightX, midY)
-        iconPath.lineTo(leftX, midY)
-        // 左向きの矢じり
-        iconPath.moveTo(leftX + head, midY - head)
-        iconPath.lineTo(leftX, midY)
-        iconPath.lineTo(leftX + head, midY + head)
-
-        iconStrokePaint.color = color
-        iconStrokePaint.strokeWidth = dp(2.1f)
-        canvas.drawPath(iconPath, iconStrokePaint)
+        KeySurfaceRenderer.drawReturnIcon(
+            canvas = canvas,
+            rect = rect,
+            color = color,
+            strokePaint = iconStrokePaint,
+            path = iconPath,
+            density = density,
+        )
     }
 
     /** スペースバーの左右スワイプ中に、カーソル移動中であることを示す薄い矢印。 */
@@ -315,12 +266,7 @@ class QwertyKeyRenderer(
         )
     }
 
-    /**
-     * キー幅の 82% に収まるよう [paint] の文字サイズを縮小して中央に描く。
-     *
-     * `"123"` / `"Space"` / `"検索"` / `"=<"` のような 2 文字以上のラベルでも
-     * 幅 320dp の小さい画面ではみ出さないようにするための処理。
-     */
+    /** キー幅に収まるよう文字サイズを縮めて中央に描く（12 キーと共通の実装）。 */
     private fun drawFittedText(
         canvas: Canvas,
         text: String,
@@ -328,19 +274,14 @@ class QwertyKeyRenderer(
         paint: Paint,
         centerY: Float,
     ) {
-        val baseSize = paint.textSize
-        val maxWidth = rect.width() * 0.82f
-        var size = baseSize
-        var width = paint.measureText(text)
-        // 収まるまで段階的に縮める（文字数が多いラベルでも 1〜2 回で決まる）。
-        repeat(4) {
-            if (width <= maxWidth || size <= dp(7f)) return@repeat
-            size *= (maxWidth / width).coerceIn(0.5f, 1f)
-            paint.textSize = size
-            width = paint.measureText(text)
-        }
-        canvas.drawText(text, rect.centerX(), centerYFor(paint, centerY), paint)
-        paint.textSize = baseSize
+        KeySurfaceRenderer.drawFittedText(
+            canvas = canvas,
+            text = text,
+            rect = rect,
+            paint = paint,
+            centerY = centerY,
+            minSizePx = dp(7f),
+        )
     }
 
     // ------------------------------------------------------------------
@@ -359,21 +300,13 @@ class QwertyKeyRenderer(
         textWidthPx: Float,
         viewWidthPx: Float,
         topOverflowAllowancePx: Float,
-    ): RectF {
-        val normalHeight = dp(BALLOON_HEIGHT_DP)
-        val compactHeight = dp(COMPACT_BALLOON_HEIGHT_DP)
-        val gap = dp(8f)
-        val minTop = -topOverflowAllowancePx + dp(2f)
-
-        val normalTop = anchor.top - normalHeight - gap
-        // 上部へはみ出せず、通常サイズではキーの上端より下にしか置けない場合だけ縮める。
-        val useCompact = topOverflowAllowancePx < dp(44f) && normalTop < dp(2f)
-        val height = if (useCompact) compactHeight else normalHeight
-        val top = (anchor.top - height - gap).coerceAtLeast(minTop)
-
-        val left = clampLeft(anchor.centerX(), textWidthPx, viewWidthPx)
-        return RectF(left, top, left + textWidthPx, top + height)
-    }
+    ): RectF = KeySurfaceRenderer.computeBalloonRect(
+        anchor = anchor,
+        widthPx = textWidthPx,
+        viewWidthPx = viewWidthPx,
+        topOverflowAllowancePx = topOverflowAllowancePx,
+        density = density,
+    )
 
     /** 押している文字を出す Gboard 風バルーン。 */
     private fun drawBalloon(
@@ -494,44 +427,20 @@ class QwertyKeyRenderer(
     // 共通処理
     // ------------------------------------------------------------------
 
-    /** 影を 3 層の半透明角丸で近似する（ShadowLayer に頼らずハードウェア描画で軽く済む）。 */
+    /** 影を 3 層の半透明角丸で近似する（12 キーのバルーンと同じ実装）。 */
     private fun drawShadow(canvas: Canvas, rect: RectF, radius: Float) {
-        for (layer in 3 downTo 1) {
-            val grow = dp(1.2f) * layer
-            shadowPaint.color = KeyboardColors.balloonShadow
-            canvas.drawRoundRect(
-                rect.left - grow,
-                rect.top - grow + dp(1.5f),
-                rect.right + grow,
-                rect.bottom + grow + dp(1.5f),
-                radius + grow,
-                radius + grow,
-                shadowPaint,
-            )
-        }
-    }
-
-    /** ポップアップ・バルーンの左端を View 内に収める。 */
-    private fun clampLeft(centerX: Float, width: Float, viewWidthPx: Float): Float {
-        val maxLeft = (viewWidthPx - width - dp(4f)).coerceAtLeast(dp(4f))
-        return (centerX - width / 2f).coerceIn(dp(4f), maxLeft)
+        KeySurfaceRenderer.drawShadow(canvas, rect, radius, shadowPaint, density)
     }
 
     /** テキストの縦中心を [centerY] に合わせるためのベースライン。 */
     private fun centerYFor(paint: Paint, centerY: Float): Float =
-        centerY - (paint.ascent() + paint.descent()) / 2f
+        KeySurfaceRenderer.centerYFor(paint, centerY)
 
     private fun dp(value: Float): Float = value * density
 
     private fun sp(value: Float): Float = value * scaledDensity
 
     private companion object {
-        /** バルーンの高さ（dp）。 */
-        const val BALLOON_HEIGHT_DP = 44f
-
-        /** 上部へはみ出せないときのコンパクトバルーンの高さ（dp）。 */
-        const val COMPACT_BALLOON_HEIGHT_DP = 34f
-
         /** バルーンの文字サイズ（sp）。 */
         const val BALLOON_TEXT_SP = 21f
 
@@ -540,8 +449,5 @@ class QwertyKeyRenderer(
 
         /** 長押しポップアップの文字サイズ（sp）。 */
         const val POPUP_TEXT_SP = 20f
-
-        /** 1 文字のアイコン機能キー（✓ / ⇧ / ⌫ 等）の文字サイズ（sp）。 */
-        const val ICON_FUNCTION_LABEL_SP = 19f
     }
 }

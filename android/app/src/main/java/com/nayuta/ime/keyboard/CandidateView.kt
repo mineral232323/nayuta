@@ -81,16 +81,31 @@ class CandidateView @JvmOverloads constructor(
             candidateViews.add(item)
             container.addView(item)
         }
-        if (selectedIndex == 0) {
-            post { scrollTo(0, 0) }
-        }
+        post { scrollToSelected(selectedIndex) }
     }
 
     /** 候補列はそのままに、選択位置だけ動かす（変換キーでの巡回用）。 */
     fun updateSelection(selectedIndex: Int) {
+        lastSelectedIndex = selectedIndex
         candidateViews.forEachIndexed { index, view ->
             applySelection(view, index == selectedIndex)
         }
+        scrollToSelected(selectedIndex)
+    }
+
+    /**
+     * 選択中の候補が横スクロールの中央付近に来るよう追従する。
+     *
+     * 変換キーで候補を巡回したとき、選択中のピルが画面外に残らないようにする。
+     */
+    private fun scrollToSelected(selectedIndex: Int) {
+        if (selectedIndex < 0) return
+        val view = candidateViews.getOrNull(selectedIndex) ?: return
+        val viewport = width - dp(6f).toInt() * 2
+        if (viewport <= 0) return
+        val centered = view.left - (viewport - view.width) / 2
+        val maxScroll = (container.width - viewport).coerceAtLeast(0)
+        smoothScrollTo(centered.coerceIn(0, maxScroll), 0)
     }
 
     fun clear() = submit(emptyList(), 0)

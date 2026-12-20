@@ -14,6 +14,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.View
+import kotlin.math.abs
 
 /**
  * 12 キーフリック配列を自前で描画・入力処理する View。
@@ -68,8 +69,11 @@ class FlickKeyboardView @JvmOverloads constructor(
         /** スペースバーの左右スワイプによるカーソル移動（負=左、正=右）。 */
         fun onSpaceSwipeCursor(steps: Int) {}
 
-        /** Backspace 左スワイプによる単語削除。 */
+        /** Backspace 左スワイプによる単語削除（かな入力中は未確定の一括破棄）。 */
         fun onDeleteWord() {}
+
+        /** 文節変換中に 1 つ前の候補へ戻る（「変換」キーの上フリック）。既定は何もしない。 */
+        fun onPreviousCandidate() {}
 
         /** 長押しポップアップで選ばれた文字列の入力。既定では [onText] にフォールバック。 */
         fun onPopupText(text: String) {
@@ -183,6 +187,16 @@ class FlickKeyboardView @JvmOverloads constructor(
         textAlign = Paint.Align.CENTER
         typeface = sansMedium
     }
+    private val iconStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val iconPath = android.graphics.Path()
+
+    /** 入力方式ごとの寸法トークン（かな・数字テンキーは [InputBehavior.FLICK]）。 */
+    private val metrics: KeyboardMetrics
+        get() = KeyboardMetrics.forBehavior(layout.inputBehavior)
 
     // ---- 押下状態 ----
     private var pressedRow = -1
@@ -207,6 +221,9 @@ class FlickKeyboardView @JvmOverloads constructor(
         }
     }
 
+    /** `⌫` の左スワイプを実行済みか（UP で通常の削除を重ねないため）。 */
+    private var deleteSwiped = false
+
     /** 直前のタップ位置と時刻（ダブルタップ判定用）。 */
     private var lastTapRow = -1
     private var lastTapCol = -1
@@ -223,9 +240,16 @@ class FlickKeyboardView @JvmOverloads constructor(
     // 公開 API
     // ------------------------------------------------------------------
 
-    fun setLayout(layout: KeyboardLayout) {
+    /**
+     * キー配列を差し替える。
+     *
+     * @param keepPress 押下中・ジェスチャー中の状態を残すか。ラベル（`変換 / 空白`、
+     *   `確定` など）だけが変わってキーの形が同じ組み直しでは `true` を渡す。
+     *   ロールオーバー入力の途中で配列が組み直されても、2 本目の指の入力が消えない。
+     */
+    fun setLayout(layout: KeyboardLayout, keepPress: Boolean = false) {
         this.layout = layout
-        clearPressed()
+        if (!keepPress) clearPressed()
         // Shift タップのたびにレイアウトが作り直されるため、ここで CapsLock の
         // ダブルタップ履歴を消してはいけない（1 回目のタップで履歴が消えて
         // 2 回目がダブルタップにならない）。
@@ -282,13 +306,10 @@ class FlickKeyboardView @JvmOverloads constructor(
         setMeasuredDimension(width, desiredHeight().toInt())
     }
 
-    private fun desiredHeight(): Float =
-        KeyboardLayoutCalculator.desiredHeightPx(
-            layout = layout,
-            rowUnitDp = com.nayuta.ime.NayutaSettings.rowUnitDp,
-            metrics = KeyboardMetrics.forBehavior(layout.inputBehavior),
-            density = resources.displayMetrics.density,
-        )
+    private fun desiredHeight(): Float = KeyboardLayoutCalculator.desiredHeightPx(
+        rowUnitDp = com.nayuta.ime.NayutaSettings.rowUnitDp,
+        density = resources.displayMetrics.density,
+    )
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
@@ -343,41 +364,35 @@ class FlickKeyboardView @JvmOverloads constructor(
         drawBalloonIfNeeded(canvas)
     }
 
+    /**
+     * キー面。立体エッジと配色は QWERTY と共通の [KeySurfaceRenderer] に任せる
+     * （モードを切り替えてもキーの材質が変わらないようにする）。
+     */
     private fun drawKeyBackground(canvas: Canvas, rect: RectF, key: KeySpec, isPressedKey: Boolean) {
-        keyPaint.color = when (key) {
-            is FunctionKey -> when (key.visualStyle) {
-                KeyVisualStyle.NORMAL ->
-                    if (isPressedKey) KeyboardColors.keyPressed else KeyboardColors.key
-
-                KeyVisualStyle.FUNCTION ->
-                    if (isPressedKey) {
-                        KeyboardColors.functionKeyPressed
-                    } else {
-                        KeyboardColors.functionKey
-                    }
-
-                KeyVisualStyle.ACCENT ->
-                    if (isPressedKey) KeyboardColors.accentKeyPressed else KeyboardColors.accentKey
-
-                KeyVisualStyle.ACTIVE ->
-                    if (isPressedKey) KeyboardColors.activeKeyPressed else KeyboardColors.activeKey
-
-                KeyVisualStyle.LOCKED ->
-                    if (isPressedKey) KeyboardColors.lockedKeyPressed else KeyboardColors.lockedKey
-            }
-
-            else -> if (isPressedKey) KeyboardColors.keyPressed else KeyboardColors.key
-        }
-        canvas.drawRoundRect(rect, keyCornerRadius, keyCornerRadius, keyPaint)
+        KeySurfaceRenderer.drawKeySurface(
+            canvas = canvas,
+            rect = rect,
+            key = key,
+            pressed = isPressedKey,
+            radius = keyCornerRadius,
+            metrics = metrics,
+            fillPaint = keyPaint,
+            edgePaint = shadowPaint,
+            density = resources.displayMetrics.density,
+        )
     }
 
     private fun drawFlickKey(canvas: Canvas, rect: RectF, key: FlickKey, isPressedKey: Boolean) {
-        val centerX = rect.centerX()
-        val centerY = rect.centerY()
-
-        labelPaint.textSize = sp(20f)
+        labelPaint.textSize = sp(metrics.letterLabelSp)
         labelPaint.color = KeyboardColors.keyText
-        canvas.drawText(key.label, centerX, baselineFor(labelPaint, centerY), labelPaint)
+        KeySurfaceRenderer.drawFittedText(
+            canvas = canvas,
+            text = key.label,
+            rect = rect,
+            paint = labelPaint,
+            centerY = rect.centerY(),
+            minSizePx = dp(11f),
+        )
 
         drawSubLabels(canvas, rect, isPressedKey, key.subLabels)
     }
@@ -408,36 +423,58 @@ class FlickKeyboardView @JvmOverloads constructor(
         }
     }
 
+    /**
+     * 機能キーのラベル。
+     *
+     * 1 文字のアイコン（`⌫` `✓` `◀` `▶` `⇧`）は英字面と同じ大きさ（[KeyboardMetrics.iconLabelSp]）、
+     * 2 文字以上のラベル（`変換` `空白` `確定` `検索`）はキー幅に収まるよう自動縮小する。
+     * 改行の `↵` は端末フォントに頼らずベクターで描く。
+     */
     private fun drawFunctionKey(
         canvas: Canvas,
         rect: RectF,
         key: FunctionKey,
         isPressedKey: Boolean,
     ) {
-        functionLabelPaint.textSize = sp(13.5f)
-        val textColor = when (key.visualStyle) {
-            KeyVisualStyle.ACCENT -> KeyboardColors.accentKeyText
-            KeyVisualStyle.ACTIVE -> KeyboardColors.activeKeyText
-            KeyVisualStyle.LOCKED -> KeyboardColors.lockedKeyText
-            KeyVisualStyle.NORMAL, KeyVisualStyle.FUNCTION -> KeyboardColors.keyText
-        }
-        if (isModeToggleKey(key)) {
-            drawModeToggleLabel(
-                canvas = canvas,
-                rect = rect,
-                paint = functionLabelPaint,
-                mode = layout.mode,
-                defaultColor = textColor,
-                minSizePx = dp(7f),
-            )
-        } else {
-            functionLabelPaint.color = textColor
-            canvas.drawText(
-                key.label,
-                rect.centerX(),
-                baselineFor(functionLabelPaint, rect.centerY()),
-                functionLabelPaint,
-            )
+        val textColor = KeySurfaceRenderer.textColorOf(key)
+        when {
+            key.action == KeyAction.ENTER && key.label == "↵" -> {
+                KeySurfaceRenderer.drawReturnIcon(
+                    canvas = canvas,
+                    rect = rect,
+                    color = textColor,
+                    strokePaint = iconStrokePaint,
+                    path = iconPath,
+                    density = resources.displayMetrics.density,
+                )
+            }
+
+            isModeToggleKey(key) -> {
+                functionLabelPaint.textSize = sp(metrics.functionLabelSp)
+                drawModeToggleLabel(
+                    canvas = canvas,
+                    rect = rect,
+                    paint = functionLabelPaint,
+                    mode = layout.mode,
+                    defaultColor = textColor,
+                    minSizePx = dp(7f),
+                )
+            }
+
+            else -> {
+                functionLabelPaint.color = textColor
+                functionLabelPaint.textSize = sp(
+                    if (key.label.length == 1) metrics.iconLabelSp else metrics.functionLabelSp,
+                )
+                KeySurfaceRenderer.drawFittedText(
+                    canvas = canvas,
+                    text = key.label,
+                    rect = rect,
+                    paint = functionLabelPaint,
+                    centerY = rect.centerY(),
+                    minSizePx = dp(7f),
+                )
+            }
         }
         if (key.flickLabels.isNotEmpty()) {
             drawSubLabels(canvas, rect, isPressedKey, key.flickLabels.toList())
@@ -457,29 +494,24 @@ class FlickKeyboardView @JvmOverloads constructor(
 
         balloonTextPaint.textSize = sp(21f)
         val horizontalPadding = dp(16f)
-        val balloonHeight = dp(44f)
         val width = balloonTextPaint.measureText(text) + horizontalPadding * 2
-        val maxLeft = (this.width - width - dp(4f)).coerceAtLeast(dp(4f))
-        val left = (anchor.centerX() - width / 2).coerceIn(dp(4f), maxLeft)
-        // 最上段のキーでは上に出すと画面外になるので、キーの上端付近に重ねる。
-        val top = (anchor.top - balloonHeight - dp(8f)).coerceAtLeast(dp(2f))
-        val bubble = RectF(left, top, left + width, top + balloonHeight)
-        val radius = dp(13f)
+        // 上部バー（候補バー）が出ているときは、その帯へはみ出して指に隠れない位置へ出す。
+        val bubble = KeySurfaceRenderer.computeBalloonRect(
+            anchor = anchor,
+            widthPx = width,
+            viewWidthPx = this.width.toFloat(),
+            topOverflowAllowancePx = topOverflowAllowancePx,
+            density = resources.displayMetrics.density,
+        )
+        val radius = KeySurfaceRenderer.balloonRadius(resources.displayMetrics.density)
 
-        // 影（3 層の半透明角丸）
-        for (layer in 3 downTo 1) {
-            val grow = dp(1.2f) * layer
-            shadowPaint.color = KeyboardColors.balloonShadow
-            canvas.drawRoundRect(
-                bubble.left - grow,
-                bubble.top - grow + dp(1.5f),
-                bubble.right + grow,
-                bubble.bottom + grow + dp(1.5f),
-                radius + grow,
-                radius + grow,
-                shadowPaint,
-            )
-        }
+        KeySurfaceRenderer.drawShadow(
+            canvas = canvas,
+            rect = bubble,
+            radius = radius,
+            paint = shadowPaint,
+            density = resources.displayMetrics.density,
+        )
 
         keyPaint.color = KeyboardColors.balloonBackground
         canvas.drawRoundRect(bubble, radius, radius, keyPaint)
@@ -517,79 +549,153 @@ class FlickKeyboardView @JvmOverloads constructor(
         }
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                val hit = hitTest(event.x, event.y) ?: return false
-                downTime = event.eventTime
-                // 削除キーは長押しで連続削除
-                val pressedKey = layout.rows.getOrNull(hit.first)?.keys?.getOrNull(hit.second)
-                if (pressedKey is FunctionKey && pressedKey.action == KeyAction.DELETE) {
-                    repeatStarted = false
-                    repeatHandler.postDelayed(repeatDelete, LONG_PRESS_MS)
-                }
-                pressedRow = hit.first
-                pressedCol = hit.second
-                pressedDirection = FlickDirection.CENTER
-                downX = event.x
-                downY = event.y
-                activePointerId = event.getPointerId(0)
-                isPressed = true
-                haptic(HapticFeedbackConstants.VIRTUAL_KEY)
-                invalidate()
-                return true
+                val index = event.actionIndex
+                return startPress(
+                    pointerId = event.getPointerId(index),
+                    x = event.getX(index),
+                    y = event.getY(index),
+                    eventTime = event.eventTime,
+                )
             }
 
-            MotionEvent.ACTION_MOVE -> {
-                if (pressedRow < 0) return false
-                val index = event.findPointerIndex(activePointerId)
-                if (index < 0) return false
-                val pressedKey = layout.rows.getOrNull(pressedRow)?.keys?.getOrNull(pressedCol)
-                // フリック出力・フリック動作を持たないキー（数字キー・通常の機能キー等）では
-                // 指が少し動いてもフリック判定に吸われないよう常に CENTER を維持する（#17）
-                if (!hasFlick(pressedKey)) return true
-                val direction = directionFor(
-                    event.getX(index) - downX,
-                    event.getY(index) - downY,
+            // ロールオーバー: 1 本目が離れる前に 2 本目が着地したら、1 本目を今の方向で
+            // 確定してから 2 本目の押下を始める（両手交互フリック・高速連打の入力抜け対策）。
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                if (isPressed) commitPress(event.eventTime)
+                val index = event.actionIndex
+                return startPress(
+                    pointerId = event.getPointerId(index),
+                    x = event.getX(index),
+                    y = event.getY(index),
+                    eventTime = event.eventTime,
                 )
-                if (direction != pressedDirection) {
-                    pressedDirection = direction
-                    haptic(HapticFeedbackConstants.KEYBOARD_TAP)
-                    invalidate()
-                }
+            }
+
+            MotionEvent.ACTION_MOVE -> return handleFlickMove(event)
+
+            MotionEvent.ACTION_POINTER_UP -> {
+                val index = event.actionIndex
+                if (event.getPointerId(index) != activePointerId) return true
+                commitPress(event.eventTime)
                 return true
             }
 
             MotionEvent.ACTION_UP -> {
-                if (pressedRow < 0) return false
-                val rowIndex = pressedRow
-                val columnIndex = pressedCol
-                val direction = pressedDirection
-                // 長押し扱いにするのは「指が動いていない（CENTER）とき」だけ。
-                // ゆっくりフリックした場合に方向が捨てられて中央の文字が出るのを防ぐ。
-                val longPress = event.eventTime - downTime > LONG_PRESS_MS &&
-                    direction == FlickDirection.CENTER
-                repeatHandler.removeCallbacks(repeatDelete)
-                val repeated = repeatStarted
-                repeatStarted = false
-                clearPressed()
-                if (repeated) {
-                    return true
-                }
-                if (longPress) {
-                    emitLongPress(rowIndex, columnIndex)
-                } else {
-                    emit(rowIndex, columnIndex, direction)
-                }
+                if (!isPressed) return false
+                commitPress(event.eventTime)
                 performClick()
                 return true
             }
 
             MotionEvent.ACTION_CANCEL -> {
-                repeatHandler.removeCallbacks(repeatDelete)
-                repeatStarted = false
-                clearPressed()
+                cancelPress()
                 return true
             }
         }
         return super.onTouchEvent(event)
+    }
+
+    /**
+     * 押下開始。ヒットしたキーが無ければ false。
+     *
+     * 指の本数は 1 本目でも 2 本目以降でも同じ扱いにする（[activePointerId] だけを見る）。
+     */
+    private fun startPress(pointerId: Int, x: Float, y: Float, eventTime: Long): Boolean {
+        val hit = hitTest(x, y)
+        if (hit == null) {
+            cancelPress()
+            return false
+        }
+        repeatHandler.removeCallbacks(repeatDelete)
+        repeatStarted = false
+        deleteSwiped = false
+        val pressedKey = layout.rows.getOrNull(hit.first)?.keys?.getOrNull(hit.second)
+        // 削除キーは長押しで連続削除
+        if (pressedKey is FunctionKey && pressedKey.action == KeyAction.DELETE) {
+            repeatHandler.postDelayed(repeatDelete, LONG_PRESS_MS)
+        }
+        pressedRow = hit.first
+        pressedCol = hit.second
+        pressedDirection = FlickDirection.CENTER
+        downX = x
+        downY = y
+        downTime = eventTime
+        activePointerId = pointerId
+        isPressed = true
+        haptic(HapticFeedbackConstants.VIRTUAL_KEY)
+        invalidate()
+        return true
+    }
+
+    /**
+     * 押下中のキーを確定して入力する。
+     *
+     * 長押し扱いにするのは「指が動いていない（CENTER）とき」だけ。ゆっくりフリックした
+     * 場合に方向が捨てられて中央の文字が出るのを防ぐ。連続削除・スワイプ削除として
+     * 処理済みの押下では、UP で余計な入力を出さない。
+     */
+    private fun commitPress(eventTime: Long) {
+        if (!isPressed) return
+        val rowIndex = pressedRow
+        val columnIndex = pressedCol
+        val direction = pressedDirection
+        val longPress = eventTime - downTime > LONG_PRESS_MS && direction == FlickDirection.CENTER
+        repeatHandler.removeCallbacks(repeatDelete)
+        val consumed = repeatStarted || deleteSwiped
+        repeatStarted = false
+        deleteSwiped = false
+        clearPressed()
+        if (consumed) return
+        if (longPress) {
+            emitLongPress(rowIndex, columnIndex)
+        } else {
+            emit(rowIndex, columnIndex, direction)
+        }
+    }
+
+    /** 押下・ジェスチャーの状態を捨てる（入力はしない）。 */
+    private fun cancelPress() {
+        repeatHandler.removeCallbacks(repeatDelete)
+        repeatStarted = false
+        deleteSwiped = false
+        clearPressed()
+    }
+
+    /**
+     * 指の移動。フリック方向の更新と、`⌫` の左スワイプ（未確定の一括破棄）を扱う。
+     */
+    private fun handleFlickMove(event: MotionEvent): Boolean {
+        if (!isPressed) return false
+        val index = event.findPointerIndex(activePointerId)
+        if (index < 0) return false
+        val key = layout.rows.getOrNull(pressedRow)?.keys?.getOrNull(pressedCol)
+        val dx = event.getX(index) - downX
+        val dy = event.getY(index) - downY
+
+        // ⌫ の左スワイプ: 未確定をまとめて捨てる（英字ページの単語削除と同じ操作）。
+        if (!deleteSwiped && key is FunctionKey && key.supportsSwipeDelete &&
+            com.nayuta.ime.NayutaSettings.deleteSwipeWordEnabled &&
+            !repeatStarted && abs(dx) > abs(dy) && -dx >= dp(DELETE_SWIPE_START_DP)
+        ) {
+            deleteSwiped = true
+            repeatHandler.removeCallbacks(repeatDelete)
+            listener?.onDeleteWord()
+            haptic(HapticFeedbackConstants.KEYBOARD_TAP)
+            invalidate()
+            return true
+        }
+        if (deleteSwiped) return true
+
+        // フリック出力・フリック動作を持たないキー（数字キー・通常の機能キー等）では
+        // 指が少し動いてもフリック判定に吸われないよう常に CENTER を維持する（#17）
+        if (!hasFlick(key)) return true
+        val direction = directionFor(dx, dy)
+        if (direction != pressedDirection) {
+            pressedDirection = direction
+            haptic(HapticFeedbackConstants.KEYBOARD_TAP)
+            invalidate()
+        }
+        return true
     }
 
     override fun performClick(): Boolean {
@@ -703,22 +809,21 @@ class FlickKeyboardView @JvmOverloads constructor(
         is SpacerKey, null -> false
     }
 
+    /**
+     * キー間の隙間・外周のタップも、矩形境界までの距離が最短のキーへ吸収する。
+     *
+     * 走査順で先に当たったキーを採用する従来方式だと、4dp の隙間へ落ちたタップが
+     * 左上寄りのキーに偏っていた（QWERTY と同じ最近傍スナップに揃える）。
+     */
     private fun hitTest(x: Float, y: Float): Pair<Int, Int>? {
-        // キー間の隙間も押せるように、矩形を少し広げて判定する（タップの取りこぼし防止）。
-        val slop = dp(3f)
-        keyRects.forEachIndexed { rowIndex, rects ->
-            rects.forEachIndexed { columnIndex, rect ->
-                if (x >= rect.left - slop && x <= rect.right + slop &&
-                    y >= rect.top - slop && y <= rect.bottom + slop
-                ) {
-                    // スペーサーは押せない
-                    val key = layout.rows.getOrNull(rowIndex)?.keys?.getOrNull(columnIndex)
-                    if (key is SpacerKey) return null
-                    return rowIndex to columnIndex
-                }
-            }
-        }
-        return null
+        if (keyRects.isEmpty()) rebuildRects(width, height)
+        return KeyHitTester.hitTestQwerty(
+            x = x,
+            y = y,
+            layout = layout,
+            keyRects = keyRects,
+            maxSnapDistancePx = dp(HIT_SNAP_MAX_DP),
+        )
     }
 
     /** 長押し時の動作。未定義なら通常の入力をそのまま行う。 */
@@ -736,6 +841,7 @@ class FlickKeyboardView @JvmOverloads constructor(
         when (action) {
             KeyAction.DELETE -> listener?.onDelete()
             KeyAction.CONVERT -> listener?.onConvert()
+            KeyAction.PREVIOUS_CANDIDATE -> listener?.onPreviousCandidate()
             KeyAction.SPACE -> listener?.onSpace()
             KeyAction.MODE_TOGGLE -> listener?.onModeToggle()
             KeyAction.CURSOR_LEFT -> listener?.onCursorMove(FlickDirection.LEFT)
@@ -836,6 +942,12 @@ class FlickKeyboardView @JvmOverloads constructor(
         /** 長押しで連続削除するときの間隔。 */
         const val REPEAT_INTERVAL_MS = 60L
 
+        /** キー間の隙間・外周でスナップを許す最大距離（dp）。 */
+        const val HIT_SNAP_MAX_DP = 24f
+
+        /** `⌫` 左スワイプで一括削除を開始する距離（dp）。 */
+        const val DELETE_SWIPE_START_DP = 28f
+
         /** フリックヒントの設定値。 */
         const val HINT_SMALL = 1
         const val HINT_HIDDEN = 2
@@ -855,5 +967,5 @@ class FlickKeyboardView @JvmOverloads constructor(
 
     /** テキストの縦中心を centerY に合わせるためのベースライン。 */
     private fun baselineFor(paint: Paint, centerY: Float): Float =
-        centerY - (paint.ascent() + paint.descent()) / 2f
+        KeySurfaceRenderer.centerYFor(paint, centerY)
 }

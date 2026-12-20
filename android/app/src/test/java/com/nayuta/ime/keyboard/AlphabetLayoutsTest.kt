@@ -67,30 +67,63 @@ class AlphabetLayoutsTest {
     fun `qwerty の下段は指定どおりのキー並び`() {
         val text = KeyboardLayouts.alphabet()
         val labels = text.rows.last().keys.map { it.label }
-        assertEquals(listOf("あa", "123", ",", "Space", ".", "✓"), labels)
+        assertEquals(listOf("あa", "123", ",", "◀", "Space", "▶", ".", "✓"), labels)
 
         val email = KeyboardLayouts.alphabet(editorContext = EditorContext(fieldKind = EditorFieldKind.EMAIL))
         assertEquals(
-            listOf("あa", "123", "@", "Space", ".", "✓"),
+            listOf("あa", "123", "@", "◀", "Space", "▶", ".", "✓"),
             email.rows.last().keys.map { it.label },
         )
 
         val uri = KeyboardLayouts.alphabet(editorContext = EditorContext(fieldKind = EditorFieldKind.URI))
         assertEquals(
-            listOf("あa", "123", "/", "Space", ".", "✓"),
+            listOf("あa", "123", "/", "◀", "Space", "▶", ".", "✓"),
             uri.rows.last().keys.map { it.label },
         )
 
-        // スペースは広く・スワイプ対応・Enter はアクセント
+        // スペースはカーソルキーぶん縮むが、文字キーよりは広い・スワイプ対応・Enter はアクセント
         val space = text.rows.last().keys.filterIsInstance<FunctionKey>().first { it.action == KeyAction.SPACE }
         assertEquals("Space", space.label)
-        assertEquals(4.0f, space.widthWeight, delta)
+        assertEquals(2.2f, space.widthWeight, delta)
         assertTrue(space.supportsHorizontalSwipe)
         assertEquals(KeyVisualStyle.NORMAL, space.visualStyle)
 
         val delete = text.rows[3].keys.filterIsInstance<FunctionKey>().first { it.action == KeyAction.DELETE }
         assertTrue(delete.supportsSwipeDelete)
         assertEquals(KeyVisualStyle.FUNCTION, delete.visualStyle)
+    }
+
+    @Test
+    fun `最下段のカーソルキーはスペースを挟んで左右に動かす`() {
+        val layouts = listOf(
+            KeyboardLayouts.alphabet(),
+            KeyboardLayouts.alphabet(editorContext = EditorContext(fieldKind = EditorFieldKind.EMAIL)),
+            KeyboardLayouts.alphabet(editorContext = EditorContext(fieldKind = EditorFieldKind.URI)),
+            KeyboardLayouts.alphabet(arrangement = AlphabetArrangement.DVORAK),
+            KeyboardLayouts.symbolPage1(),
+            KeyboardLayouts.symbolPage2(),
+            KeyboardLayouts.forMode(KeyboardMode.KANA, kanaArrangement = KanaArrangement.QWERTY),
+        )
+        for (layout in layouts) {
+            val row = layout.rows.last()
+            val spaceIndex = row.keys.indexOfFirst { it is FunctionKey && it.action == KeyAction.SPACE }
+            assertTrue("スペースが無い: ${row.keys.map { it.label }}", spaceIndex > 0)
+            val left = row.keys[spaceIndex - 1] as FunctionKey
+            val right = row.keys[spaceIndex + 1] as FunctionKey
+            assertEquals(KeyAction.CURSOR_LEFT, left.action)
+            assertEquals("◀", left.label)
+            assertEquals(KeyAction.CURSOR_RIGHT, right.action)
+            assertEquals("▶", right.label)
+            // タップだけの機能キー（QWERTY はフリック方向を扱わない）
+            assertTrue(left.flickActions.isEmpty())
+            assertTrue(right.flickActions.isEmpty())
+            assertEquals(
+                "左右のカーソルキーの幅が揃っている",
+                left.widthWeight,
+                right.widthWeight,
+                delta,
+            )
+        }
     }
 
     @Test
@@ -423,12 +456,11 @@ class AlphabetLayoutsTest {
     fun `かな 12 キー配列は変更されていない`() {
         val kana = KeyboardLayouts.forMode(KeyboardMode.KANA)
         assertEquals(InputBehavior.FLICK, kana.inputBehavior)
-        assertEquals(1f, kana.heightScale, delta)
         assertEquals(
             listOf(
                 listOf("1@", "あ", "か", "さ", "⌫"),
                 listOf("◀", "た", "な", "は", "▶"),
-                listOf("数字", "ま", "や", "ら", "変換"),
+                listOf("数字", "ま", "や", "ら", "空白"),
                 listOf("あa", "小゛", "わ", "、。", "✓"),
             ),
             kana.rows.map { row -> row.keys.map { it.label } },
@@ -463,10 +495,11 @@ class AlphabetLayoutsTest {
         )
         assertEquals(InputBehavior.QWERTY, qwerty.inputBehavior)
         assertEquals(listOf("q", "w", "e", "r", "t", "y", "u", "i", "o", "p"), qwerty.rows[0].keys.map { it.label })
-        // 下段はかな用のモードキー（あa）とスペース（＝変換）をそのまま使う
+        // 下段はかな用のモードキー（あa）とスペース（＝変換。未確定なしは「日本語」）
         val bottom = qwerty.rows.last().keys.map { it.label }
         assertTrue(bottom.contains("あa"))
-        assertTrue(bottom.contains("Space"))
+        assertTrue(bottom.contains("日本語"))
+        assertTrue("かな QWERTY でもカーソルキーが要る", bottom.containsAll(listOf("◀", "▶")))
 
         // かな Dvorak は Dvorak の並び
         val dvorak = KeyboardLayouts.forMode(
@@ -484,6 +517,86 @@ class AlphabetLayoutsTest {
                 mode = KeyboardMode.ALPHABET,
                 kanaArrangement = KanaArrangement.DVORAK,
             ),
+        )
+    }
+
+    @Test
+    fun `未確定があるときは 変換 と 確定 を出す`() {
+        val idle = KeyboardLayouts.forMode(KeyboardMode.KANA, isComposing = false)
+        val composing = KeyboardLayouts.forMode(KeyboardMode.KANA, isComposing = true)
+
+        fun FunctionKey.of(layout: KeyboardLayout, action: KeyAction): FunctionKey =
+            layout.allKeys().filterIsInstance<FunctionKey>().first { it.action == action }
+
+        // 変換 / 空白（SPACE）キーと Enter キーが状態で切り替わる
+        val idleSpace = idle.rows[2].keys.last() as FunctionKey
+        assertEquals("空白", idleSpace.label)
+        assertEquals(KeyVisualStyle.NORMAL, idleSpace.visualStyle)
+        val composingSpace = composing.rows[2].keys.last() as FunctionKey
+        assertEquals("変換", composingSpace.label)
+        assertEquals(KeyVisualStyle.FUNCTION, composingSpace.visualStyle)
+
+        val idleEnter = idle.rows[3].keys.last() as FunctionKey
+        assertEquals("✓", idleEnter.label)
+        assertEquals(KeyVisualStyle.ACCENT, idleEnter.visualStyle)
+        val composingEnter = composing.rows[3].keys.last() as FunctionKey
+        assertEquals("確定", composingEnter.label)
+        assertEquals(KeyVisualStyle.ACCENT, composingEnter.visualStyle)
+
+        // 入力欄の用途（検索・送信など）は確定後だけ出る
+        val search = KeyboardLayouts.forMode(
+            mode = KeyboardMode.KANA,
+            editorContext = EditorContext(enterAction = EnterActionType.SEARCH),
+        )
+        assertEquals("検索", (search.rows[3].keys.last() as FunctionKey).label)
+        val searchComposing = KeyboardLayouts.forMode(
+            mode = KeyboardMode.KANA,
+            editorContext = EditorContext(enterAction = EnterActionType.SEARCH),
+            isComposing = true,
+        )
+        assertEquals("確定", (searchComposing.rows[3].keys.last() as FunctionKey).label)
+
+        // かなローマ字ページのスペースも未確定で「変換」になる
+        val kanaQwerty = KeyboardLayouts.forMode(
+            mode = KeyboardMode.KANA,
+            kanaArrangement = KanaArrangement.QWERTY,
+            isComposing = true,
+        )
+        assertTrue(kanaQwerty.rows.last().keys.map { it.label }.contains("変換"))
+
+        // 数字テンキーの Enter も同じ規則
+        val number = KeyboardLayouts.forMode(KeyboardMode.NUMBER, isComposing = true)
+        assertEquals("確定", (number.rows.last().keys.last() as FunctionKey).label)
+    }
+
+    @Test
+    fun `かな qwerty はホーム行の右端に長音キーを置く`() {
+        val kana = KeyboardLayouts.forMode(
+            mode = KeyboardMode.KANA,
+            numberRow = false,
+            kanaArrangement = KanaArrangement.QWERTY,
+        )
+        assertAllRowsAreTen(kana, "かな QWERTY")
+
+        // 余白は左だけにして、右端を ー に使う
+        assertEquals(
+            listOf("", "a", "s", "d", "f", "g", "h", "j", "k", "l", "ー"),
+            kana.rows[1].keys.map { it.label },
+        )
+        val longVowel = kana.rows[1].keys.last() as FlickKey
+        assertEquals("ー", longVowel.center)
+        assertEquals(listOf("〜", "…"), longVowel.longPressPopup)
+        // ー のぶんだけ英字を詰める（行の合計は 10.0 のまま）
+        assertEquals(
+            listOf(0.95f),
+            kana.rows[1].keys.filterIsInstance<FlickKey>().map { it.widthWeight }.distinct(),
+        )
+
+        // 英字ページには出さない（ローマ字かな入力のときだけのキー）
+        val alphabet = KeyboardLayouts.alphabet(numberRow = false)
+        assertTrue(
+            "英字ページに ー を出さない（実際: ${alphabet.allKeys().map { it.label }}）",
+            alphabet.allKeys().filterIsInstance<FlickKey>().none { it.label == "ー" },
         )
     }
 
@@ -559,8 +672,8 @@ class AlphabetLayoutsTest {
             listOf("⇧") + "jkxbmwv".map { it.toString() } + listOf("⌫"),
             labels[2],
         )
-        // 4 段目はスペースの左右に q と z
-        assertEquals(listOf("あa", "123", "q", "Space", "z", "✓"), labels[3])
+        // 4 段目はスペースの左右に q と z（カーソルキーはスペースを挟む）
+        assertEquals(listOf("あa", "123", "q", "◀", "Space", "▶", "z", "✓"), labels[3])
 
         // メール / URL 欄では QWERTY と同じ専用キーを出しつつ q / z を残す
         val email = KeyboardLayouts.alphabet(
@@ -569,7 +682,7 @@ class AlphabetLayoutsTest {
             editorContext = EditorContext(fieldKind = EditorFieldKind.EMAIL),
         )
         assertEquals(
-            listOf("あa", "123", "q", "Space", "@", "z", "✓"),
+            listOf("あa", "123", "q", "◀", "Space", "▶", "@", "z", "✓"),
             email.rows.last().keys.map { it.label },
         )
         val uri = KeyboardLayouts.alphabet(
@@ -578,7 +691,7 @@ class AlphabetLayoutsTest {
             editorContext = EditorContext(fieldKind = EditorFieldKind.URI),
         )
         assertEquals(
-            listOf("あa", "123", "q", "Space", "/", "z", "✓"),
+            listOf("あa", "123", "q", "◀", "Space", "▶", "/", "z", "✓"),
             uri.rows.last().keys.map { it.label },
         )
 
