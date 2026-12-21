@@ -1,0 +1,418 @@
+# Nayuta v2 長文・長尾（固有名詞・同音異義語）精度改善計画と実装手順
+
+> 前提ドキュメント:
+> - [docs/desktop/ENGINE_SPEC.md](desktop/ENGINE_SPEC.md) — 現行 v2 Hybrid 変換エンジンの契約・定数・アセット仕様
+> - [docs/v2-hybrid-integration.md](v2-hybrid-integration.md) — Stage 1（`nayuta-decoder`）＋ Stage 2（`SurfaceRefiner` Phase C）統合メモ
+> - [docs/surface-refiner.md](surface-refiner.md) — `SurfaceRefiner` の誤り検出ヘッド・候補再採点ヘッド・Mask-Predict 設計
+
+本書は、出荷アセット（合計 151.9 MB）における `ja-ime-bench` / `AJIMEE-200` の実測分析に基づき、**配布サイズ（約 152 MB）と推論速度（mean ~10 ms / p95 ~23 ms）を維持したまま、長文・未知語・同音異義語の変換精度を引き上げるための設計詳細と作業手順**をまとめる。
+
+---
+
+## 1. 現状のベースラインと課題の位置づけ
+
+出荷アセット（`nayuta_v2_p6.nv2b` 87.6 MB + `surface_refiner.onnx` 61.7 MB + 補助 2.5 MB = **151.9 MB**）のホスト x86_64 実測値（`nayuta-cli parity`、同一採点ハーネス）は以下のとおり。
+
+| ベンチマーク | Nayuta v2 Stage 1 | Nayuta v2 Stage 1+2 | sweet-zenz v1.2 small (単体) | zenz v3.1 xsmall | Nayuta 特徴 |
+|---|---:|---:|---:|---:|---|
+| `bench500` | 77.6% (388/500) | **80.2% (401/500)** | 79.4% | 74.2% | sweet と統計的に互角（McNemar `p=0.73`）、mean 10.6 ms |
+| `standard` | 88.5% (354/400) | **90.5% (362/400)** | **97.8%** | 95.0% | 別解許容時は 95.0% |
+| `holdout-2026-12` | 50.0% (42/84) | **54.8% (46/84)** | **82.1%** | 47.6% | 公開直後の Wikipedia / GitHub 長文（中央値 54 文字） |
+| `AJIMEE-200`（左文脈あり） | 67.5% (135/200) | **74.0% (148/200)** | **89.0%** | 70.0% | `with_ctx` 71.0% / `no_ctx` 77.0%（実機 Galaxy S24 と完全一致） |
+
+- **強み**: 辞書込み 151.9 MB・平均 10 ms 台という軽量・低遅延領域で、`bench500`（日常文＋数値・人名）では 181 MB 級のニューラル生成モデル（sweet-zenz）と同等の精度が出ている。
+- **課題**: 読み長が 50〜100 文字に伸びる百科・技術文（`holdout-2026-12`）や文脈依存の同音語（`AJIMEE-200`）で 15〜27 pt の差が開く。
+
+---
+
+## 2. ボトルネック診断（`holdout-2026-12` 誤り全 38 件の完全分解）
+
+`holdout-2026-12`（84 文）における Stage 1+2 の誤り **38 文すべて** について、`nayuta_v2_p6.nv2b` の `contains_pair`・ラティス DP 分解・Stage 1 ビーム探索（`max_paths` / `beam_size` 拡大）・Stage 2 発火ログを突き合わせた要因内訳は次の 4 つに分かれる。
+
+| 分類 | 件数（割合） | 代表例（正解 → 現行出力） | 真の原因 |
+|---|---:|---|---|
+| **① ラティス構築不能**（単漢字を繋いでも `.nv2b` から生成不能） | **8 件 (21.1%)** | `日東紡 → 日当帽`、`遼 → 量`、`平昌 → 平生`、`楊瓚 → 養蚕`、`菊池寛 → 菊池甘楽`（計 5 件）<br>※残り 3 件（`黄道十二宮[じゅうにぐう]`、`森陶岳[もりとうたけ]`、`1月4日[1がつ4か]`）はベンチ側の読み付与揺れ＋辞書未登録 | `.nv2b` に該当複合語だけでなく構成単漢字の読み（`ぼう→紡`、`りょう→遼`、`しょう→昌`、`かん→寛`、`とう→陶`）自体が存在しない |
+| **② 複合語・外来語として `.nv2b` 未登録**（断片継ぎ接ぎ頼みで `beam=64` でも到達不能） | **7 件 (18.4%)** | 一般複合語 2 件：`官選/公選 → 観戦/光線/高専`、`新券/みなと銀行 → 真剣/港銀行`<br>外来語・生物名 5 件：`スジコガネ → 筋黄金`、`ヘルットニエミ → 減るっとに笑み`（2 件）、`コズムワン → こず無ワン`、`ヌスクァマ → ぬすくぁま` | 二字熟語の抜け、および `boundary_katakana.onnx` のカタカナ合成が `decode_profile` 上で無効化されていることによる漢字当て字崩壊 |
+| **③ 辞書に単語登録はあるが Stage 1 の分割・探索で上位 4 経路から脱落** | **17 件 (44.7%)** | 分割負け：`飴屋(#1) → 雨+や`、`兵学(#1) → へ+医学`、`県東部 → 検討+部`、`総裁と → サイト`、`この未確定 → 好み+確定`<br>同音負け：`菜切(#3) → 百鬼`、`瞳孔(#7) → 同項`、`虹彩(#4) → 交際`、`作製(#2) → 作成`、`寄主(#4) → 機種`、`1校(#25) → 1項`、`千里`、`域`、`後`、`擁する` | 長文で全文 4 経路（`MAX_PATHS = 4`）が他文節の揺れで埋まり、Stage 2（Refiner）に正解経路が 1 本も渡っていない |
+| **④ Stage 1 上位 4 経路（`oracle@4`）に正解があり Stage 2 で取りこぼし** | **6 件 (15.8%)** | 表記揺れ 3 件：`とくに → 特に`、`体 → 身体`、`食います → 喰います`<br>Stage 2 改悪 1 件：`キノ → きの`<br>純粋な選択ミス 2 件：`ボウマン → 某マン`、`製油所 → 製油書` | Phase C のみ（全文経路選択のみ）で救える実質的な誤りは残り 2〜3 件しかない |
+
+### 2.1 診断から判明したアーキテクチャ上の死角
+
+1. **全文 N-best（`MAX_PATHS`）だけを増やしても天井はほぼ動かない**
+   - 出荷 `.nv2b` の `decode_profile` は `beam_size = 16`（`two_pass_top_paths = 6`）であり、重複除去後に残る全文経路は平均 **7.1 本**しかない。
+   - `holdout-2026-12` の `oracle@K` は `@4 = 52/84 (61.9%)` → `@8 = 54/84 (64.3%)` → `@16 = @64 = 54/84 (64.3%)` と **+2 件で完全に頭打ち**になる（`beam_size = 64` まで 4 倍に広げても `@64 = 61/84 (72.6%)`）。
+   - なお `surface_refiner.onnx` のメタデータ `cand_len = 12` は「1 候補表記あたりの最大サブワードトークン長」（`cand_ids: [B, W, K=8, cand_len=12]`）であり、経路数ではない。
+2. **すでに毎回推論している ONNX 出力が 2 箇所で死蔵されている**
+   - **死蔵①（Stage 2 のスパン別候補スコア）**: `crates/nayuta-engine/src/engine.rs` の `phase_c` は、各文節の上位 `k = 8` 個の Stage 1 辞書候補（`瞳孔`・`虹彩`・`菜切`・`作製`・`寄主` 等を含む）を毎回 `SurfaceRefiner` に渡して `err_logits[B, W]` と `cand_logits[B, W, 8]` を計算しているが、全文経路の選択（`fuse_path_score`）にしか使わず、**文節単体の表記差し替えを一切行っていない**。
+   - **死蔵②（`boundary_katakana.onnx` のカタカナ確率と境界重み）**: 毎回 494 KB の `boundary_katakana.onnx`（`has_katakana_head = 1`）を推論して `boundaries` と `katakana_probs` を `nayuta-decoder` に渡しているが、出荷 `.nv2b` の `decode_profile` が **`katakana_t13n_cost = 0.0`・`katakana_prob_threshold = 0.0`・`katakana_prob_bonus = 0.0`・`boundary_weight = 1.0`（Mozc コスト数千に対し実質ゼロ）** となっているため、`push_katakana_t13n` が一度も発火していない（`holdout` 84 文でモデル有無による出力差 0 件）。
+
+---
+
+## 3. 改善ロードマップ全体像
+
+モデルサイズとレイテンシの制約を守りつつ上記の死角を解消するため、以下の **3 フェーズ** で進める。
+
+```mermaid
+flowchart TD
+    A["現状: Stage 1 (beam=16, MAX_PATHS=4) + Stage 2 (Phase C 経路選択のみ)"]
+    B["Phase 1 (0 MB増 / 0 ms増)<br/>① boundary_katakana プロファイル有効化<br/>② 自立語限定の単漢字コスト下限"]
+    C["Phase 2 (0 MB増 / +0〜3 ms)<br/>① v2 分割粒度・コスト尺度で SurfaceRefiner FT<br/>② Phase C 勝者に対するスパン単位差し替え復活<br/>③ 同音競合スパンのカスケード省略防止"]
+    D["Phase 3 (+3〜5 MB / 0 ms増)<br/>sem_id = -1（意味ベクトル無し）での<br/>一般複合語・単漢字読み・定番固有名詞の軽量追加"]
+    A --> B --> C --> D
+```
+
+| フェーズ | 主な対象分類 | サイズ増分 | レイテンシ増分 | 触るレイヤ |
+|---|---|---:|---:|---|
+| **Phase 1** | ② カタカナ語崩壊 + ③ 不自然な 2 語分割 | **0 MB** | **0 ms** | `crates/nayuta-decoder` + `.nv2b` の `decode_profile` |
+| **Phase 2** | ③ 辞書 8 位以内だが全文 4 経路から漏れる同音語 + ④ Stage 2 選択 | **0 MB** | **0〜3 ms** | `train/*refiner*` + `crates/nayuta-engine` + `surface_refiner.onnx` |
+| **Phase 3** | ① ラティス構築不能 + ② 未登録二字熟語・固有名詞 | **+3〜5 MB** | **0 ms** | `.nv2b` 辞書ビルダ + `scripts/assets/*` |
+
+> [!IMPORTANT]
+> **データリーク防止の鉄則**: `bench500`・`standard`・`holdout-2026-12`・`AJIMEE-200` は最終テストセットとして凍結する。ハイパーパラメータ校正・学習データ作成・辞書追加語の選定で、これら 4 セットの本文や誤り語リストを直接参照してピンポイント追加してはならない（必ず Wikipedia ダンプ / Sudachi 辞書などの外部コーパス・汎用ルールから機械的に生成する）。
+
+---
+
+## 4. Phase 1 詳細手順：`boundary_katakana.onnx` 有効化と Stage 1 分割改善
+
+### 4.1 自立語限定の単漢字コスト下限（`crates/nayuta-decoder`）
+
+現行 `crates/nayuta-decoder/src/decoder.rs` の `build_lattice`（2044 行付近）にある `single_char_cost_floor` は、1 文字表記すべてに適用されるため、そのまま正値を入れると助詞（`は` `が` `を` `の` `に`）や句読点のコストまで跳ね上がり精度が崩壊する（`single_char_cost_floor = 3800` で `bench500` Stage 1 が `77.6% → 52.8%` に低下することを実測確認済み）。
+
+**変更仕様（`crates/nayuta-decoder/src/decoder.rs`）**:
+- `single_char_cost_floor` の適用対象を **「機能語・助詞ではなく（`self.is_content` 相当）、かつひらがな 1 文字素通しではない 1 文字漢字エントリ」** に限定する。
+- これにより助詞の連接を一切壊さず、`兵学 → へ + 医学`、`日東紡 → 日 + 逃亡`、`飴屋 → 雨 + や` のような「低コスト単漢字＋別語」への不自然な細分化だけを抑制する。
+
+```rust
+// crates/nayuta-decoder/src/decoder.rs (build_lattice 内)
+let surf = self.index.surface(entry.surface_id);
+let is_single_kanji = {
+    let mut chars = surf.chars();
+    match (chars.next(), chars.next()) {
+        (Some(ch), None) => !('\u{3041}'..='\u{30FF}').contains(&ch) && !is_punct_char(ch),
+        _ => false,
+    }
+};
+let is_func = self
+    .pos_is_func
+    .get(entry.left_id as usize)
+    .copied()
+    .unwrap_or(0)
+    != 0;
+if params.single_char_cost_floor > 0
+    && word_cost < params.single_char_cost_floor
+    && is_single_kanji
+    && !is_func
+{
+    word_cost = params.single_char_cost_floor;
+}
+```
+
+### 4.2 `decode_profile` のカタカナ合成・境界重み再校正
+
+出荷 `.nv2b` の `decode_profile`（48 個の `f64`、`crates/nayuta-decoder/src/ffi.rs` の `cdparams_from_profile` に対応）のうち、死蔵されている以下の 5 項目を dev セット（`hard_dev + probe_dev` ＋ 外来語を含む Wikipedia dev 文）上でグリッドサーチして更新する。
+
+| `decode_profile` 添字 | パラメータ名 | 現行出荷値 | 探索レンジ目安 | 役割 |
+|---:|---|---:|---|---|
+| `[18]` | `boundary_weight` | `1.0` | `80.0 .. 250.0` | `boundary_katakana.onnx` の境界確率 `log p` を Mozc コスト尺度に反映（語中分割の抑制） |
+| `[28]` | `katakana_t13n_cost` | `0.0` | `4800 .. 6200` | `> 0` にすることで `push_katakana_t13n` を有効化（基底カタカナ弧コスト） |
+| `[31]` | `single_char_cost_floor` | `0.0` | `2800 .. 4200` | §4.1 修正後の単漢字自立語コスト下限 |
+| `[46]` | `katakana_prob_threshold` | `0.0` | `0.55 .. 0.80` | `katakana_probs` の区間平均がこの閾値以上のとき未知カタカナ弧を合成（T3-2） |
+| `[47]` | `katakana_prob_bonus` | `0.0` | `1200.0 .. 2800.0` | 高確信カタカナ区間に対するコスト割引幅 |
+
+> [!NOTE]
+> `decoder.rs` の `push_katakana_t13n` には既に `has_common_dict` ガード（同一スパンに `word_cost < 4800` の既知語がある場合は合成しない）と `boundaries[start] >= 0.35 && boundaries[end] >= 0.35` の境界ガードが入っているため、常用漢字語が誤ってカタカナ化される副作用は抑えられている。
+
+### 4.3 プロファイル反映とビルド手順
+
+1. `.nv2b` の `decode_profile` セクション（384 bytes = `48 * f64`）を更新したら、必ずアセット軽量化・検証スクリプトを通す:
+   ```bash
+   python3 scripts/assets/slim_nv2b.py android/app/src/main/assets/dict/nayuta_v2_p6.nv2b
+   python3 scripts/assets/pack_nv2b_v2.py android/app/src/main/assets/dict/nayuta_v2_p6.nv2b
+   python3 scripts/assets/pack_nv2b_v2.py --check android/app/src/main/assets/dict/nayuta_v2_p6.nv2b
+   ```
+2. `crates/nayuta-decoder` を変更した場合はホストテストと Android `.so` 再生成を同一コミットで行う:
+   ```bash
+   cargo test --workspace
+   bash scripts/android/build-rust.sh
+   ```
+
+---
+
+## 5. Phase 2 詳細手順：`SurfaceRefiner` の v2 粒度再学習とスパン差し替え復活
+
+### 5.1 現行ハイブリッドでスパン差し替えが効かなかった 3 つの原因
+
+1. **分割粒度の不一致**: 現行 `surface_refiner.onnx`（ModernBERT-ja-70M Phase C）は旧 v1 ラティスの文節単位で学習されているが、v2 `nayuta-decoder` のエッジは形態素（単語）単位に近い。そのため `err_head`（境界認識プーリング `h_left, h_span, h_right`）の分布がずれている。
+2. **候補コストの尺度不一致**: `crates/nayuta-engine/src/engine.rs` の `refiner_span_candidates`（713 行付近）が `push(chosen, 0, &mut out)` として採用表記に仮コスト `0` を入れ、他候補には Mozc 生 `word_cost`（`4500〜7500`）を入れている。Cost-Fused 式 `fused[j] = s1_score[j] + gamma_cand * cand_logits[j]` に渡すには、採用表記自身の辞書 `word_cost` を基準にした相対コスト `-(cand_cost - chosen_cost) / SPAN_COST_DIV`（`SPAN_COST_DIV ≈ 500.0`）へ正規化する必要がある。
+3. **長文窓とカスケード省略**: `SurfaceRefiner` 学習データの多くが短文だったうえ、`max_ctx = 32` トークンで切られる。また `CASCADE_MARGIN = 2000.0` は全文合計スコア差で判定するため、長文で 1 箇所だけ大差の別候補が混ざると、他の僅差の同音異義スパン（例：`虹彩` vs `交際`）まで Stage 2 ごとスキップされる（`holdout` 誤り 38 件中 10 件がカスケード未発火）。
+
+### 5.2 v2 Stage 1 出力を使った学習データ生成手順
+
+旧 v1 ラティス（`train/build_refiner_data.py`）の代わりに、**出荷 v2 `libnayuta_decoder.so`（＋ `boundary_katakana.onnx`）でコーパスをデコードした出力**から JSONL を生成する。
+
+1. **対象コーパス構成**（目安 30 万〜50 万文）:
+   - 日常・対話・Web 文（短〜中文、`bench500` / `standard` 領域の回帰防止）：60%
+   - Wikipedia 本文・技術ドキュメントの長文（**読み 50〜110 文字**を明示的にサンプリング）：40%
+   - ※凍結テストセット 4 種と重複する記事リビジョン・文はハッシュ照合で除外する。
+2. **1 サンプルあたりの記録形式**（`train/train_surface_refiner.py` / `train/train_refiner_paths.py` 互換）:
+   - Stage 1 で `decode_with_katakana_nbest(..., max_paths=4)` を走らせる。
+   - 各経路の各エッジ `(start, end, chosen_surface, chosen_word_cost)` について、`candidates_for(span_reading, 8)` から候補列 `cands[0..K]` と正規化済み Stage 1 相対スコア `s1_scores[j] = -(cand_cost[j] - chosen_word_cost) / 500.0`（`chosen` 自身は `0.0`）を付与する。
+   - 正解文を同じスパン境界へアラインメントし、一致しないスパンに `is_err = 1`、候補内に正解表記があれば `gold_cand_idx` を付与する。
+
+### 5.3 Refiner FT → 経路ヘッド学習 → ONNX 書き出し・軽量化手順
+
+**重要**: ONNX の入出力テンソル名（8 入力・3 出力）と使用演算子を変えないことで、追跡済みの 42 op 限定 `jniLibs/arm64-v8a/libonnxruntime.so` を再ビルドせずにそのまま動かせる。
+
+```bash
+# 1. Stage 2 本体（err_head + cand_head + ReadingSpanEmb）を v2 分割・長文混合データで FT
+uv run python -m train.train_surface_refiner \
+    --arch modernbert-70m \
+    --use-reading-emb --mid-no-sep \
+    --p-ctx-slice 0.5 --p-cmlm 0.3 \
+    --margin-weight 0.2 --margin 0.5 \
+    --train logs/refiner_v2/train_spans.jsonl \
+    --out logs/refiner_v2/modernbert_70m_v2span.pt \
+    --epochs 2
+
+# 2. Phase C 経路比較ヘッド（path_head + path_w_*）を v2 4-best 経路データで学習
+#    （補助損失 --aux-refiner-weight 0.3 で err_head / cand_head の校正を維持する）
+uv run python -m train.train_refiner_paths \
+    --init-ckpt logs/refiner_v2/modernbert_70m_v2span.pt \
+    --data logs/refiner_v2/nbest_train.jsonl \
+    --dev logs/refiner_v2/nbest_dev.jsonl \
+    --aux-refiner-weight 0.3 \
+    --out logs/refiner_v2/modernbert_70m_v2path.pt
+
+# 3. ONNX opset 17 書き出し + INT8 量子化（mlp/Wo 除外検証込み）
+uv run python -m train.export_refiner_onnx \
+    --checkpoint logs/refiner_v2/modernbert_70m_v2path.pt \
+    --exclude-mlp-wo \
+    --fp32-out logs/refiner_v2/refiner_fp32.onnx \
+    --out android/app/src/main/assets/model/surface_refiner.onnx
+
+# 4. FP16 格納 + Unigram 語彙剪定（約 100 MB -> 約 61.7 MB、必須）
+python3 scripts/assets/slim_refiner.py \
+    --onnx android/app/src/main/assets/model/surface_refiner.onnx \
+    --vocab android/app/src/main/assets/model/unigram_vocab.tsv \
+    --verify
+```
+
+### 5.4 Rust エンジン側のスパン差し替え統合仕様（`crates/nayuta-engine`）
+
+`crates/nayuta-engine/src/engine.rs` と `crates/nayuta-engine/src/lattice.rs` に以下の 3 点を入れる（仕様変更時は [docs/desktop/ENGINE_SPEC.md](desktop/ENGINE_SPEC.md) §3.2・§3.3 を同時に更新する）。
+
+1. **`refiner_span_candidates` の実コスト保持**:
+   - `push(chosen, edge.word_cost, &mut out)` として Stage 1 エッジが持つ `edge.word_cost` をそのまま保持する（合成カタカナ・数詞・ひらがな末尾枠には基準コストを与える）。
+2. **Phase C 勝者に対する局所スパン差し替え（追加 forward 0 回）**:
+   - `phase_c` で `winner = &aligned[best]` と `win_out = &outputs[best]` が決まった直後、各スパン `w` について以下を判定する:
+     ```text
+     fused[j] = -((cand[j].cost - chosen.cost) / SPAN_COST_DIV) + gamma_cand * cand_logits[w][j]
+     ```
+   - `win_out.err_probs[w] >= TAU_ERR_APPLY`（目安 `0.45〜0.60`、dev で校正）**かつ** `fused[best_j] - fused[0] >= TAU_SPAN_MARGIN`（目安 `0.8〜1.5`）を満たすときのみ、勝者経路の第 `w` スパン表記を `cand[best_j].surface` に置換して新しい先頭候補経路とする（元の無編集勝者経路は 2 番手候補として残すことでフォールバック性を保つ）。
+   - ※（任意拡張）`max_w err_probs[w] >= TAU_MASK`（例 `0.75`）の非常に怪しい 1 スパンがあるときだけ、そのスパンを `<mask>` トークンに置き換えて `B=1` で 1 回だけ再推論（Mask-Predict）すると自己確証バイアスが消える。追加コストは `B=1` 1 回分（数 ms）のみ。
+3. **カスケード省略条件の精緻化（`hybrid_paths`）**:
+   - 現行は `margin >= CASCADE_MARGIN (2000.0) && right_context.is_empty()` で無条件スキップしている。
+   - これに **「または ` !context.is_empty() `（確定済み左文脈あり）、または 1 位経路内に辞書上位 2 候補のコスト差が `HOMOPHONE_TRIGGER_GAP`（例 `600`）未満の競合自立語スパンが存在するときは Stage 2 を走らせる」** 条件を追加し、長文中の局所的な同音異義語の取りこぼしを防ぐ。
+
+---
+
+## 6. Phase 3 詳細手順：意味ベクトル無し（`sem_id = -1`）軽量辞書拡充
+
+### 6.1 容量見積もり
+
+`NV2B` v2 レイアウト（`scripts/assets/pack_nv2b_v2.py`）では、意味ベクトル（`sem_int8_rows` 128 B/語 + `hr_rows_*`）を増やさず **`sem_id = -1`（未インデックス）** として辞書エントリだけを追加する場合、1 エントリあたりの増分は以下にとどまる。
+
+- `entry_words`: **12 bytes / エントリ**
+- 新規表層・新規読み文字列（`s_bytes` / `r_bytes` + 32 件ブロックオフセット）: 既存文字列との共有を除き平均 **15〜22 bytes / エントリ**
+- **合計**: **10 万エントリ追加で約 2.7〜3.4 MB 増**（APK 内 STORED 非圧縮でも数 MB 台）。
+
+`sem_id = -1` の語は Stage 1 の意味内積項を持たない（`protect_unindexed_margin = 400.0` で保護される）が、**Phase 2 で復活させた Stage 2 `SurfaceRefiner` がサブワード埋め込みで候補採点を行うため、意味ベクトル無しでも文脈選択が機能する**。
+
+### 6.2 追加対象エントリの機械的抽出ルール
+
+SudachiDict（`full`）および Wikipedia 日本語版ダンプ（見出し語・リダイレクト・読み仮名抽出）と現行 `.nv2b` の差分を取り、以下の 4 カテゴリを抽出する。
+
+1. **常用・準常用漢字の単漢字読み抜け**:
+   - 例：`遼（りょう）`、`寛（かん）`、`昌（しょう）`、`紡（ぼう）`、`陶（とう）` など、JIS 第 1・第 2 水準漢字の音訓読みで `.nv2b` にバケットが無いもの（高めの `word_cost` で登録し、単体暴発を防ぎつつ複合語・人名分割時のラティス断裂をなくす）。
+2. **一般二字・三字熟語の抜け**:
+   - Sudachi Core/Full に存在する一般名詞・サ変名詞のうち `.nv2b` 未登録の語（`官選`、`公選`、`新券` 等）。
+3. **Wikipedia 被リンク数上位の固有名詞・企業略称・地名**:
+   - 被リンク数閾値（例：被リンク ≥ 20）で機械的に足切りした人名・企業略称・施設名（例：`日東紡`、`菊池寛`、`みなと銀行` クラスの基本固有名詞）。
+4. **複合語の連濁・清音読みバリエーションと異表記**:
+   - 既存エントリの連濁双対（例：`菜切り包丁[なきりぼうちょう]` に対する `菜切包丁[なきりほうちょう / なきりぼうちょう]`、および `平昌[ぴょんちゃん]` に対する漢字音読み `平昌[へいしょう]`）。
+
+### 6.3 バンドル再生成時の必須パイプライン
+
+`.nv2b` に新しい表記文字列を追加したときは、Refiner 側の Unigram 語彙剪定マスク（`scripts/assets/refiner_vocab_keep.b64`）も更新しないと、新規表記に含まれるサブワードが `<unk>` や 1 文字分割に落ちる場合がある。必ず以下の順序で処理する。
+
+```bash
+# 1. NV2B の到達不能意味行の削除と v2 パック
+python3 scripts/assets/slim_nv2b.py android/app/src/main/assets/dict/nayuta_v2_p6.nv2b
+python3 scripts/assets/pack_nv2b_v2.py android/app/src/main/assets/dict/nayuta_v2_p6.nv2b
+python3 scripts/assets/pack_nv2b_v2.py --check android/app/src/main/assets/dict/nayuta_v2_p6.nv2b
+
+# 2. 新しい .nv2b の表層を網羅するよう Refiner 語彙 keep マスクを更新し、Refiner を再スリム化
+python3 scripts/assets/slim_refiner.py --build-mask \
+    --bundle android/app/src/main/assets/dict/nayuta_v2_p6.nv2b \
+    --corpus data/lexicon_v3_wiki12m.tsv --corpus data/valid_v3.jsonl
+python3 scripts/assets/slim_refiner.py \
+    --onnx android/app/src/main/assets/model/surface_refiner.onnx \
+    --vocab android/app/src/main/assets/model/unigram_vocab.tsv \
+    --verify
+
+# 3. リリースアセット更新時は下記 2 ファイルの固定 SHA-256 を必ず同時に揃える
+#    - scripts/desktop/fetch_assets.py
+#    - scripts/android/fetch_assets.sh
+```
+
+---
+
+## 7. 評価・回帰テスト手順と採用ゲート
+
+各フェーズの変更ごとに、以下の同一コマンドで **Stage 1 単体** と **Stage 1+2** の両方を計測し、どの段がどれだけ寄与したかを切り分けて記録する。
+
+### 7.1 ベンチマーク一括計測コマンド
+
+```bash
+cargo build --release -p nayuta-cli
+
+# Stage 1 単体（boundary_katakana.onnx は有効、SurfaceRefiner のみ無効）
+for s in bench500 standard holdout-2026-12 ajimee_ctx; do
+  ORT_DYLIB_PATH=/home/ryouta/.local/lib/nayuta/libonnxruntime.so \
+  NAYUTA_SURFACE_REFINER=0 \
+  ./target/release/nayuta-cli parity \
+    --input ".cache/japanese-ime-bench/parity_${s}_in.jsonl" \
+    --assets android/app/src/main/assets \
+    --data /tmp/nayuta-bench-data \
+    > "/tmp/parity_${s}_s1.jsonl"
+done
+
+# Stage 1 + Stage 2（出荷構成）
+for s in bench500 standard holdout-2026-12 ajimee_ctx; do
+  ORT_DYLIB_PATH=/home/ryouta/.local/lib/nayuta/libonnxruntime.so \
+  ./target/release/nayuta-cli parity \
+    --input ".cache/japanese-ime-bench/parity_${s}_in.jsonl" \
+    --assets android/app/src/main/assets \
+    --data /tmp/nayuta-bench-data \
+    > "/tmp/parity_${s}_s12.jsonl"
+done
+```
+
+> [!WARNING]
+> `ORT_DYLIB_PATH` を未設定にして Stage 1 を測ると、`SurfaceRefiner` だけでなく Stage 1 側の `boundary_katakana.onnx` までロード失敗して両方無効になる。**Stage 1 単体を正しく測るときは必ず `ORT_DYLIB_PATH` を設定したうえで `NAYUTA_SURFACE_REFINER=0` を使うこと**。
+
+### 7.2 採用ゲート（出荷判定基準）
+
+1. **精度条件**:
+   - `bench500`: 現行 **80.2% (401/500) 以上**（日常＋数値・人名での退行ゼロを必須ゲートとする）
+   - `standard`: 現行 **90.5% 以上**
+   - `AJIMEE-200`（左文脈あり）および `holdout-2026-12`: 有意な改善（目安として Phase 1–3 合計で `AJIMEE` +4〜6 pt、`holdout` +10〜15 pt）かつ `broken`（改悪文）の内容を目視確認すること
+2. **サイズ・速度条件**:
+   - 出荷アセット合計 **160 MB 以下**（現行 151.9 MB + Phase 3 辞書増分以内）
+   - ホスト `bench500` の p95 レイテンシ **30 ms 以下**（現行 23.2 ms）、実機 Galaxy S24 の AJIMEE 中央値 **35 ms 以下**（現行 30.0 ms）
+3. **ビルド・品質チェック（Rust / Android 共通）**:
+   ```bash
+   cargo test --workspace
+   cargo clippy --workspace --all-targets -- -D warnings
+   bash scripts/android/build-rust.sh            # jniLibs/arm64-v8a/libnayuta_android.so 更新
+   bash scripts/android/build.sh testDebugUnitTest
+   bash scripts/android/build.sh lintDebug
+   ```
+   - `SurfaceRefiner` の ONNX 演算子構成を変えた場合に限り、実機または `scripts/android/build-ort.sh` で 42 op 限定 `libonnxruntime.so` のセッション生成が落ちないことを確認する。
+
+---
+
+## 8. 避けるべきアンチパターン（検証で棄却済みの施策）
+
+- **`MAX_PATHS`（全文 N-best 本数）だけを 4 → 8 / 12 / 16 に増やす**: 現行 `beam_size = 16` では `holdout` の `oracle` が +2 件（61.9% → 64.3%）で頭打ちになり、Refiner のバッチサイズ増加でレイテンシだけが悪化する。
+- **Phase C（経路選択のみ）のまま `SurfaceRefiner` を FT する**: `oracle@4` 内に残る実質的な語選択誤りが 2〜3 件しかないため、スパン単位差し替え（§5.4）とセットでなければ投資対効果が出ない。
+- **`single_char_cost_floor` を機能語除外なしで有効化する**: 助詞・句読点のコストが壊れ、`bench500` が 20 pt 以上急落する（必ず §4.1 の自立語漢字限定ガードを先に入れる）。
+- **ベンチマークの誤り語を手動で辞書に足す**: 凍結テストセットへの過学習（データリーク）になり真の長尾性能が測れなくなるため、必ず §6.2 の外部辞書・コーパス統計ルールから一括生成する。
+
+---
+
+## 9. Phase 1 実測結果（2026-12-21・ホスト x86_64）
+
+§4 の施策を実際に流した結果を記録する。計測は
+[scripts/eval/decode_profile_sweep.py](../scripts/eval/decode_profile_sweep.py) で行い、
+**出荷アセットは変更せず** `cp -r android/app/src/main/assets /tmp/assets-tune` した
+コピーの `.nv2b` だけを書き換えた。
+
+```bash
+# Stage 1 単体（boundary_katakana は有効、SurfaceRefiner のみ無効）
+uv run python scripts/eval/decode_profile_sweep.py --assets /tmp/assets-tune \
+    --config baseline \
+    --config 'bw200+kata:boundary_weight=200,katakana_t13n_cost=5500,katakana_prob_threshold=0.65,katakana_prob_bonus=1800'
+
+# Stage 1+2（出荷構成）
+uv run python scripts/eval/decode_profile_sweep.py --assets /tmp/assets-tune --stage2 \
+    --config baseline --config 'bw200+kata:boundary_weight=200,katakana_t13n_cost=5500,katakana_prob_threshold=0.65,katakana_prob_bonus=1800'
+```
+
+`standard` は別解許容があるため **strict** を主指標にする（`bench500` / `holdout-2026-12` は
+参照解が 1 つなので strict = accepted）。
+
+### 9.1 §4.1 単漢字コスト下限（自立語ガード導入後・Stage 1）
+
+| `single_char_cost_floor` | bench500 | standard (strict) | holdout-2026-12 |
+|---:|---:|---:|---:|
+| `0`（出荷） | **77.6%** | **88.5%** | **50.0%** |
+| `2800` | 75.4% | 85.2% | 45.2% |
+| `3200` | 74.8% | 85.0% | 45.2% |
+| `3800` | 74.0% | 84.2% | 46.4% |
+| `4200` | 73.0% | 83.0% | 46.4% |
+
+- ガードの効果は確認できた: ガード無しの `3800` は bench500 が **52.8%** まで落ちていたが、
+  自立語漢字限定にすると **74.0%** まで戻る（−3.6 pt に収まる）。
+- ただし **どの値でも全セットで退行**するため、出荷値は `0` のまま据え置く。
+  `single_char_cost_floor` は「誤って有効化すると壊れるパラメータ」であり、本 PR のガードは
+  その事故を防ぐための安全装置として残す。
+
+### 9.2 §4.2 `decode_profile` 再校正（Stage 1）
+
+| config | bench500 | standard (strict) | holdout-2026-12 |
+|---|---:|---:|---:|
+| baseline（出荷） | 77.6% | 88.5% | 50.0% |
+| `boundary_weight=80` | 77.6% | 88.5% | 50.0% |
+| `boundary_weight=200` | 78.0% | 88.5% | 51.2% |
+| `boundary_weight=250` | 78.0% | 88.5% | 51.2% |
+| `kata(4800, thr 0.65, bonus 1800)` | 77.6% | 88.2% | 51.2% |
+| `kata(5500, thr 0.65, bonus 1800)` | 77.6% | 88.5% | 51.2% |
+| `kata(6200, thr 0.65, bonus 1800)` | 77.6% | 88.5% | 51.2% |
+| `kata(5500, thr 0.80, bonus 1200)` | 77.6% | 88.5% | 50.0% |
+| `kata(5500, thr 0.55, bonus 2800)` | 77.6% | 88.2% | 51.2% |
+
+### 9.3 組み合わせ（Stage 1+2・出荷構成）
+
+| config | bench500 | standard (strict) | holdout-2026-12 |
+|---|---:|---:|---:|
+| baseline（出荷） | **80.2%** (401) | **90.5%** (362) | 54.8% (46) |
+| `boundary_weight=200` | 80.2% (401) | 90.0% (360) | 58.3% (49) |
+| `boundary_weight=200` + `kata(5500, 0.65, 1800)` | 80.2% (401) | 90.0% (360) | **59.5%** (50) |
+
+McNemar（baseline vs `bw200+kata`）:
+
+| セット | 勝敗 | p |
+|---|---|---:|
+| `bench500` | +2 / −2 | 1.0000（ns） |
+| `standard` | +0 / −2 | 0.5000（ns） |
+| `holdout-2026-12` | **+4 / −0** | 0.1250（ns） |
+
+- `holdout` は **+4 件（54.8% → 59.5%）で取りこぼしゼロ**、`bench500` は件数据え置き
+  （入れ替わり ±2 件）、`standard` は −2 件。84 件では有意にはならないが、向きは §2 の
+  診断（カタカナ合成と境界重みが死んでいる）と一致する。
+- `katakana_t13n_cost` は `5500〜6200` の範囲で結果が同じ、`0` 以外にすると
+  `holdout` が +1 件動く。`boundary_weight` は `200` と `250` が同値なので `200` を採る。
+
+### 9.4 結論と次のアクション
+
+1. **Phase 1 の実効は「holdout +4 件」で、Phase 2 の見込み（§2.1 の約 45% が
+   スパン差し替え対象）に比べると小さい。** サイズ・速度は変わらないため採否のコストは
+   ほぼゼロだが、`standard` が −2 件動くので採用には dev セットでの確認が要る。
+2. **採用前に dev セット（`hard_dev` + `probe_dev` + 外来語 dev 文）で再校正する**。
+   本節の数値は凍結セット上での探索であり、§3 のリーク防止規律により、このまま
+   出荷値を決めてはならない。
+3. **`single_char_cost_floor` は `0` 固定**。§4.1 のガードはコードの安全装置として残す。
+4. 本命は Phase 2（`SurfaceRefiner` の v2 粒度 FT ＋ スパン差し替え復活）。§2.1 の
+   「辞書にあるのに全文 4 経路から漏れる 17 件（44.7%）」は Phase 1 では動かないことを
+   本節が裏づけている。
