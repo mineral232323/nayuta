@@ -159,14 +159,40 @@ if params.single_char_cost_floor > 0
    - 各経路の各エッジ `(start, end, chosen_surface, chosen_word_cost)` について、`candidates_for(span_reading, 8)` から候補列 `cands[0..K]` と正規化済み Stage 1 相対スコア `s1_scores[j] = -(cand_cost[j] - chosen_word_cost) / 500.0`（`chosen` 自身は `0.0`）を付与する。
    - 正解文を同じスパン境界へアラインメントし、一致しないスパンに `is_err = 1`、候補内に正解表記があれば `gold_cand_idx` を付与する。
 
+> [!WARNING]
+> **この生成スクリプトはリポジトリに存在しない（2026-12-21 確認）。** 既存の
+> `train/build_refiner_data.py` は v1 前提で、`dict/lexicon.ndict` / `dict/bigram.bin` /
+> `model/scorer.onnx` を入力に要求するが、v2 の出荷アセットにはこの 3 つが無い
+> （`nayuta_v2_p6.nv2b` + `boundary_katakana.onnx` + `surface_refiner.onnx` +
+> `unigram_vocab.tsv` のみ）。`train/` 全体を grep しても `.nv2b` や
+> `decode_with_katakana*` を読むものはゼロ。**§5.3 を回すには、このデータ生成の実装が先**。
+
 ### 5.3 Refiner FT → 経路ヘッド学習 → ONNX 書き出し・軽量化手順
 
-**重要**: ONNX の入出力テンソル名（8 入力・3 出力）と使用演算子を変えないことで、追跡済みの 42 op 限定 `jniLibs/arm64-v8a/libonnxruntime.so` を再ビルドせずにそのまま動かせる。
+**重要**: ONNX の入出力テンソル名（8 入力・3 出力）と使用演算子を変えないことで、追跡済みの 42 op 限定 `jniLibs/arm64-v8a/libonnxruntime.so` を再ビルドせずにそのまま動かせる。出荷モデルは実測で **8 入力**（`input_ids` / `attention_mask` / `starts` / `ends` / `cand_ids` / `cand_mask` / `read_ids` / `read_mask`）・**3 出力**（`err_logits` / `cand_logits` / `path_logits`）・**41 op**。
+
+> [!WARNING]
+> **開始点の `.pt` が無い（2026-12-21 確認）。** 出荷物は int8 量子化済みの `.onnx` だけで、
+> `train_surface_refiner.py` に渡せるチェックポイントはリポジトリに存在しない。`--init-ckpt`
+> を省略すると `--arch modernbert-70m` の素の重みから**一から学習**することになり、
+> 「FT」ではなく再学習になる（コスト・精度とも前提が変わる）。開始点を用意する手段
+> （Phase C 学習時の `.pt` を保管する / ONNX から重みを移植する）を先に決めること。
+> `--exclude-mlp-wo` と `--cand-tol` の仕様も下の注記を参照。
+
+> [!NOTE]
+> **既定の `uv` 環境は CPU 版 torch**（`pyproject.toml` の `pytorch-cpu` index、実測
+> `torch 2.15.0+cpu` / `cuda False`）。70M のモデルを 30〜50 万文で回すなら GPU が要る。
+> RTX 50 系（`sm_120`）は cu128 版が必須なので、`uv sync --index https://download.pytorch.org/whl/cu128`
+> で入れ直すこと（手順は [phase2-local-gpu-runbook.md](phase2-local-gpu-runbook.md) §2.2）。
 
 ```bash
+# 0. 前提: v2 分割粒度の学習データ（§5.2）と開始点の .pt を用意する
+#    v2 の .pt が無い場合、--init-ckpt 無しは「再学習」になる点に注意
+
 # 1. Stage 2 本体（err_head + cand_head + ReadingSpanEmb）を v2 分割・長文混合データで FT
 uv run python -m train.train_surface_refiner \
     --arch modernbert-70m \
+    --init-ckpt logs/refiner_v2/modernbert_70m_base.pt \
     --use-reading-emb --mid-no-sep \
     --p-ctx-slice 0.5 --p-cmlm 0.3 \
     --margin-weight 0.2 --margin 0.5 \
@@ -176,14 +202,17 @@ uv run python -m train.train_surface_refiner \
 
 # 2. Phase C 経路比較ヘッド（path_head + path_w_*）を v2 4-best 経路データで学習
 #    （補助損失 --aux-refiner-weight 0.3 で err_head / cand_head の校正を維持する）
+#    入力の指定は --train / --dev（--data という引数は無い）
 uv run python -m train.train_refiner_paths \
     --init-ckpt logs/refiner_v2/modernbert_70m_v2span.pt \
-    --data logs/refiner_v2/nbest_train.jsonl \
+    --train logs/refiner_v2/nbest_train.jsonl \
     --dev logs/refiner_v2/nbest_dev.jsonl \
     --aux-refiner-weight 0.3 \
     --out logs/refiner_v2/modernbert_70m_v2path.pt
 
 # 3. ONNX opset 17 書き出し + INT8 量子化（mlp/Wo 除外検証込み）
+#    --exclude-mlp-wo は *.nomlpwo.onnx を「追加候補」として作り、--cand-tol（既定 0.15）で
+#    量子化誤差を比べて最良のものが --out にコピーされる。--out が必ず nomlpwo 版になるわけではない。
 uv run python -m train.export_refiner_onnx \
     --checkpoint logs/refiner_v2/modernbert_70m_v2path.pt \
     --exclude-mlp-wo \
@@ -538,6 +567,11 @@ McNemar（baseline vs `bw200+kata`）:
 3. **原因は §5.3 の未実施**: `surface_refiner.onnx` は v1 ラティスの文節単位で学習されており、
    `err_head` / `cand_head` が v2 の形態素粒度とずれている。§5.3 の FT（v2 粒度・長文混合）
    を通したあとで `NAYUTA_SPAN_REPLACE=1` を既定にする、という順序が正しい。
+4. **§5.3 を回すための前提は 3 つ足りない**（2026-12-21 に実装と突き合わせて確認）:
+   - v2 分割粒度の学習データ生成スクリプト（§5.2）。既存の `build_refiner_data.py` は v1 アセット前提
+   - FT の開始点になる `.pt`。出荷物は int8 の `.onnx` だけで、`--init-ckpt` に渡せるものは repo に無い
+   - 既定の `uv` 環境は CPU 版 torch（`torch 2.15.0+cpu`）。GPU は cu128 への `uv sync` が要る
+   あわせて §5.3 のコマンドの誤り（`train_refiner_paths.py` は `--data` ではなく `--train`）を修正した。
 
 ### 10.4 棄却した施策
 
