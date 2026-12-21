@@ -156,16 +156,37 @@ if params.single_char_cost_floor > 0
    - ※凍結テストセット 4 種と重複する記事リビジョン・文はハッシュ照合で除外する。
 2. **1 サンプルあたりの記録形式**（`train/train_surface_refiner.py` / `train/train_refiner_paths.py` 互換）:
    - Stage 1 で `decode_with_katakana_nbest(..., max_paths=4)` を走らせる。
-   - 各経路の各エッジ `(start, end, chosen_surface, chosen_word_cost)` について、`candidates_for(span_reading, 8)` から候補列 `cands[0..K]` と正規化済み Stage 1 相対スコア `s1_scores[j] = -(cand_cost[j] - chosen_word_cost) / 500.0`（`chosen` 自身は `0.0`）を付与する。
-   - 正解文を同じスパン境界へアラインメントし、一致しないスパンに `is_err = 1`、候補内に正解表記があれば `gold_cand_idx` を付与する。
+   - 各経路の各エッジ `(start, end, chosen_surface, chosen_word_cost)` について、`candidates_for(span_reading, 8)` から候補列 `cands[0..K]` と正規化済み Stage 1 相対スコア `s1_scores[j] = -(cand_cost[j] - chosen_word_cost) / SPAN_COST_DIV`（`chosen` 自身は `0.0`）を付与する。
+   - 正解文を同じスパン境界へアラインメントし、一致しないスパンに `is_err = 1`、候補内に正解表記があれば `gold_idx` を付与する。
 
-> [!WARNING]
-> **この生成スクリプトはリポジトリに存在しない（2026-12-21 確認）。** 既存の
-> `train/build_refiner_data.py` は v1 前提で、`dict/lexicon.ndict` / `dict/bigram.bin` /
-> `model/scorer.onnx` を入力に要求するが、v2 の出荷アセットにはこの 3 つが無い
-> （`nayuta_v2_p6.nv2b` + `boundary_katakana.onnx` + `surface_refiner.onnx` +
-> `unigram_vocab.tsv` のみ）。`train/` 全体を grep しても `.nv2b` や
-> `decode_with_katakana*` を読むものはゼロ。**§5.3 を回すには、このデータ生成の実装が先**。
+#### 5.2.1 生成コマンド（実装済み: `nayuta-cli refiner-data`）
+
+`train/build_refiner_data.py` は v1 アセット（`lexicon.ndict` / `bigram.bin` / `scorer.onnx`）前提で
+v2 では動かないため、v2 Stage 1 をそのまま回す生成器を `nayuta-cli` に置いた
+（`crates/nayuta-engine/src/refiner_data.rs` がラベル付けの実装、`crates/nayuta-cli` が JSONL 書き出し）。
+正解は行の `words`（`[読み, 表記]` の列）から作り、読みの連結が `read` と一致しない行は捨てる。
+
+```bash
+# span レベル（train_surface_refiner.py 用）
+./target/release/nayuta-cli refiner-data \
+    --input data/dev/valid.jsonl --out logs/refiner_v2/train_spans.jsonl \
+    --level spans --paths 4 --candidates 8 \
+    --assets android/app/src/main/assets
+
+# 経路レベル（train_refiner_paths.py 用）と両方
+./target/release/nayuta-cli refiner-data \
+    --input data/dev/valid.jsonl --out logs/refiner_v2/train_both.jsonl \
+    --level both --paths 4 --candidates 8
+```
+
+- `--level spans` は先頭経路（Stage 1 の Top-1）の文節列を出す。`paths` は n-best 全経路と
+  `span_cands`（経路をまたいだ `(start, end)` の和集合）を出し、**正解表記が n-best に無い文は捨てる**
+  （`skipped_paths` に計上）。`both` は 1 ファイルに両方を書く（各ローダは他方の行を読み飛ばす）。
+- `s1_scores` は実行時と同じ `-(cost - chosen_cost) / SPAN_COST_DIV`（既定 `2000`、`--cost-div` で変更）。
+  v1 の学習時は連接コスト込みの生コスト（数千のオーダー）だったため、**v1 の `.pt` から継続する場合は
+  尺度が違う**点に注意。今回のように HF ベースから学習し直す場合は実行時と揃う。
+- 出力は `train_surface_refiner.load_jsonl` / `train_refiner_paths.load_records` でそのまま読めることを
+  確認済み（2026-12-21、`data/dev/valid.jsonl` の 40 文で span 410 文節・経路 20 文）。
 
 ### 5.3 Refiner FT → 経路ヘッド学習 → ONNX 書き出し・軽量化手順
 
@@ -568,9 +589,10 @@ McNemar（baseline vs `bw200+kata`）:
    `err_head` / `cand_head` が v2 の形態素粒度とずれている。§5.3 の FT（v2 粒度・長文混合）
    を通したあとで `NAYUTA_SPAN_REPLACE=1` を既定にする、という順序が正しい。
 4. **§5.3 を回すための前提は 3 つ足りない**（2026-12-21 に実装と突き合わせて確認）:
-   - v2 分割粒度の学習データ生成スクリプト（§5.2）。既存の `build_refiner_data.py` は v1 アセット前提
+   - ~~v2 分割粒度の学習データ生成スクリプト~~ → **`nayuta-cli refiner-data` として実装済み**（§5.2.1）
    - FT の開始点になる `.pt`。出荷物は int8 の `.onnx` だけで、`--init-ckpt` に渡せるものは repo に無い
-   - 既定の `uv` 環境は CPU 版 torch（`torch 2.15.0+cpu`）。GPU は cu128 への `uv sync` が要る
+     （HF の `sbintuitions/modernbert-ja-70m` はローカルキャッシュ済みなので、そこからの FT は可能）
+   - 既定の `uv` 環境は CPU 版 torch（`torch 2.15.0+cpu`）。GPU は cu128/cu130 への `uv sync` が要る
    あわせて §5.3 のコマンドの誤り（`train_refiner_paths.py` は `--data` ではなく `--train`）を修正した。
 
 ### 10.4 棄却した施策

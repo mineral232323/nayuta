@@ -29,6 +29,7 @@ mod english_words;
 pub mod error;
 pub mod lattice;
 pub mod numeral;
+pub mod refiner_data;
 mod unigram_vocab;
 mod user_dict;
 mod vocab;
@@ -50,6 +51,10 @@ pub use engine::{open_engine, Converter, EngineConfig, NayutaEngine, Segment};
 pub use english::EnglishLexicon;
 pub use english_words::EnglishWordList;
 pub use error::{EngineError, Result};
+pub use refiner_data::{
+    gold_joined_surface, gold_word_map, path_sample, span_record, span_sample, span_scores,
+    PathCandidates, PathSample, SpanCandidates, SpanRecord, SpanSample,
+};
 pub use lattice::{
     build_segment_candidates, evaluate_segment_ambiguity, fuse_path_score, hira2kata,
     initial_segment_index, log_sigmoid, next_segment_index, normalize_reading,

@@ -32,6 +32,7 @@ use crate::bert::{
 use crate::english::EnglishLexicon;
 use crate::english_words::EnglishWordList;
 use crate::error::{EngineError, Result};
+use crate::refiner_data::{PathCandidates as RefinerPathCandidates, SpanCandidates as RefinerSpanCandidates};
 use crate::lattice::{
     build_segment_candidates, choose_span_replacement, evaluate_segment_ambiguity,
     fuse_path_score, hira2kata, normalize_reading, normalize_reading_with_map, AmbiguityMode, Arc,
@@ -827,11 +828,8 @@ impl NayutaEngine {
         out
     }
 
-    /// カスケード判定込みの変換（`hybrid_gated`）。
-    fn hybrid_paths(&self, reading: &str, context: &str, right_context: &str) -> HybridResult {
-        if reading.is_empty() {
-            return HybridResult::empty();
-        }
+    /// Stage 1 の n-best 経路（境界・カタカナ予測込み）。
+    fn stage1_nbest(&self, reading: &str, context: &str, max_paths: usize) -> Vec<DecodeOutput> {
         let left = self.stage1.encode_left_context(context);
         let prediction = self.boundary.as_ref().and_then(|model| {
             match model.predict(reading) {
@@ -849,14 +847,78 @@ impl NayutaEngine {
             ),
             None => (Vec::new(), Vec::new()),
         };
-        let paths = self.stage1.decode_with_katakana_nbest(
+        self.stage1.decode_with_katakana_nbest(
             reading,
             &boundaries,
             &katakana,
             &self.decoder_params,
             &left.as_input(),
-            MAX_PATHS,
-        );
+            max_paths,
+        )
+    }
+
+    /// Stage 2（`SurfaceRefiner`）の学習データ用に、Stage 1 の n-best 経路を
+    /// 文節候補つきで返す（`docs/v2-longtail-improvement.md` §5.2）。
+    ///
+    /// `candidates` は 1 文節あたりの候補数（実行時の `k` と同じ並び:
+    /// 採用表記 → Stage 1 候補 → カタカナ → 複合数詞 → 読み）。
+    pub fn refiner_training_paths(
+        &self,
+        reading: &str,
+        context: &str,
+        max_paths: usize,
+        candidates: usize,
+    ) -> Vec<RefinerPathCandidates> {
+        if reading.is_empty() {
+            return Vec::new();
+        }
+        let limit = candidates.clamp(1, MAX_CANDIDATES);
+        let chars: Vec<char> = reading.chars().collect();
+        self.stage1_nbest(reading, context, max_paths.clamp(1, MAX_PATHS))
+            .into_iter()
+            .filter(|path| !path.path.is_empty())
+            .map(|path| {
+                let spans = path
+                    .path
+                    .iter()
+                    .map(|edge| {
+                        let start = edge.start.min(chars.len());
+                        let end = edge.end.clamp(start, chars.len());
+                        let span: String = chars[start..end].iter().collect();
+                        let chosen = if edge.surface.is_empty() {
+                            span.clone()
+                        } else {
+                            edge.surface.clone()
+                        };
+                        RefinerSpanCandidates {
+                            start,
+                            end,
+                            read: span.clone(),
+                            candidates: self.refiner_span_candidates(
+                                &span,
+                                &chosen,
+                                edge.word_cost,
+                                limit,
+                            ),
+                            chosen,
+                            chosen_cost: edge.word_cost,
+                        }
+                    })
+                    .collect();
+                RefinerPathCandidates {
+                    spans,
+                    total_score: path.total_score,
+                }
+            })
+            .collect()
+    }
+
+    /// カスケード判定込みの変換（`hybrid_gated`）。
+    fn hybrid_paths(&self, reading: &str, context: &str, right_context: &str) -> HybridResult {
+        if reading.is_empty() {
+            return HybridResult::empty();
+        }
+        let paths = self.stage1_nbest(reading, context, MAX_PATHS);
         if paths.is_empty() {
             return HybridResult::empty();
         }

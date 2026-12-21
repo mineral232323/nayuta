@@ -340,6 +340,7 @@ nayuta-cli convert --text <reading> [--context <ctx>] [--right-context <ctx>] [-
 nayuta-cli segments --text <reading> [--context <ctx>] [--right-context <ctx>] [--assets <dir>] [--data <dir>] [--json]
 nayuta-cli repl [--assets <dir>] [--data <dir>] [--context <ctx>]        # モデルロードは 1 回のみ
 nayuta-cli parity --input <jsonl|txt> [--assets <dir>] [--data <dir>] [--quiet]   # p50/p95 計測
+nayuta-cli refiner-data --input <corpus.jsonl> --out <jsonl> [--level spans|paths|both] [--paths 4] [--candidates 8] [--cost-div <f64>] [--limit <n>] [--assets <dir>] [--data <dir>]   # Stage 2 の学習データ生成
 nayuta-cli daemon-status [--socket <path>] [--json]
 nayuta-cli user-dict add|remove <reading> <surface> / list / export [--output <file>] / import <file> / clear
 nayuta-cli config show [--json] / path / set <key> <value>
@@ -348,4 +349,8 @@ nayuta-cli learning export [--output <file>] / import <file> / reset
 nayuta-cli update [--check] [--apply] [--prerelease <bool>] [--json]
 ```
 
-`convert` / `segments` / `repl` / `parity` はエンジンをインプロセスで開き、`--data` を省略すると `NAYUTA_DATA_DIR` → `dirs::data_dir()` の順で解決する。`user-dict` / `config` / `learning` / `daemon-status` はデーモンへ IPC する（`--socket` か `NAYUTA_SOCKET_PATH`）。
+`refiner-data` は行の `words`（`[読み, 表記]` の列）から正解を作り、Stage 1 n-best の文節候補と局所スコアを
+`train_surface_refiner.py` / `train_refiner_paths.py` が読む JSONL へ書き出す
+（`crates/nayuta-engine/src/refiner_data.rs`、手順は `docs/v2-longtail-improvement.md` §5.2.1）。
+
+`convert` / `segments` / `repl` / `parity` / `refiner-data` はエンジンをインプロセスで開き、`--data` を省略すると `NAYUTA_DATA_DIR` → `dirs::data_dir()` の順で解決する。`user-dict` / `config` / `learning` / `daemon-status` はデーモンへ IPC する（`--socket` か `NAYUTA_SOCKET_PATH`）。
