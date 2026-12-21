@@ -1,0 +1,82 @@
+<!doctype html>
+<!-- ヒーローの入力映像を撮るための白紙ページ。ページ本体からは読み込まない。
+     ?ph=（プレースホルダ）・?size=（文字サイズ）・?text=（流し込む文言）で整えて録画する。 -->
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Nayuta Input Stage</title>
+  <style>
+    :root {
+      color-scheme: light;
+    }
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #ffffff;
+      color: #1c1d1e;
+      font-family: "IBM Plex Sans JP", "Noto Sans CJK JP", "Noto Sans JP", system-ui, sans-serif;
+    }
+    main {
+      width: 100%;
+      height: 100%;
+      display: flex;
+      justify-content: center;
+      align-items: flex-start;
+      padding: 18vh 8vw 0;
+    }
+    .stage {
+      width: min(860px, 100%);
+    }
+    textarea {
+      display: block;
+      width: 100%;
+      height: 55vh;
+      margin: 0;
+      padding: 8px 4px;
+      border: none;
+      outline: none;
+      resize: none;
+      overflow: hidden;
+      background: transparent;
+      color: #1c1d1e;
+      caret-color: #2456d6;
+      font: 400 22px / 1.7 "IBM Plex Sans JP", "Noto Sans CJK JP", "Noto Sans JP", system-ui, sans-serif;
+      letter-spacing: 0.01em;
+    }
+    textarea::placeholder {
+      color: #d4d3cf;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="stage">
+      <textarea
+        id="input"
+        autofocus
+        spellcheck="false"
+        autocomplete="off"
+        autocapitalize="off"
+        autocorrect="off"
+        aria-label="Nayuta 入力テスト"
+      ></textarea>
+    </div>
+  </main>
+  <script>
+    const input = document.getElementById('input');
+    const params = new URLSearchParams(location.search);
+    if (params.get('ph')) input.placeholder = params.get('ph');
+    if (params.get('size')) input.style.fontSize = params.get('size');
+    if (params.get('text')) input.value = params.get('text');
+    window.addEventListener('load', () => input.focus());
+    document.addEventListener('click', () => input.focus());
+  </script>
+</body>
+</html>
