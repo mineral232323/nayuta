@@ -8,7 +8,8 @@
 //! 4. カスケード判定（上位 2 本のスコア差 < [`CASCADE_MARGIN`]、または右文脈あり）
 //! 5. Stage 2 Phase C（[`SurfaceRefiner`] の経路比較。[`PATH_COST_DIV`] で
 //!    Stage 1 のスコア差を Refiner のコスト尺度へ写す）
-//! 6. 候補組み立て（`convert` は文全体、`segments` は文節ごとに予約枠を確保）
+//! 6. スパン差し替え（勝者の各文節を `p_err` と `cand_logits` で局所編集。[`SPAN_COST_DIV`]）
+//! 7. 候補組み立て（`convert` は文全体、`segments` は文節ごとに予約枠を確保）
 //!
 //! 旧 v1 の `lexicon.ndict` / `bigram.bin` / `scorer.onnx` は読まない。 すべての ONNX
 //! 依存は任意で、モデルが無ければ Stage 1 単体（＋コスト差による曖昧語判定）で動く。
@@ -25,16 +26,17 @@ use nayuta_proto::{UserDictEntry, UserPos};
 use crate::asset_fd::{map_asset, EngineAssetFd, EngineAssetOverrides};
 use crate::assets::{find_bundle, resolve_assets_dir, resolve_data_dir, BUNDLE_NAMES};
 use crate::bert::{
-    set_ort_dylib_path_override, BoundaryKatakanaModel, ChoiceLearner, RefinerPathRequest,
-    SurfaceRefiner, DEFAULT_INTRA_THREADS,
+    set_ort_dylib_path_override, BoundaryKatakanaModel, ChoiceLearner, RefinerOutput,
+    RefinerPathRequest, SurfaceRefiner, DEFAULT_INTRA_THREADS,
 };
 use crate::english::EnglishLexicon;
 use crate::english_words::EnglishWordList;
 use crate::error::{EngineError, Result};
 use crate::lattice::{
-    build_segment_candidates, evaluate_segment_ambiguity, fuse_path_score, hira2kata,
-    AmbiguityMode, Arc, ArcCandidate, SegmentCandidateInput, CANDIDATES_FOR_READING,
-    CANDIDATES_PER_SPAN, CASCADE_MARGIN, MAX_CANDIDATES, MAX_PATHS, MAX_SUGGESTIONS, PATH_COST_DIV,
+    build_segment_candidates, choose_span_replacement, evaluate_segment_ambiguity,
+    fuse_path_score, hira2kata, AmbiguityMode, Arc, ArcCandidate, SegmentCandidateInput,
+    CANDIDATES_FOR_READING, CANDIDATES_PER_SPAN, CASCADE_MARGIN, MAX_CANDIDATES, MAX_PATHS,
+    MAX_SUGGESTIONS, PATH_COST_DIV, SPAN_COST_DIV, SPAN_TAU_ERR, SPAN_TAU_MARGIN,
 };
 use crate::user_dict::UserDictionary;
 use crate::vocab::CharVocab;
@@ -189,6 +191,70 @@ fn env_flag(name: &str, default: bool) -> bool {
     }
 }
 
+/// 環境変数の浮動小数点上書き（解釈できない値は無視）。
+fn env_f32(name: &str) -> Option<f32> {
+    env_f64(name).map(|value| value as f32)
+}
+
+/// 環境変数の浮動小数点上書き（解釈できない値は無視）。
+fn env_f64(name: &str) -> Option<f64> {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .filter(|value| value.is_finite())
+}
+
+/// スパン差し替え（Phase C の勝者に対する局所編集）の動作点。
+///
+/// 既定値は [`crate::lattice`] の校正済み定数で、環境変数（`NAYUTA_SPAN_*`）で
+/// 上書きできる。校正は dev セットで行い、凍結セットの数値に合わせて調整しないこと
+/// （`docs/v2-longtail-improvement.md` §3・§10）。
+///
+/// **既定は無効**。dev セット（`data/eval/sns2000` で +6.8 pt など）では効くが、凍結セットでは
+/// `bench500` +2 件 / `standard` +1 件 / `holdout-2026-12` −3 件と有意な改善にならない。
+/// `surface_refiner.onnx` が v1 粒度のままなので、`cand_logits` が文節境界のずれで
+/// 信用できない候補を押し上げる（§2・§5.3）。**Refiner を v2 分割粒度で再学習したあとに
+/// `NAYUTA_SPAN_REPLACE=1` で有効化する**前提の実装として置いている。
+#[derive(Clone, Copy, Debug)]
+struct SpanReplaceParams {
+    /// 差し替え自体を行うか（`NAYUTA_SPAN_REPLACE=1` で有効）。
+    enabled: bool,
+    /// 差し替えを検討する `p_err` の下限（`NAYUTA_SPAN_TAU_ERR`）。
+    tau_err: f32,
+    /// 差し替えに要求する融合スコア差（`NAYUTA_SPAN_TAU_MARGIN`）。
+    tau_margin: f32,
+    /// 候補コストを融合スコアへ写す除数（`NAYUTA_SPAN_COST_DIV`）。
+    cost_div: f64,
+    /// `gamma_cand` の上書き（`NAYUTA_SPAN_GAMMA`、既定はモデルの metadata）。
+    gamma_cand: Option<f32>,
+}
+
+impl Default for SpanReplaceParams {
+    fn default() -> Self {
+        SpanReplaceParams {
+            enabled: false,
+            tau_err: SPAN_TAU_ERR,
+            tau_margin: SPAN_TAU_MARGIN,
+            cost_div: SPAN_COST_DIV,
+            gamma_cand: None,
+        }
+    }
+}
+
+impl SpanReplaceParams {
+    /// 既定値に環境変数の上書きを重ねる。
+    fn from_env() -> Self {
+        let defaults = SpanReplaceParams::default();
+        SpanReplaceParams {
+            enabled: env_flag("NAYUTA_SPAN_REPLACE", defaults.enabled),
+            tau_err: env_f32("NAYUTA_SPAN_TAU_ERR").unwrap_or(defaults.tau_err),
+            tau_margin: env_f32("NAYUTA_SPAN_TAU_MARGIN").unwrap_or(defaults.tau_margin),
+            cost_div: env_f64("NAYUTA_SPAN_COST_DIV").unwrap_or(defaults.cost_div),
+            gamma_cand: env_f32("NAYUTA_SPAN_GAMMA"),
+        }
+    }
+}
+
 /// Stage 2 の発火状況。曖昧語判定の分岐に使う。
 enum Stage2State {
     /// `surface_refiner.onnx` 未配置・無効。
@@ -238,6 +304,7 @@ pub struct NayutaEngine {
     user_dict_prefer_top: AtomicBool,
     learner: Mutex<ChoiceLearner>,
     online_learning_runtime_enabled: AtomicBool,
+    span_replace: SpanReplaceParams,
     assets_dir: PathBuf,
     data_dir: PathBuf,
     bundle_path: PathBuf,
@@ -426,6 +493,7 @@ impl NayutaEngine {
             user_dict_prefer_top: AtomicBool::new(true),
             learner: Mutex::new(learner),
             online_learning_runtime_enabled: AtomicBool::new(online_learning),
+            span_replace: SpanReplaceParams::from_env(),
             assets_dir,
             data_dir,
             bundle_path,
@@ -709,8 +777,16 @@ impl NayutaEngine {
     /// Refiner 用の文節候補列（採用表記 → Stage 1 候補 → カタカナ → 数詞 → 読み）。
     ///
     /// Android `V2HybridConverter.spanCandidates` と同じ構成で、Stage 2 の
-    /// `cand_logits` と位置が対応するようにする。
-    fn refiner_span_candidates(&self, span: &str, chosen: &str, limit: usize) -> Vec<ArcCandidate> {
+    /// `cand_logits` と位置が対応するようにする。 コストは採用表記（`chosen_cost`）を
+    /// 基準にした相対値として使うので、合成候補（カタカナ・数詞・読み）にも
+    /// 同じ基準コストを与えて「0 円だから最有力」に見えないようにする。
+    fn refiner_span_candidates(
+        &self,
+        span: &str,
+        chosen: &str,
+        chosen_cost: i32,
+        limit: usize,
+    ) -> Vec<ArcCandidate> {
         let limit = limit.max(1);
         let mut out: Vec<ArcCandidate> = Vec::with_capacity(limit);
         let mut seen: Vec<String> = Vec::with_capacity(limit);
@@ -721,16 +797,16 @@ impl NayutaEngine {
             seen.push(surface.to_string());
             out.push(ArcCandidate::new(surface, cost));
         };
-        push(chosen, 0, &mut out);
+        push(chosen, chosen_cost, &mut out);
         for candidate in self.stage1_candidates(span, CANDIDATES_PER_SPAN.max(limit)) {
             push(&candidate.surface, candidate.cost, &mut out);
         }
         if !span.is_empty() {
-            push(&hira2kata(span), 0, &mut out);
+            push(&hira2kata(span), chosen_cost, &mut out);
             if let Some(numeral) = crate::numeral::parse_compound(span) {
-                push(&numeral, 0, &mut out);
+                push(&numeral, chosen_cost, &mut out);
             }
-            push(span, 0, &mut out);
+            push(span, chosen_cost, &mut out);
         }
         out.truncate(limit);
         out
@@ -841,6 +917,7 @@ impl NayutaEngine {
                 candidates.push(self.refiner_span_candidates(
                     &span,
                     &chosen,
+                    edge.word_cost,
                     refiner.max_candidates(),
                 ));
                 spans.push(span);
@@ -902,13 +979,27 @@ impl NayutaEngine {
             }
         }
         let winner = &aligned[best];
-        let winner_err_probs = outputs[best].err_probs.clone();
+        let winner_output = &outputs[best];
+        let winner_err_probs = winner_output.err_probs.clone();
 
-        // 勝者を先頭に置き、表記が同じ経路は重複させない。
-        let mut merged: Vec<DecodeOutput> = Vec::with_capacity(paths.len());
-        let mut seen: Vec<String> = Vec::with_capacity(paths.len());
-        for index in std::iter::once(winner.index).chain(0..paths.len()) {
-            let path = &paths[index];
+        // 勝者経路の表記を、既に計算済みの文節候補スコアで局所的に差し替える
+        // （追加 forward は無し。`docs/desktop/ENGINE_SPEC.md` §3.3）。
+        let replaced = self.span_replaced_path(
+            &chars,
+            winner,
+            winner_output,
+            &paths[winner.index],
+            refiner.gamma_cand(),
+        );
+
+        // 差し替え版 → 勝者 → 残りの順に置き、同じ表記の経路は重複させない。
+        let mut merged: Vec<DecodeOutput> = Vec::with_capacity(paths.len() + 1);
+        let mut seen: Vec<String> = Vec::with_capacity(paths.len() + 1);
+        for path in replaced
+            .iter()
+            .chain(std::iter::once(&paths[winner.index]))
+            .chain(paths.iter())
+        {
             if seen.contains(&path.text) {
                 continue;
             }
@@ -927,6 +1018,82 @@ impl NayutaEngine {
             paths: merged,
             stage2: Stage2State::Refined(winner_err_probs),
         })
+    }
+
+    /// 勝者経路の文節を、`cand_logits` と辞書コストの融合スコアで差し替えた経路を作る。
+    ///
+    /// 差し替えが 1 箇所も無ければ `None`（呼び出し側は勝者経路だけを並べる）。
+    /// 文節ごとの判定は [`choose_span_replacement`] に閉じており、ここは
+    /// 「誤り確率が高い文節だけを対象にする」「差し替えた表記で文を組み直す」を担う。
+    fn span_replaced_path(
+        &self,
+        chars: &[char],
+        winner: &AlignedPath,
+        output: &RefinerOutput,
+        base: &DecodeOutput,
+        model_gamma_cand: f32,
+    ) -> Option<DecodeOutput> {
+        if !self.span_replace.enabled {
+            return None;
+        }
+        let gamma_cand = self.span_replace.gamma_cand.unwrap_or(model_gamma_cand);
+        let mut surfaces: Vec<String> = winner.arcs.iter().map(|arc| arc.surface.clone()).collect();
+        let span_count = winner.arcs.len().min(output.err_probs.len());
+        let mut changed = false;
+        for w in 0..span_count {
+            if output.err_probs[w] < self.span_replace.tau_err {
+                continue;
+            }
+            let Some(logits) = output.cand_logits.get(w) else {
+                continue;
+            };
+            let candidates = &winner.candidates[w];
+            let chosen = &winner.arcs[w].surface;
+            let Some(chosen_index) = candidates.iter().position(|c| &c.surface == chosen) else {
+                continue;
+            };
+            let Some(index) = choose_span_replacement(
+                candidates,
+                logits,
+                chosen_index,
+                winner.arcs[w].cost,
+                gamma_cand,
+                self.span_replace.cost_div,
+                self.span_replace.tau_margin,
+            ) else {
+                continue;
+            };
+            surfaces[w] = candidates[index].surface.clone();
+            changed = true;
+            tracing::debug!(
+                "span replacement: [{}] {} -> {} (p_err={:.3}, reading={})",
+                w,
+                chosen,
+                surfaces[w],
+                output.err_probs[w],
+                chars[winner.arcs[w].start.min(chars.len())..winner.arcs[w].end.min(chars.len())]
+                    .iter()
+                    .collect::<String>()
+            );
+        }
+        if !changed {
+            return None;
+        }
+        let mut edited = base.clone();
+        for (w, surface) in surfaces.iter().enumerate() {
+            if let Some(edge) = edited.path.get_mut(w) {
+                if edge.surface != *surface {
+                    edge.surface = surface.clone();
+                    edge.word_cost = winner.candidates[w]
+                        .iter()
+                        .find(|c| &c.surface == surface)
+                        .map(|c| c.cost)
+                        .unwrap_or(edge.word_cost);
+                }
+            }
+        }
+        edited.text = surfaces.concat();
+        Some(edited)
     }
 
     /// 1 文節のユーザー辞書候補を（先頭固定分, 文脈優先分）に分ける。

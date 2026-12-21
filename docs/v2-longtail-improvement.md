@@ -197,22 +197,34 @@ python3 scripts/assets/slim_refiner.py \
     --verify
 ```
 
-### 5.4 Rust エンジン側のスパン差し替え統合仕様（`crates/nayuta-engine`）
+### 5.4 Rust エンジン側のスパン差し替え（実装済み）
 
-`crates/nayuta-engine/src/engine.rs` と `crates/nayuta-engine/src/lattice.rs` に以下の 3 点を入れる（仕様変更時は [docs/desktop/ENGINE_SPEC.md](desktop/ENGINE_SPEC.md) §3.2・§3.3 を同時に更新する）。
+`crates/nayuta-engine/src/{engine.rs,lattice.rs}` に実装した内容（契約は
+[docs/desktop/ENGINE_SPEC.md](desktop/ENGINE_SPEC.md) §3.1・§3.3 を同時に更新済み）。
 
-1. **`refiner_span_candidates` の実コスト保持**:
-   - `push(chosen, edge.word_cost, &mut out)` として Stage 1 エッジが持つ `edge.word_cost` をそのまま保持する（合成カタカナ・数詞・ひらがな末尾枠には基準コストを与える）。
-2. **Phase C 勝者に対する局所スパン差し替え（追加 forward 0 回）**:
-   - `phase_c` で `winner = &aligned[best]` と `win_out = &outputs[best]` が決まった直後、各スパン `w` について以下を判定する:
-     ```text
-     fused[j] = -((cand[j].cost - chosen.cost) / SPAN_COST_DIV) + gamma_cand * cand_logits[w][j]
-     ```
-   - `win_out.err_probs[w] >= TAU_ERR_APPLY`（目安 `0.45〜0.60`、dev で校正）**かつ** `fused[best_j] - fused[0] >= TAU_SPAN_MARGIN`（目安 `0.8〜1.5`）を満たすときのみ、勝者経路の第 `w` スパン表記を `cand[best_j].surface` に置換して新しい先頭候補経路とする（元の無編集勝者経路は 2 番手候補として残すことでフォールバック性を保つ）。
-   - ※（任意拡張）`max_w err_probs[w] >= TAU_MASK`（例 `0.75`）の非常に怪しい 1 スパンがあるときだけ、そのスパンを `<mask>` トークンに置き換えて `B=1` で 1 回だけ再推論（Mask-Predict）すると自己確証バイアスが消える。追加コストは `B=1` 1 回分（数 ms）のみ。
-3. **カスケード省略条件の精緻化（`hybrid_paths`）**:
-   - 現行は `margin >= CASCADE_MARGIN (2000.0) && right_context.is_empty()` で無条件スキップしている。
-   - これに **「または ` !context.is_empty() `（確定済み左文脈あり）、または 1 位経路内に辞書上位 2 候補のコスト差が `HOMOPHONE_TRIGGER_GAP`（例 `600`）未満の競合自立語スパンが存在するときは Stage 2 を走らせる」** 条件を追加し、長文中の局所的な同音異義語の取りこぼしを防ぐ。
+1. **`refiner_span_candidates` の実コスト保持**: `push(chosen, edge.word_cost, ...)` とし、
+   合成候補（カタカナ・数詞・ひらがな読み）にも同じ基準コストを与える。`0` のままだと
+   「無料の候補」として融合スコア最上位に来る。
+2. **Phase C 勝者に対する局所スパン差し替え（追加 forward 0 回）**: `phase_c` で勝者を決めた
+   直後、文節ごとに次を判定する（判定は `lattice::choose_span_replacement` に閉じている）。
+
+   ```text
+   fused[w][j] = -((cand[w][j].cost - chosen[w].cost) / SPAN_COST_DIV) + gamma_cand * cand_logits[w][j]
+   ```
+
+   - `err_probs[w] >= SPAN_TAU_ERR` かつ `fused[best] - fused[chosen] >= SPAN_TAU_MARGIN` のとき、
+     勝者経路の第 `w` 文節の表記を差し替えた経路を**先頭候補**にし、編集前の勝者を 2 番手に残す
+   - `gamma_cand` は `surface_refiner.onnx` の metadata（`0.832002`）をそのまま使う
+   - 実装は `NayutaEngine::span_replaced_path`。**既定は無効**で、`NAYUTA_SPAN_REPLACE=1` で有効化する（理由は §10.3）
+3. **カスケード省略条件の精緻化は実装しない（実測で棄却）**: 先頭経路にコストの近い同音別表記が
+   あるとき Stage 2 を省かない案を実装して測ったところ、dev 4,242 文で**精度差 0 件**、
+   `wiki2000` の mean レイテンシが **11.2 ms → 14.1 ms（+26%）** だった。同音候補を持つ文節は
+   すでに Stage 2 が走っているケースが大半で、走らせても勝者経路が変わらないため。
+   左文脈があるときも必ず走らせる案（§5.4 初版）も同じ理由で採らない（実運用の常時発火になる）。
+4. **未実施**: Mask-Predict の再推論（§5.4 初版の任意拡張）と、`SurfaceRefiner` 自体の
+   v2 分割粒度での再学習（§5.3）。後者は学習データ生成に Stage 1 全コーパスの再デコードが要り、
+   本 PR の範囲外。
+
 
 ---
 
@@ -220,13 +232,18 @@ python3 scripts/assets/slim_refiner.py \
 
 ### 6.1 容量見積もり
 
-`NV2B` v2 レイアウト（`scripts/assets/pack_nv2b_v2.py`）では、意味ベクトル（`sem_int8_rows` 128 B/語 + `hr_rows_*`）を増やさず **`sem_id = -1`（未インデックス）** として辞書エントリだけを追加する場合、1 エントリあたりの増分は以下にとどまる。
+`NV2B` v2 レイアウト（`scripts/assets/pack_nv2b_v2.py`）では、意味ベクトル（`sem_int8_rows` 128 B/語 + `hr_rows_*`）を増やさず **`sem_id = -1`（未インデックス）** として辞書エントリだけを追加する場合、1 エントリあたりの増分は次になる（§6.4 で実測）。
 
-- `entry_words`: **12 bytes / エントリ**
-- 新規表層・新規読み文字列（`s_bytes` / `r_bytes` + 32 件ブロックオフセット）: 既存文字列との共有を除き平均 **15〜22 bytes / エントリ**
-- **合計**: **10 万エントリ追加で約 2.7〜3.4 MB 増**（APK 内 STORED 非圧縮でも数 MB 台）。
+- `entry_words`: **12 bytes / エントリ**（実測で一致）
+- 文字列（`s_bytes` / `r_bytes` + 32 件ブロックオフセット）: 既存の読みを再利用できるかで変わる
+- **合計（実測）**: 単漢字読み（読み再利用）で **15.4 B/エントリ**、新規読み＋新規表記の複合語・固有名詞で **62.4 B/エントリ**
+  - 10 万件で **1.5 MB**（単漢字系）/ **6.2 MB**（複合語系）。§6 の初版見積もり（2.7〜3.4 MB）は複合語では約 2 倍甘い
 
-`sem_id = -1` の語は Stage 1 の意味内積項を持たない（`protect_unindexed_margin = 400.0` で保護される）が、**Phase 2 で復活させた Stage 2 `SurfaceRefiner` がサブワード埋め込みで候補採点を行うため、意味ベクトル無しでも文脈選択が機能する**。
+> [!IMPORTANT]
+> `surface_id` は **20 bit**（`params` の上限）なので、追加できる表層は **142,910 件**が上限。NEologd 全量（約 83 万語）は入らない。
+
+`sem_id = -1` の語は Stage 1 の意味内積項を持たない（`protect_unindexed_margin = 400.0` で保護される）が、Stage 2 `SurfaceRefiner` がサブワード埋め込みで候補採点を行うため、意味ベクトル無しでも文脈選択は機能する。ただし出荷 `.nv2b` の `sem_nonneg_mode = 2` では、同一スパンに未インデックス表記が 1 つでもあると**その文節全体の負のコサインが 0 に潰れる**ため、`sem_id = -1` の追加は既存語の意味スコアに副作用を持ち得る（§6.4）。
+
 
 ### 6.2 追加対象エントリの機械的抽出ルール
 
@@ -243,27 +260,78 @@ SudachiDict（`full`）および Wikipedia 日本語版ダンプ（見出し語�
 
 ### 6.3 バンドル再生成時の必須パイプライン
 
-`.nv2b` に新しい表記文字列を追加したときは、Refiner 側の Unigram 語彙剪定マスク（`scripts/assets/refiner_vocab_keep.b64`）も更新しないと、新規表記に含まれるサブワードが `<unk>` や 1 文字分割に落ちる場合がある。必ず以下の順序で処理する。
+> [!WARNING]
+> **以下のコマンド列は v1 バンドル前提で、出荷 v2 アセットには効かない**（§6.4 で実測）。
+> `slim_nv2b.py` は v2 を読めず `error: 未対応のバージョン 2` で終了し、`pack_nv2b_v2.py` は
+> v2 ファイルに対して `既に version 2 です` と表示して何もしない。Phase 3 を回すには
+> **v2 を読んで書けるビルダを先に用意する**必要がある。
+
+`.nv2b` に新しい表記文字列を追加したときは、Refiner 側の Unigram 語彙剪定マスク（`scripts/assets/refiner_vocab_keep.b64`）も更新しないと、新規表記に含まれるサブワードが `<unk>` や 1 文字分割に落ちる場合がある。処理順は次のとおり（1 のバンドル書き換えだけが未実装）。
 
 ```bash
-# 1. NV2B の到達不能意味行の削除と v2 パック
-python3 scripts/assets/slim_nv2b.py android/app/src/main/assets/dict/nayuta_v2_p6.nv2b
-python3 scripts/assets/pack_nv2b_v2.py android/app/src/main/assets/dict/nayuta_v2_p6.nv2b
-python3 scripts/assets/pack_nv2b_v2.py --check android/app/src/main/assets/dict/nayuta_v2_p6.nv2b
+# 0. v2 を読んでエントリを追加し、v2 のまま書き戻す（ビルダは未実装。§6.4 の仕様参照）
+python3 scripts/assets/expand_nv2b.py \
+    --bundle android/app/src/main/assets/dict/nayuta_v2_p6.nv2b \
+    --entries /tmp/phase3/entries.tsv --out /tmp/phase3/nayuta_v2_p6.nv2b
+
+# 1. 追加後のバンドルを検証（`pack_nv2b_v2.py --check` は版数マーカーしか見ないので、
+#    既存ペアの保持・セクション長・読み順はビルダ側の自己検証で担保する）
+./target/release/nayuta-cli convert --text にっとうぼう --assets /tmp/phase3  # 実ローダで開けること
 
 # 2. 新しい .nv2b の表層を網羅するよう Refiner 語彙 keep マスクを更新し、Refiner を再スリム化
 python3 scripts/assets/slim_refiner.py --build-mask \
-    --bundle android/app/src/main/assets/dict/nayuta_v2_p6.nv2b \
+    --bundle /tmp/phase3/nayuta_v2_p6.nv2b \
     --corpus data/lexicon_v3_wiki12m.tsv --corpus data/valid_v3.jsonl
 python3 scripts/assets/slim_refiner.py \
     --onnx android/app/src/main/assets/model/surface_refiner.onnx \
     --vocab android/app/src/main/assets/model/unigram_vocab.tsv \
     --verify
-
-# 3. リリースアセット更新時は下記 2 ファイルの固定 SHA-256 を必ず同時に揃える
-#    - scripts/desktop/fetch_assets.py
-#    - scripts/android/fetch_assets.sh
 ```
+
+リリース経路は **`scripts/desktop/fetch_assets.py` の `V2_BUNDLE_SHA256` 1 箇所**だけが正（`scripts/android/fetch_assets.sh` は SHA を持たない薄いラッパ）。`android/app/src/main/assets/dict/` は追跡外（`.gitignore`）なので、バンドルの更新は「アセットのリリース＋定数の更新」で行い、リポジトリにバイナリをコミットしない。
+
+---
+
+### 6.4 Phase 3 の実測と、現行ツールでは回せない理由（2026-12-21）
+
+§6.1〜§6.3 の前提を実アセット・実ローダで検証した結果を記録する。**Phase 3 は「ビルダを実行する」フェーズではなく「ビルダを書く」フェーズ**であることが分かった。
+
+#### 6.4.1 ツールの現状
+
+| ツール | 現状 | 出荷 v2 に対して |
+|---|---|---|
+| `scripts/assets/pack_nv2b_v2.py` | v1 → v2 変換専用。`assemble()` は汎用ライタとして再利用可 | `既に version 2 です` で**何もしない**（冪等） |
+| `scripts/assets/slim_nv2b.py` | v1 の `entries` 16 B 前提 | `error: 未対応のバージョン 2` で**異常終了** |
+| `scripts/eval/decode_profile_sweep.py` | `decode_profile` 384 B の in-place 書き換えのみ | 動く（Phase 1 の校正用） |
+| Rust（`crates/nayuta-decoder/src/bundle.rs`） | 読み取り専用。ライタ無し | — |
+| `train/` | `NV2B` 非対応 | — |
+
+#### 6.4.2 追記の実装仕様（実測ベース）
+
+- **末尾追加は不可**。読みは UTF-8 バイト順で二分探索され（`index.rs::get_range`）、エントリはバケット連続配置なので、途中の読みを足すと後続が全部ずれる。**全体書き換え**が必要で、Python 実装で **+10 万件 2.8 秒**。
+- 変更が要るセクションは 34 中 **8 個**: `params` / `bucket_offs` / `entry_words` / `r_bytes` / `r_bases` / `r_lens` / `s_bytes` / `s_bases` / `s_lens` / `l_bits` / `l_rank` / `ortho16`。`sem_*` / `hr_*` / `colloc_*` / `mozc_conn` / `pos_*` / `l_vals` / `l_bytes` / `decode_profile` はバイトコピーで済む（これが `sem_id = -1` の利点）。
+- **Mozc POS id の対応表が無い**。`left_id` / `right_id` を誤ると連接コストが 0 になり、その語が不当に安くなる。追加語の POS 写像を用意しないと安全に増やせない。
+
+#### 6.4.3 被覆と、Phase 3 で動く範囲
+
+- §6.2 の単漢字読みの例 **5 件（`りょう→遼` `しょう→昌` `かん→寛` `ぼう→紡` `とう→陶`）は実際に未登録**（`nayuta-cli segments` の候補列に出ない）。
+- ただし **単漢字読みを足しても単体変換は変わらない**（`りょう` は依然 `量`、`しょう` は `症`）。効くのは **ラティスが繋がる複合語**（`日東紡` など）側で、これは §2 の分類 ①（8 件 / 21.1%）に対応する。
+- **既存の読みバケットに語を足しても順位は動かない**。`かんせん→官選` `こうせん→公選` `しんけん→新券` は追加後も 感染 / 高専 / 真剣 に負ける（§2 の分類 ② はコスト校正か Stage 2 側の仕事）。
+- 出荷エントリの **76.9% が既に `sem_id = -1`** なので、この機構自体は本番実績がある。
+
+#### 6.4.4 候補ソースと試験ビルド
+
+- **KANJIDIC2**（外部・1 ダウンロード）から単漢字の音訓読みを機械的に引くと、差分 **13,811 件 / +212 KB**。ただし上記のとおり単体変換は動かない。
+- 複合語・固有名詞は **NEologd** が `日東紡` `菊池寛` をそのまま含む。こちらは 62.4 B/エントリなので 10 万件で +6.2 MB。
+- 試験ビルド（`/tmp` 上の作業のみ・出荷アセットは未変更）で確認したこと:
+  - 無変更での再構築は**バイト一致**（既存 1,097,298 ペアが全保持）
+  - 実 CLI が新バンドルをロードし、`にっとうぼう→日東紡` `きくちかん→菊池寛` が 1 位になる（辞書機構の動作確認）
+  - 上記 2 語はデモ用の手動エントリで、**出荷には入れない**（§3 のリーク防止規律）
+
+#### 6.4.5 結論
+
+Phase 3 は「+3〜5 MB で ① を 8 件救う」見込みに対して、**v2 ライタ・POS 写像・語彙マスク更新の 3 点を新規実装する必要がある**。Phase 2（Stage 2）で ③ を先に取るほうが投資対効果が高い、という §2 の判断はこの実測でも変わらない。
+
 
 ---
 
@@ -416,3 +484,63 @@ McNemar（baseline vs `bw200+kata`）:
 4. 本命は Phase 2（`SurfaceRefiner` の v2 粒度 FT ＋ スパン差し替え復活）。§2.1 の
    「辞書にあるのに全文 4 経路から漏れる 17 件（44.7%）」は Phase 1 では動かないことを
    本節が裏づけている。
+
+---
+
+## 10. Phase 2 実測結果（2026-12-21・ホスト x86_64）
+
+§5.4 のスパン差し替えを実装して測った結果を記録する。**結論は「dev では効くが、
+凍結セットでは採用ゲートに届かない」**。既定は無効（`NAYUTA_SPAN_REPLACE=1` で有効化）とした。
+
+### 10.1 dev セットでの校正（`scripts/eval/span_replace_sweep.py`）
+
+`data/dev/valid.jsonl`（242 文）と `data/eval/wiki2000.jsonl` / `data/eval/sns2000.jsonl`
+（各 2000 文）で、校正済みの動作点（`cost_div=2000` / `tau_err=0.7` / `tau_margin=1.0`）を比べる。
+
+| config | valid | wiki2000 | sns2000 |
+|---|---:|---:|---:|
+| 無効（出荷相当） | 129/242 (53.3%) | 1000/2000 (50.0%) | 1215/2000 (60.8%) |
+| 有効（校正済み動作点） | 130（+1） | **1029（+29）** | **1351（+136）** |
+| `tau_err=0.6` | 130（+1） | 1026（+26） | 1355（+140） |
+
+- `sns2000` は **改善 153 件 / 改悪 17 件**、`wiki2000` は **改善 42 件 / 改悪 13 件**。
+- `cost_div` は 1500〜2500、`tau_err` は 0.6〜0.8 で結果がほぼ横ばい（プラトー）。
+  `cost_div=500`（`PATH_COST_DIV` と同じ値）以下にすると辞書コストが支配的になり、
+  逆に **dev が −2.5 pt 前後まで落ちる**（`wiki2000` 939〜959）。`5.4` 初版の目安
+  `SPAN_COST_DIV ≈ 500` は、v1 粒度のモデルには厳しすぎた。
+
+### 10.2 凍結セットでの確認（Stage 1+2）
+
+| set | 無効 | 有効 | Δ | 改善/改悪 | McNemar p |
+|---|---:|---:|---:|---:|---:|
+| `bench500` | 80.2% (401) | 80.6% (403) | **+2** | +4 / −2 | 0.6875（ns） |
+| `standard`（strict） | 90.5% (362) | 90.8% (363) | **+1** | +3 / −2 | 1.0000（ns） |
+| `holdout-2026-12` | 54.8% (46) | 51.2% (43) | **−3** | +0 / −3 | 0.2500（ns） |
+| AJIMEE-200（accepted） | 73.5% (147) | 74.5% (149) | **+2** | +3 / −1 | 0.6250（ns） |
+| AJIMEE-200（strict） | 60.0% (120) | 59.0% (118) | −2 | — | — |
+
+- Stage 1 は全セットで **±0 件**（スパン差し替えは Stage 2 からしか到達しない）。
+- レイテンシは無効時と同水準（追加 forward が無いため。`bench500` mean 6.90 → 6.56 ms、
+  `holdout` 19.04 → 19.16 ms、いずれもノイズ内）。
+- **`holdout-2026-12` は改善 0 件・改悪 3 件**。`歴史画→歴史が`、`日活製作→日活制作`、
+  `保証付き→保証つき` のように、v1 粒度で学習した `cand_logits` が文節境界のずれで
+  誤った候補を押し上げる。
+
+### 10.3 なぜ既定を無効にしたか
+
+1. **採用ゲート（§7.2）に届かない**: `holdout` は有意な改善が必要だが −3 件。84 件では
+   検出力が足りないとはいえ、改善が 1 件も出ていない方向は採用できない。
+2. **dev と凍結セットの乖離**: dev の +136 件（sns2000）は、旧 v1 期の表記揺れを含む
+   コーパスで `cand_logits` が好む表記が正解になっているため。凍結セットでは
+   Stage 1 がすでに同水準に校正済みで、上積みが出ない。
+3. **原因は §5.3 の未実施**: `surface_refiner.onnx` は v1 ラティスの文節単位で学習されており、
+   `err_head` / `cand_head` が v2 の形態素粒度とずれている。§5.3 の FT（v2 粒度・長文混合）
+   を通したあとで `NAYUTA_SPAN_REPLACE=1` を既定にする、という順序が正しい。
+
+### 10.4 棄却した施策
+
+- **カスケード省略の解除**（先頭経路に同音競合があれば Stage 2 を走らせる、§5.4 初版 3）:
+  dev 4,242 文で**精度差 0 件**、`wiki2000` の mean が **11.2 → 14.1 ms（+26%）**。
+  同音候補を持つ文節はすでに Stage 2 が走っており、走らせても勝者経路が変わらない。
+- **`cost_div` を小さくして辞書コストを優先**: `50〜200` で dev が −2.5〜−0.5 pt。
+  Stage 1 の文脈判断を、文脈を見ない局所コストで上書きしてしまう。

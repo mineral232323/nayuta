@@ -22,6 +22,15 @@ pub const CASCADE_MARGIN: f64 = 2000.0;
 pub const PATH_COST_DIV: f64 = 500.0;
 /// 1 文節あたりに Stage 1 から引く候補数。
 pub const CANDIDATES_PER_SPAN: usize = 8;
+/// スパン差し替えで候補コストを Refiner のスコア尺度へ写す除数（校正済み `span_cost_div`）。
+///
+/// 小さいほど辞書コストが支配的になり、Stage 1 の文脈判断を打ち消しやすい。dev セットの
+/// 掃引では `2000` 付近が最良で、`500`（= `PATH_COST_DIV` と同じ）は改悪だった。
+pub const SPAN_COST_DIV: f64 = 2000.0;
+/// スパン差し替えを検討する誤変換確率の下限（校正済み `span_tau_err`）。
+pub const SPAN_TAU_ERR: f32 = 0.70;
+/// スパン差し替えに要求する融合スコアの差（校正済み `span_tau_margin`）。
+pub const SPAN_TAU_MARGIN: f32 = 1.00;
 /// `candidates_for` が Stage 1 から引く候補数。
 pub const CANDIDATES_FOR_READING: usize = 16;
 /// 1 文節に返す候補数の上限（`BERT_MAX_CANDIDATES` と同値）。
@@ -161,6 +170,70 @@ pub fn fuse_path_score(
         sum_cand += f64::from(logits[pred]) - log_sum_exp;
     }
     -w_cost * base_cost + w_head * path_logit + w_err * sum_err as f32 + w_cand * sum_cand as f32
+}
+
+// ---------------------------------------------------------------------------
+// 文節単位の差し替え（Phase C の勝者に対する局所編集）
+// ---------------------------------------------------------------------------
+
+/// 1 文節の候補融合スコア（`s1_local + gamma_cand * cand_logits`）。
+///
+/// `chosen_cost` を基準にした相対コストへ正規化するので、値の大小は
+/// 「その文節の中でどの候補が良いか」だけを表す（`docs/desktop/ENGINE_SPEC.md` §3.3）。
+/// `candidates` と `logits` の短い方までの長さを返す。
+pub fn fuse_span_scores(
+    candidates: &[ArcCandidate],
+    logits: &[f32],
+    chosen_cost: i32,
+    gamma_cand: f32,
+    cost_div: f64,
+) -> Vec<f32> {
+    let div = if cost_div.is_finite() && cost_div > 0.0 {
+        cost_div
+    } else {
+        SPAN_COST_DIV
+    };
+    let len = candidates.len().min(logits.len());
+    (0..len)
+        .map(|j| {
+            let relative = -((candidates[j].cost - chosen_cost) as f64 / div) as f32;
+            relative + gamma_cand * logits[j]
+        })
+        .collect()
+}
+
+/// 勝者経路の 1 文節を差し替えるかを判定し、差し替え先の候補添字を返す。
+///
+/// 空表記の候補（無効スロット）は対象外。有効候補が 2 件未満、または
+/// 採用済み候補が候補列に無いときは差し替えない。最良候補が採用済み候補より
+/// `tau_margin` 以上良いときだけ `Some(添字)` を返す。
+#[allow(clippy::too_many_arguments)]
+pub fn choose_span_replacement(
+    candidates: &[ArcCandidate],
+    logits: &[f32],
+    chosen: usize,
+    chosen_cost: i32,
+    gamma_cand: f32,
+    cost_div: f64,
+    tau_margin: f32,
+) -> Option<usize> {
+    let fused = fuse_span_scores(candidates, logits, chosen_cost, gamma_cand, cost_div);
+    let valid: Vec<usize> = (0..fused.len())
+        .filter(|j| !candidates[*j].surface.trim().is_empty())
+        .collect();
+    if valid.len() < 2 || !valid.contains(&chosen) {
+        return None;
+    }
+    let best = *valid
+        .iter()
+        .max_by(|a, b| fused[**a].total_cmp(&fused[**b]))?;
+    if best == chosen {
+        return None;
+    }
+    if fused[best] - fused[chosen] < tau_margin {
+        return None;
+    }
+    Some(best)
 }
 
 // ---------------------------------------------------------------------------
@@ -467,6 +540,58 @@ mod tests {
             0.5,
         );
         assert!(good > bad, "good={good} bad={bad}");
+    }
+
+    #[test]
+    fn fuse_span_scores_normalises_against_the_chosen_cost() {
+        // 採用表記と同じコストの候補は、ロジット差だけで並ぶ。
+        let cands = span(&[("瞳孔", 6000), ("同項", 6000), ("撞孔", 2600)]);
+        let fused = fuse_span_scores(&cands, &[0.0, 1.0, -4.0], 6000, 1.0, 500.0);
+        assert!((fused[0]).abs() < 1e-6);
+        assert!((fused[1] - 1.0).abs() < 1e-6);
+        // 3400 安い候補は +6.8 からロジット -4.0 で +2.8。
+        assert!((fused[2] - 2.8).abs() < 1e-5);
+
+        // 除数が 0 以下でも校正済みの既定値へ落ちて発散しない。
+        let fallback = fuse_span_scores(&cands, &[0.0, 1.0, -4.0], 6000, 1.0, 0.0);
+        assert_eq!(
+            fallback,
+            fuse_span_scores(&cands, &[0.0, 1.0, -4.0], 6000, 1.0, SPAN_COST_DIV)
+        );
+    }
+
+    #[test]
+    fn choose_span_replacement_needs_the_error_prob_and_a_margin() {
+        let cands = span(&[("虹彩", 6000), ("交際", 5200), ("", 0)]);
+        let chosen = 0usize;
+        // 差し替え先は 交際（融合スコアで 1.4 上回る）。
+        let fused = fuse_span_scores(&cands, &[0.0, 0.6, 0.0], 6000, 0.832, 500.0);
+        assert!((fused[1] - ((800.0_f64 / 500.0) as f32 + 0.832 * 0.6)).abs() < 1e-5);
+        assert_eq!(
+            choose_span_replacement(&cands, &[0.0, 0.6, 0.0], chosen, 6000, 0.832, 500.0, 1.0),
+            Some(1)
+        );
+        // マージンが足りなければ差し替えない。
+        assert_eq!(
+            choose_span_replacement(&cands, &[0.0, 0.6, 0.0], chosen, 6000, 0.832, 500.0, 3.0),
+            None
+        );
+        // 採用表記より良い候補が無ければ差し替えない。
+        assert_eq!(
+            choose_span_replacement(&cands, &[3.0, -3.0, 0.0], chosen, 6000, 0.832, 500.0, 0.1),
+            None
+        );
+        // 有効候補が 1 件（他は空表記）の文節は対象外。
+        let single = span(&[("虹彩", 6000), ("", 0)]);
+        assert_eq!(
+            choose_span_replacement(&single, &[0.0, 9.0], chosen, 6000, 0.832, 500.0, 0.1),
+            None
+        );
+        // 採用表記が候補列に無い（合成カタカナ等）ときも差し替えない。
+        assert_eq!(
+            choose_span_replacement(&cands, &[0.0, 0.6, 0.0], 7, 6000, 0.832, 500.0, 0.1),
+            None
+        );
     }
 
     #[test]
