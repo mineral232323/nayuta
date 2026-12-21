@@ -1,0 +1,1225 @@
+<!doctype html>
+<html lang="ja" data-type="software" data-radius="soft" data-buttons="pill" data-ground="sand" data-motion>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>{{meta.title}}</title>
+<meta name="description" content="{{meta.description}}">
+<meta property="og:type" content="website">
+<meta property="og:title" content="{{meta.ogTitle}}">
+<meta property="og:description" content="{{meta.ogDescription}}">
+<meta property="og:image" content="share.jpg">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<meta name="theme-color" content="{{meta.themeColor}}">
+<!-- <link rel="canonical" href="https://[the client's domain]/"> -->
+<meta name="site-kind" content="software">
+<meta name="page-type" content="software">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="__FONT_URL__" rel="stylesheet">
+<link rel="stylesheet" href="/assets/system.css">
+<link rel="stylesheet" href="/assets/ui/cards.css">
+<link rel="stylesheet" href="/assets/motion/motion.css">
+<link rel="stylesheet" href="/assets/backgrounds/backgrounds.css">
+<link rel="stylesheet" href="/assets/layout/layout.css">
+<link rel="stylesheet" href="/assets/icons/icon.css">
+<style>
+:root {
+  --p-bg: #dfdedb; --p-surface: #d3d2ce; --p-ink: #26251e; --p-muted: #5a5850;
+  --p-accent: #2456d6; --p-accent-ink: #ffffff; --p-action: #2456d6; --p-action-ink: #ffffff;
+  --p-inv-bg: #26251e; --p-inv-surface: #313029; --p-inv-ink: #dfdedb; --p-inv-muted: #9e9d99;
+  --p-inv-accent: #dfdedb; --p-inv-accent-ink: #26251e; --p-inv-action: #dfdedb; --p-inv-action-ink: #26251e;
+  --font-display: "IBM Plex Sans JP", "IBM Plex Sans", system-ui, sans-serif;
+  --font-text: "IBM Plex Sans JP", "IBM Plex Sans", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  --display-weight: 500;
+  --display-tracking: -0.025em;
+  --display-tracking-xl: -0.035em;
+  --ly-scale: 0.98;
+}
+</style>
+<link rel="stylesheet" href="/assets/ui/base.css">
+<link rel="stylesheet" href="/assets/ui/toggles/fragment.css">
+<script>
+/* the visitor's platform: Android / Linux / Windows / macOS / other. ?os=linux previews another one. */
+(function(){var u=navigator.userAgent||'',q=/[?&]os=(android|linux|windows|macos|other)\b/.exec(location.search);
+var os=q?q[1]:/Android/i.test(u)?'android':/Windows/i.test(u)?'windows':/Linux|X11|CrOS/i.test(u)?'linux':/Macintosh|Mac OS X/i.test(u)?'macos':'other';
+document.documentElement.dataset.os=os;})();
+</script>
+<script>document.documentElement.classList.add('m-enter');setTimeout(()=>document.documentElement.classList.add('m-enter-done'),700)</script>
+<script src="/assets/backgrounds/backgrounds.js"></script>
+<script>document.documentElement.classList.add('mo-js');setTimeout(()=>document.documentElement.classList.add('mo-safe'),2500)</script>
+<link rel="modulepreload" href="/assets/moments/moments.js">
+<link rel="modulepreload" href="/assets/moments/lib.js">
+<link rel="modulepreload" href="/assets/moments/liquid-type/moment.js">
+<style>
+  /* the Zenzai comparison matrix: restrained warm-paper table aligned with #convert */
+  #compare { position: relative; box-sizing: border-box; height: 100vh; height: 100svh;
+    padding: var(--padt) 0 calc(var(--padb) + var(--bar)); }
+  #compare > .wrap { position: relative; z-index: 1; height: 100%; display: flex; flex-direction: column; }
+  #compare > .wrap > .fill { flex: 1 1 0; min-height: 0; }
+  .cmp.ui { display: flex; flex-direction: column; margin-top: var(--s-7);
+    --cv-paper: #f7f6f3; --cv-line: #e4e1da; --cv-ink: #26251e; --cv-muted: #767369;
+    --cv-track: #e9e6df; --cv-base: #b4b0a6; --cv-accent: #2456d6; --cv-accent-soft: #7f9be0;
+    background: var(--cv-paper); border: 1px solid #d5d2ca; border-radius: 10px;
+    box-shadow: 0 1px 2px rgba(38,37,30,.04), 0 16px 40px -24px rgba(38,37,30,.12); overflow: hidden; }
+  .cmp__rows { flex: 1 1 auto; display: flex; flex-direction: column; min-height: 0; }
+  .cmp__band { flex: 1 1 0; display: grid; grid-template-columns: minmax(220px, 4fr) minmax(0, 8fr);
+    border-bottom: 1px solid var(--cv-line); min-height: 0; }
+  .cmp__band:last-child { border-bottom: 0; }
+  .cmp__label { padding: 20px 24px; border-right: 1px solid var(--cv-line);
+    display: flex; flex-direction: column; justify-content: center; gap: 6px; }
+  .cmp__title { display: flex; align-items: baseline; justify-content: space-between; gap: 12px;
+    font: 500 17px/1.2 var(--font-text); color: var(--cv-ink); }
+  .cmp__scale { font: 400 11px/1 var(--font-mono); color: var(--cv-muted); font-variant-numeric: tabular-nums; }
+  .cmp__sub { font: 400 12px/1.4 var(--font-text); color: var(--cv-muted); }
+  .cmp__note { margin-top: 2px; font: 400 11.5px/1.55 var(--font-text); color: var(--cv-muted); opacity: 0.92; }
+  .cmp__body { padding: 14px 28px; display: flex; flex-direction: column; justify-content: center; gap: 12px; min-width: 0; }
+  .cmp__item { display: grid; grid-template-columns: minmax(140px, 190px) minmax(0, 1fr) auto;
+    align-items: center; gap: 14px; }
+  .cmp__item--speed { grid-template-columns: minmax(140px, 190px) auto minmax(0, 1fr); align-items: baseline; }
+  .cmp__engine { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .cmp__name { font: 400 14.5px/1.2 var(--font-text); color: var(--cv-ink); white-space: nowrap; }
+  .cmp__item.is-me .cmp__name { font-weight: 600; color: var(--cv-ink); }
+  .cmp__meta { font: 400 11px/1.2 var(--font-text); color: var(--cv-muted); white-space: nowrap; }
+  .cmp__track { display: flex; align-items: stretch; height: 7px; width: 100%; border-radius: 1px;
+    background: var(--cv-track); overflow: hidden; }
+  .cmp__bar { display: block; height: 100%; width: var(--w, 0%); background: var(--cv-base); flex: none; will-change: width; }
+  .cmp__item.is-me .cmp__bar { background: var(--cv-accent); }
+  .cmp__item.is-me .cmp__bar--model { background: var(--cv-accent-soft); }
+  .cmp__val { min-width: 82px; text-align: right; font: 500 14px/1.2 var(--font-mono);
+    color: var(--cv-ink); font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .cmp__item.is-me .cmp__val { color: var(--cv-accent); font-weight: 600; }
+  .cmp__val--text { min-width: 152px; text-align: left; }
+  .cmp__detail { font: 400 12px/1.4 var(--font-text); color: var(--cv-muted); }
+  .cmp__foot { flex: none; min-height: 40px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px;
+    padding: 8px 24px; border-top: 1px solid var(--cv-line);
+    font: 400 11.5px/1.3 var(--font-text); color: var(--cv-muted); }
+  .cmp__disc { margin-left: auto; white-space: nowrap; }
+  @media (max-width: 1023px) {
+    #compare { height: auto; min-height: 100svh; }
+    #compare > .wrap > .cmp.ui { flex: none; }
+    .cmp__band { flex: none; grid-template-columns: minmax(0, 1fr); }
+    .cmp__label { border-right: 0; border-bottom: 1px solid var(--cv-line); padding: 16px 18px 12px; }
+    .cmp__body { padding: 14px 18px 16px; gap: 14px; }
+    .cmp__item { grid-template-columns: minmax(0, 1fr) auto; gap: 6px 12px; }
+    .cmp__item .cmp__track { grid-column: 1 / -1; order: 3; }
+    .cmp__item--speed { grid-template-columns: minmax(0, 1fr) auto; }
+    .cmp__item--speed .cmp__detail { grid-column: 1 / -1; order: 3; }
+    .cmp__val--text { min-width: 0; text-align: right; font-size: 13px; }
+    .cmp__disc { margin-left: 0; }
+  }
+
+  /* the conversion window: restrained editorial score bars beside scroll-linked sentences
+     (#convert を明示指定して GSAP ScrollTrigger の .pin-spacer ラップ後も 1 画面の高さを保つ) */
+  #convert { position: relative; box-sizing: border-box; height: 100vh; height: 100svh;
+    padding: var(--padt) 0 calc(var(--padb) + var(--bar)); }
+  #convert > .wrap { position: relative; z-index: 1; height: 100%; display: flex; flex-direction: column; }
+  #convert > .wrap > .fill { flex: 1 1 0; min-height: 0; }
+  .app.ui { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); margin-top: var(--s-7);
+    --cv-paper: #f7f6f3; --cv-line: #e4e1da; --cv-ink: #26251e; --cv-muted: #767369;
+    --cv-track: #e9e6df; --cv-base: #b4b0a6; --cv-accent: #2456d6;
+    background: var(--cv-paper); border: 1px solid #d5d2ca; border-radius: 10px;
+    box-shadow: 0 1px 2px rgba(38,37,30,.04), 0 16px 40px -24px rgba(38,37,30,.12); overflow: hidden; }
+  .app > .app__pane { position: relative; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+  .app > .app__pane + .app__pane { border-left: 1px solid var(--cv-line); }
+  @media (min-width: 1024px) and (max-width: 1279px) { .app.ui { grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); } }
+  /* panes' minimal hairline chrome */
+  .app__head { position: relative; display: flex; align-items: center; gap: 10px; height: 46px; flex: none; padding: 0 24px;
+    border-bottom: 1px solid var(--cv-line); font: 500 12.5px/1 var(--font-text); color: var(--cv-ink); white-space: nowrap; }
+  .app__meta { font: 400 12.5px/1 var(--font-text); color: var(--cv-muted); }
+  .app__phase { margin-left: auto; font: 500 12px/1 var(--font-text); color: var(--cv-muted); transition: color 0.18s ease; }
+  .app__phase.is-ctx { color: var(--cv-accent); }
+  .app__step { margin-left: auto; font: 400 12px/1 var(--font-mono); color: var(--cv-muted); font-variant-numeric: tabular-nums; }
+  .app__progress { position: absolute; inset: auto 0 -1px 0; height: 1.5px; background: var(--cv-accent);
+    transform-origin: left center; transform: scaleX(0); pointer-events: none; }
+  /* left pane: flat editorial horizontal bar chart */
+  .cand-legend { display: flex; align-items: center; gap: 18px; padding: 12px 24px; flex: none;
+    border-bottom: 1px solid var(--cv-line); font: 400 11.5px/1 var(--font-text); color: var(--cv-muted); }
+  .cand-legend__item { display: inline-flex; align-items: center; gap: 7px; white-space: nowrap; }
+  .cand-legend__swatch { width: 14px; height: 4px; border-radius: 1px; flex: none; }
+  .cand-legend__swatch--base { background: var(--cv-base); }
+  .cand-legend__swatch--ctx { background: var(--cv-accent); }
+  .cand-bars { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; flex: 1 1 auto; }
+  .cand-bar { flex: 1 1 0; display: flex; flex-direction: column; justify-content: center;
+    padding: 14px 24px; border-bottom: 1px solid var(--cv-line); cursor: pointer;
+    transition: background-color 0.2s ease; }
+  .cand-bar:last-child { border-bottom: 0; }
+  .cand-bar:hover { background: rgba(38,37,30,.025); }
+  .cand-bar.is-on { background: rgba(36,86,214,.045); }
+  .cand-bar__top { display: flex; align-items: baseline; gap: 12px; margin-bottom: 10px; }
+  .cand-bar__k { width: 12px; flex: none; font: 400 12px/1 var(--font-mono); color: var(--cv-muted); font-variant-numeric: tabular-nums; }
+  .cand-bar.is-on .cand-bar__k { color: var(--cv-accent); font-weight: 500; }
+  .cand-bar__word { font: 400 20px/1.1 var(--font-text); color: var(--cv-ink); letter-spacing: -0.01em; }
+  .cand-bar.is-on .cand-bar__word { font-weight: 600; color: var(--cv-ink); }
+  .cand-bar__badge { margin-left: auto; font: 500 11.5px/1 var(--font-text); color: var(--cv-accent);
+    opacity: 0; transition: opacity 0.18s ease; }
+  .cand-bar.is-on .cand-bar__badge { opacity: 1; }
+  .cand-bar__track { display: flex; align-items: stretch; height: 6px; width: 100%; border-radius: 1px;
+    background: var(--cv-track); overflow: hidden; }
+  .cand-bar__base { display: block; height: 100%; width: var(--base-w, 0%); background: var(--cv-base); flex: none; will-change: width; }
+  .cand-bar__ctx { display: block; height: 100%; width: var(--ctx-w, 0%); background: var(--cv-accent); flex: none; will-change: width; }
+  .cand-clues { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; height: 42px; flex: none;
+    padding: 0 24px; border-top: 1px solid var(--cv-line);
+    font: 400 12px/1 var(--font-text); color: var(--cv-muted); }
+  .cand-clues__tags { color: var(--cv-ink); font-weight: 500; }
+  .cand-clues__note { margin-left: auto; font-size: 11.5px; color: var(--cv-muted); }
+  /* right pane: editorial sentence proof list */
+  .case-list { list-style: none; margin: 0; padding: 0 28px; display: flex; flex-direction: column; flex: 1 1 auto; }
+  .case-list > li { flex: 1 1 0; display: flex; border-bottom: 1px solid var(--cv-line); }
+  .case-list > li:last-child { border-bottom: 0; }
+  .case-item { display: flex; align-items: center; gap: 18px; width: 100%; text-align: left;
+    padding: 14px 0; border: 0; background: transparent;
+    font: 400 20px/1.5 var(--font-text); color: var(--cv-ink); letter-spacing: -0.01em; cursor: pointer;
+    opacity: 0.28; transition: opacity 0.24s ease; }
+  .case-item:hover { opacity: 0.58; }
+  .case-item.is-done { opacity: 0.44; }
+  .case-item.is-active { opacity: 1; }
+  .case-item__num { flex: none; font: 400 12px/1 var(--font-mono); color: var(--cv-muted); font-variant-numeric: tabular-nums; }
+  .case-item.is-active .case-item__num { color: var(--cv-accent); font-weight: 500; }
+  .case-item__text { flex: 1 1 auto; min-width: 0; }
+  .case-item__comp { font-weight: 400; }
+  .case-item.is-active .case-item__comp { font-weight: 500;
+    text-decoration: underline; text-decoration-thickness: 2px; text-underline-offset: 6px; text-decoration-color: var(--cv-accent); }
+  .case-item__caret { display: none; width: 1.5px; height: 1.05em; margin-left: 2px; vertical-align: -0.15em; background: var(--cv-accent); }
+  .case-item.is-active .case-item__caret { display: inline-block; }
+  .note__bar { flex: none; height: 42px; display: flex; align-items: center; gap: 12px; padding: 0 28px;
+    border-top: 1px solid var(--cv-line); font: 400 12px/1 var(--font-text); color: var(--cv-muted); }
+  .note__bar b { font-weight: 500; color: var(--cv-ink); }
+  .note__hint { margin-left: auto; font: 400 11.5px/1 var(--font-text); color: var(--cv-muted); white-space: nowrap; }
+  @media (max-width: 1023px) {
+    #convert { height: auto; min-height: 100svh; }
+    #convert > .wrap > .app.ui { flex: none; overflow: visible; }
+    .app.ui { grid-template-columns: minmax(0, 1fr); }
+    .app > .app__pane { overflow: visible; }
+    .app > .app__pane + .app__pane { border-left: 0; border-top: 1px solid var(--cv-line); }
+    .cand-clues { height: auto; padding-block: 11px; }
+    .cand-bar, .case-list > li { flex: none; }
+    .case-list { padding: 0 20px; }
+    .case-item { font-size: 16.5px; padding: 15px 0; gap: 12px; }
+    .note__bar { padding: 0 20px; }
+    .note__hint { display: none; }
+  }
+  @media (max-width: 639px) {
+    .app__head { padding: 0 18px; }
+    .cand-legend { padding: 12px 18px 4px; }
+    .cand-bar { padding: 13px 18px; }
+    .cand-bar__word { font-size: 17px; }
+    .cand-clues { padding: 10px 18px; }
+    .case-list { padding: 0 18px; }
+    .case-item { font-size: 15.5px; line-height: 1.5; padding: 13px 0; }
+    .note__bar { padding: 0 18px; }
+  }
+
+  /* a section's grey half reads as the line under its heading, not as a second heading */
+  .section-head h2 .muted { display: block; margin-top: var(--s-4); font-size: .48em; line-height: 1.4;
+    font-weight: 400; letter-spacing: 0; }
+  /* the page's cards are the paper itself, a step lighter than the stone ground: the palette's own
+     surface sits darker than its bg and reads as a recess, not as a card standing on the page */
+  :root { --card: color-mix(in oklab, var(--p-bg) 12%, #ffffff); }
+  /* the headline is 13 characters: one line at 1440 (the words column is wider than the recipe's 880),
+     two on a phone; the window is a tight stage around the card, not a wide empty frame */
+  .hero--centred .hero__c { max-width: 1060px; }
+  .hero--centred h1 { max-width: none; text-wrap: balance; }
+  .hero--centred .hero__lead { max-width: 52em; text-wrap: pretty; }
+  /* the hero's window (hero--centred): the app at work on one dark card, standing on the sand ground.
+     The card is the real screenshot at its own width, never upscaled; the fold cuts it, as the recipe sets. */
+  .hero--centred .hero__window > .kb { width: min(600px, calc(100% - 2 * var(--s-5))); height: calc(100% - var(--s-6));
+    display: grid; grid-template-rows: auto minmax(0, 1fr);
+    border-radius: 16px 16px 0 0; background: #17181b; overflow: hidden;
+    box-shadow: 0 1px 2px rgb(38 22 10 / .22), 0 30px 60px -34px rgb(38 22 10 / .5); }
+  .kb__bar { display: flex; align-items: center; gap: var(--s-3); height: 42px; padding: 0 var(--s-4);
+    border-bottom: 1px solid rgb(255 255 255 / .09); font: 400 13px/1 var(--font-text); color: #9aa0a8; }
+  .kb__dots { display: flex; gap: 6px; }
+  .kb__dots i { width: 10px; height: 10px; border-radius: 50%; background: rgb(255 255 255 / .18); }
+  .kb__bar b { font-weight: 500; color: #eef0f2; }
+  .kb__sp { flex: 1; }
+  .kb__off { color: #7fd0a8; }
+  .kb__shot { position: relative; min-height: 0; overflow: hidden; }
+  .kb__shot img { display: block; width: 100%; height: 100%; object-fit: cover; object-position: 50% 0; }
+  /* the demo clip over the still: the still is the poster, so the window shows the product even
+     before (or instead of) the clip — on a phone and under reduced motion the still stands alone */
+  .kb__video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; object-position: 50% 0;
+    opacity: 0; }
+  .kb__video.is-live { opacity: 1; }
+  .kb__shot--contain { background: #ffffff; }
+  .kb__shot--contain img,
+  .kb__shot--contain .kb__video { object-fit: contain; object-position: 50% 0; background: #ffffff; }
+  /* OS 別 UI 切替（<head> で html[data-os] を設定済み。非対応 OS の要素だけ非表示にし、本来の display を保つ） */
+  html[data-os="linux"] .os-android,
+  html[data-os="linux"] .os-windows,
+  html[data-os="windows"] .os-android,
+  html[data-os="windows"] .os-linux,
+  html:not([data-os="linux"]):not([data-os="windows"]) .os-linux,
+  html:not([data-os="linux"]):not([data-os="windows"]) .os-windows,
+  html:not([data-os="linux"]):not([data-os="windows"]) .os-desktop { display: none !important; }
+
+  /* Linux / Windows のヒーロー窓（エディタ + インライン変換 + 候補ポップアップ） */
+  html:is([data-os="linux"], [data-os="windows"]) .hero--centred .hero__window > .kb {
+    background: #ffffff;
+  }
+  .kb__desktop { position: relative; display: grid; grid-template-rows: auto minmax(0, 1fr); height: 100%; min-height: 0;
+    background: #ffffff; color: #1c1d1e; text-align: left; }
+  /* Linux GTK / fcitx5 タイトルバー */
+  .lin-bar { display: flex; align-items: center; gap: 10px; height: 40px; padding: 0 14px;
+    background: #f5f4f1; border-bottom: 1px solid #e1dfdb; font: 400 12.5px/1 var(--font-text); color: #4a4942; }
+  .lin-bar__mode { display: inline-flex; align-items: center; gap: 6px; padding: 4px 9px; border-radius: 999px;
+    background: #e8effc; color: #1d4ed8; font-weight: 500; font-size: 11.5px; }
+  .lin-bar__mode i { width: 6px; height: 6px; border-radius: 50%; background: #2456d6; }
+  .lin-bar__title { margin: 0 auto; font-weight: 500; color: #26251e; }
+  .lin-bar__off { font-size: 11.5px; color: #2f5e33; font-weight: 500; }
+  .lin-bar__win { display: flex; align-items: center; gap: 6px; margin-left: 4px; }
+  .lin-bar__win span { width: 10px; height: 10px; border-radius: 50%; background: #d5d3cd; }
+  .lin-body { position: relative; padding: 16px 26px 24px; overflow: hidden; }
+  .ime-line { font: 400 18px/1.65 var(--font-text); color: #1c1d1e; letter-spacing: 0.01em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .lin-seg { border-bottom: 1.5px solid #6b7280; padding-bottom: 1px; }
+  .lin-seg.is-on { background: #dbe8f6; border-bottom: 2px solid #2456d6; border-radius: 3px 3px 0 0; padding: 1px 2px; }
+  .lin-seg.is-ambig { border-bottom: 2px dashed #2456d6; padding-bottom: 1px; }
+  .ime-caret { display: inline-block; width: 2px; height: 1.08em; margin-left: 2px; vertical-align: -0.16em; background: #2456d6; }
+  /* Linux fcitx5 / IBus 候補ポップアップ（実機同様に縦並び＋番号ラベル） */
+  .lin-pop { width: min(236px, 100%); margin: 8px 0 0 clamp(24px, 28%, 174px); padding: 5px;
+    background: #ffffff; border: 1px solid #d8dce3; border-radius: 10px;
+    box-shadow: 0 12px 28px -8px rgb(15 23 42 / .18), 0 2px 6px -2px rgb(15 23 42 / .08); }
+  .lin-pop[hidden] { display: none; }
+  .lin-cand { display: flex; align-items: center; gap: 10px; height: 30px; padding: 0 10px; border-radius: 6px;
+    font: 400 14.5px/1 var(--font-text); color: #1c1d1e; }
+  .lin-cand__n { width: 12px; font: 400 12px/1 var(--font-mono); color: #7a8291; }
+  .lin-cand.is-on { background: #2456d6; color: #ffffff; font-weight: 500; }
+  .lin-cand.is-on .lin-cand__n { color: rgb(255 255 255 / .78); }
+
+  /* Windows 11 タイトルバー + TSF display_attr.rs + Win32 NayutaCandidateWindow（candidate_window.rs 準拠） */
+  .win-bar { display: flex; align-items: center; height: 38px; padding-left: 14px;
+    background: #f3f3f3; border-bottom: 1px solid #e5e5e5;
+    font: 400 12.5px/1 "Yu Gothic UI", var(--font-text); color: #1c1d1e; }
+  .win-bar__ico { width: 14px; height: 14px; margin-right: 9px; color: #2b74c4; flex: none; }
+  .win-bar__title { font-weight: 400; color: #1c1d1e; }
+  .win-bar__badge { margin-left: auto; margin-right: 6px; padding: 3px 7px; border-radius: 4px;
+    background: #ffffff; border: 1px solid #dcdcdc; font-size: 11px; color: #1c1d1e; }
+  .win-bar__badge b { font-weight: 700; margin-right: 4px; }
+  .win-caps { display: flex; height: 100%; }
+  .win-bar .win-caps:first-of-type { margin-left: auto; }
+  .win-caps span { display: grid; place-items: center; width: 42px; height: 100%; font: 400 11px/1 sans-serif; color: #3a3a3a; }
+  .win-body { position: relative; padding: 16px 26px 40px; overflow: hidden;
+    font-family: "Yu Gothic UI", var(--font-text); }
+  .win-body .ime-line { font-family: "Yu Gothic UI", var(--font-text); }
+  /* display_attr.rs: Input(solid), Selected(COLOR_HIGHLIGHT #0078D4 + white), Ambiguous(red squiggle) */
+  .win-seg { border-bottom: 1.5px solid #1c1d1e; padding-bottom: 1px; }
+  .win-seg.is-on { background: #0078d4; color: #ffffff; border-bottom: 2px solid #ffffff; padding: 1px 2px; }
+  .win-seg.is-ambig { text-decoration: underline wavy #dc2626; text-decoration-thickness: 1.5px; text-underline-offset: 4px; border-bottom: 0; }
+  .win-body .ime-caret { background: #1c1d1e; }
+  /* candidate_window.rs の COLOR_BACKGROUND(#fff) / COLOR_BORDER(#e6e4df) / COLOR_SELECTED(#181818) */
+  .win-pop { width: min(232px, 100%); margin: 8px 0 0 clamp(24px, 28%, 174px); padding: 6px 0;
+    background: #ffffff; border: 1px solid #e6e4df; border-radius: 0;
+    box-shadow: 0 8px 20px -6px rgb(0 0 0 / .16); }
+  .win-pop[hidden] { display: none; }
+  .win-cand { display: flex; align-items: center; gap: 10px; height: 28px; padding: 0 10px;
+    font: 400 14.5px/1 "Yu Gothic UI", var(--font-text); color: #1c1d1e; }
+  .win-cand__n { width: 12px; font-size: 12.5px; color: #9a9a9a; }
+  .win-cand.is-on { background: #181818; color: #ffffff; font-weight: 600; }
+  .win-cand.is-on .win-cand__n { color: #9a9a9a; }
+  .win-tray { position: absolute; inset: auto 0 0 0; height: 34px; display: flex; align-items: center; gap: 10px;
+    padding: 0 14px; background: #f3f3f3; border-top: 1px solid #e5e5e5;
+    font: 400 11.5px/1 "Yu Gothic UI", var(--font-text); color: #565656; }
+  .win-tray__sp { flex: 1; }
+  .win-tray__ime { display: inline-flex; align-items: center; gap: 6px; padding: 3px 8px;
+    background: #ffffff; border: 1px solid #dcdcdc; border-radius: 4px; color: #1c1d1e; }
+  .win-tray__ime b { font-weight: 700; font-size: 12.5px; }
+
+  .kb__pause { right: var(--s-4); bottom: var(--s-4); z-index: 3; }
+  .kb__pause[hidden] { display: none; }
+  html:is([data-os="linux"], [data-os="windows"]) .kb__pause { background: #ffffff; color: #1c1d1e;
+    border: 1px solid #dcdad4; box-shadow: 0 2px 8px rgb(0 0 0 / .12); }
+  html[data-os="windows"] .kb__pause { bottom: 44px; }
+
+  /* the platforms, under the hero's two actions (the strip the recipe puts above the window) */
+  .hero__plats { justify-self: stretch; margin: var(--s-5) 0 0; font: 400 13px/1.9 var(--font-text); color: var(--muted); text-wrap: balance; }
+  .hero__plats .dot { padding: 0 6px; }
+  @media (max-width: 639px) {
+    .kb__bar { height: 38px; font-size: 12px; } .hero__plats { font-size: 12px; margin-top: var(--s-4); }
+    .lin-bar, .win-bar { height: 34px; font-size: 11.5px; }
+    .lin-body, .win-body { padding: 14px 16px 38px; }
+    .ime-line { font-size: 15px; }
+    .lin-pop, .win-pop { margin-left: 12px; width: min(220px, calc(100% - 12px)); }
+    /* the hero keeps the longest allowed headline on the first screen: the window gives up the height */
+    .hero--centred .hero__c { gap: var(--s-3); }
+    .hero--centred .hero__window { min-height: 158px; margin-top: var(--s-4); }
+  }
+
+  /* the feature panels */
+  #features .panel { --p-h: 312px; }
+  @media (max-width: 639px) { #features .panel { --p-h: 196px; } }
+  /* 機能カードの絵は実機のスクリーンショット（600×441: 入力欄の 1 行 + キーボード 4 段）。
+     パネルを絵と同じ比率に固定する。cover は幅だけで拡大縮小され、どの幅でもキーが
+     切れない（--p-h は設定カードのパネル = 中身の高さで決まる方に残す）。 */
+  #features .panel:has(> .frame__img) { flex: none; aspect-ratio: 600 / 441; }
+  /* 「文節を選び直す」は設定カードと同じ段に並ぶので、その段の高さに合わせた縦長の絵にする
+     （入力欄の白はカードの白と同じなので、余白は余白として見える）。スマホは 1 列で
+     段が分かれないため、横長の絵に戻す */
+  #features .panel--tall:has(> .frame__img) { aspect-ratio: 600 / 594; }
+  #features .shot-wide { display: none; }
+  @media (min-width: 640px) {
+    #features .shot-wide { display: block; }
+    #features .shot-narrow { display: none; }
+  }
+  /* 1 列のスマホは、絵と同じ比率を保ったまま幅を詰める（キーを切らずに段を 1 画面へ収める） */
+  @media (max-width: 639px) {
+    #features .panel--tall:has(> .frame__img) { aspect-ratio: 600 / 441; }
+    #features .panel:has(> .frame__img) { width: calc(100% - 28px); margin-inline: 14px; }
+  }
+
+  /* the card in the engine section: the copy's stage list (前段 / Stage 1 / Stage 2), the frame is the card */
+  #engine .frame--split { padding: 0; border: 0; background: none; }
+  @media (min-width: 1024px) { #engine .frame--split { min-height: 420px; } }
+  @media (max-width: 1023px) { #engine .frame--split { min-height: 360px; margin-top: var(--s-6); } }
+  .ctx.ui { --fx-bg: #f2f5fa; --fx-ink: #0d1219; --fx-muted: #4a5464; --fx-accent: #2b74c4;
+    display: grid; align-content: start; gap: 0; width: 100%; height: 100%; padding: var(--s-5) var(--s-7);
+    background: var(--u-bg); border: 1px solid var(--u-border); border-radius: var(--r-lg); box-shadow: var(--u-shadow); }
+  .ctx__h { margin: 0 0 var(--s-4); font: 500 13px/1 var(--font-text); color: var(--u-muted); }
+  .ctx__row { display: flex; align-items: center; gap: var(--s-5); padding: var(--s-5) 0; border-top: 1px solid var(--u-line); }
+  .ctx__in { font: 400 17px/1.5 var(--font-text); color: var(--u-ink); }
+  .ctx__in u { text-decoration-color: var(--u-accent); text-decoration-thickness: 2px; text-underline-offset: 4px; }
+  .ctx__out { margin-left: auto; font: 500 32px/1 var(--font-display); letter-spacing: var(--display-tracking); color: var(--u-ink); }
+  .ctx__foot { margin: var(--s-4) 0 0; font: 400 14px/1.6 var(--font-text); color: var(--u-muted); }
+  /* 長い英字トークン（IME_FLAG_NO_EXTRACT_UI など）があっても、狭い画面で横に溢れさせない */
+  main :is(p, li, dd, dt) { overflow-wrap: anywhere; }
+  /* the engine section carries the client's own numbers: one screen at 1440 */
+  @media (min-width: 1024px) { #engine .frame--split { min-height: 380px; } #engine .rows > li { padding-block: var(--s-3); } }
+  /* on a phone the section keeps its height by shortening the reading rows and stacking the card's
+     name over its cost (--out shrinks), never by dropping a number or the card's foot: those are the
+     copy's, not the layout's. Kept under 1.5 screens so one phone screen still holds one section. */
+  @media (max-width: 639px) {
+    #engine .frame--split { min-height: 0; margin-top: var(--s-4); }
+    #engine .rows > li { padding-block: var(--s-2); }
+    #engine .ctx__row { display: grid; gap: 2px; padding: var(--s-2) 0; }
+    #engine .ctx__out { margin-left: 0; font-size: 24px; }
+    #engine .ctx__foot { margin-top: var(--s-3); }
+  }
+  /* the versions this page runs on, under the two columns */
+  .spec-band { display: grid; grid-template-columns: repeat(3, 1fr); gap: var(--s-6); margin: var(--s-10) 0 0; }
+  .spec-band dt { font: 500 var(--t-label)/1.2 var(--font-text); color: var(--muted); letter-spacing: 0; }
+  .spec-band dd { margin: var(--s-2) 0 0; font: 400 var(--t-small)/1.45 var(--font-text); color: var(--ink); }
+  @media (max-width: 719px) { .spec-band { grid-template-columns: 1fr; gap: var(--s-4); } }
+  /* what the section shows depends on the visitor's platform (html[data-os], set in the head);
+     without script the "other" line and block show, and nothing is hidden from a reader */
+  .osline, .osblock, .rel__mine { display: none; }
+  .osblock { gap: var(--s-4); }
+  html[data-os="android"] .osline[data-os="android"], html[data-os="linux"] .osline[data-os="linux"],
+  html[data-os="windows"] .osline[data-os="windows"], html[data-os="macos"] .osline[data-os="macos"],
+  html[data-os="other"] .osline[data-os="other"], html:not([data-os]) .osline[data-os="other"] { display: inline; }
+  html[data-os="android"] .osblock[data-os="android"], html[data-os="linux"] .osblock[data-os="linux"],
+  html[data-os="windows"] .osblock[data-os="windows"], html[data-os="macos"] .osblock[data-os="macos"],
+  html[data-os="other"] .osblock[data-os="other"], html:not([data-os]) .osblock[data-os="other"] { display: grid; }
+  .rel__mine { margin-left: var(--s-2); padding: 3px 7px; border-radius: 999px; background: var(--u-tint-2); color: var(--u-accent-text);
+    font: 500 11px/1 var(--font-text); flex: none; }
+  html[data-os="android"] .rel__mine[data-for="android"], html[data-os="linux"] .rel__mine[data-for="linux"],
+  html[data-os="windows"] .rel__mine[data-for="windows"] { display: inline-flex; }
+  html[data-os="android"] .rel__list li[data-for="android"], html[data-os="linux"] .rel__list li[data-for="linux"],
+  html[data-os="windows"] .rel__list li[data-for="windows"] { background: var(--u-tint); }
+  /* the release card: the project's own release listing, in the page's app-window surface */
+  .rel.ui { --fx-bg: #f2f5fa; --fx-surface: #e6eaf1; --fx-ink: #0d1219; --fx-muted: #566072; --fx-accent: #2b74c4;
+    background: var(--u-bg); border: 1px solid var(--u-border); border-radius: var(--r-lg); box-shadow: var(--u-shadow); overflow: hidden; }
+  .rel__head { display: flex; align-items: center; gap: var(--s-2); height: 48px; padding: 0 var(--s-5); border-bottom: 1px solid var(--u-line); font: 500 14px/1 var(--font-text); color: var(--u-ink); }
+  .rel__mark { width: 18px; height: 18px; }
+  .rel__tag { margin-left: auto; padding: 3px 8px; border-radius: 999px; background: var(--u-tint-2); color: var(--u-accent-text); font: 500 12px/1 var(--font-text); }
+  .rel__list { list-style: none; margin: 0; padding: 0; }
+  .rel__list li { display: flex; align-items: center; gap: var(--s-3); padding: 0 var(--s-5); height: 52px; border-bottom: 1px solid var(--u-line); }
+  .rel__ico { width: auto; height: 18px; flex: none; }
+  .rel__os { font: 500 14px/1 var(--font-text); color: var(--u-ink); }
+  .rel__file { margin-left: auto; font: 400 13px/1 var(--font-mono); color: var(--u-muted); }
+  .rel__soon { color: var(--u-muted); padding-left: 30px; }
+  .rel__foot { margin: 0; padding: var(--s-3) var(--s-5); font: 400 13px/1.4 var(--font-text); color: var(--u-muted); }
+  /* the mega menu's preview card: a candidate list and, under it, the live-conversion delay the
+     card's heading names (「設定は 500ms から」), so the picture says what the caption says */
+  .nav .menu-card .panel { --p-h: 232px; }
+  .nav .menu-card .panel > .stage { padding: var(--s-3); }
+  .nav .menu-card .pc { width: 100%; box-sizing: border-box; }
+  /* 設定カードは実機の設定画面の絵。地を白に近い灰色、青い節ラベルの下に白いカードを置き、
+     行は「ラベル＋説明」とスイッチ、選択行は「値 + ⌄ + 下線」（アプリの並びと同じ）。
+     パネルの幅は常に「パネル − 左右のインセット」にして、狭い画面でも文字を切らない。 */
+  #features .panel--ui { background: #f4f6f9; border-color: color-mix(in oklab, #0d1219 10%, transparent); }
+  #features .panel--ui .stage { --fx-bg: #f4f6f9; --fx-ink: #14181d; --fx-muted: #5f6b7a; --fx-accent: #0b57d0;
+    -webkit-mask: none; mask: none; }
+  #features .panel--ui .stage > .at-right { width: calc(100% - 2 * var(--ax, 26px)); }
+  #features .sett { display: grid; align-content: start; gap: 10px; width: 100%; }
+  #features .sett__label { margin: 0; font-size: 12.5px; font-weight: 500; line-height: 1.2; letter-spacing: .01em; color: #0b57d0; }
+  #features .sett__card { background: #ffffff; border: 1px solid #e2e6ec; border-radius: 14px; overflow: hidden;
+    box-shadow: 0 1px 2px rgb(16 24 40 / .04), 0 10px 22px -14px rgb(16 24 40 / .22); }
+  #features .sett__meta { padding: 13px 16px 10px; font-size: 12px; line-height: 1.35; color: #5f6b7a; }
+  #features .sett__pick { display: grid; gap: 11px; padding: 11px 16px 16px; box-shadow: inset 0 1px 0 #e9edf2; }
+  #features .sett__picklabel { font-size: 12px; line-height: 1.2; color: #5f6b7a; }
+  #features .sett__pickval { display: flex; align-items: center; gap: 8px; padding: 0 0 6px; border-bottom: 1px solid #aab3bf;
+    font-size: 17px; line-height: 1.25; color: #14181d; }
+  #features .sett__pickval svg { width: 13px; height: 13px; margin-left: auto; color: #4b5563; }
+  #features .sett .ui-tg { gap: 14px; min-height: 0; padding: 15px 16px 16px; background: none; }
+  #features .sett .ui-tg + .ui-tg { box-shadow: inset 0 1px 0 #eaedf2; }
+  /* 語の途中で折り返さない（狭い 2 列でも「…英単語に / 変換」と割らない） */
+  #features .sett .ui-tg__label { font-size: 14.5px; font-weight: 500; line-height: 1.4; color: #14181d;
+    word-break: auto-phrase; text-wrap: pretty; }
+  #features .sett .ui-tg__sub { font-size: 11.5px; line-height: 1.45; color: #69737f; white-space: normal;
+    word-break: auto-phrase; text-wrap: pretty; }
+  /* スイッチはアプリと同じ形（44×26、摘み 22、オンは青） */
+  #features .sett .ui-switch { width: 44px; height: 26px; background: #e3e7ec; box-shadow: inset 0 0 0 1px #d6dbe2; }
+  #features .sett .ui-switch i { top: 2px; left: 2px; width: 22px; height: 22px; background: #ffffff;
+    box-shadow: 0 1px 2px rgb(0 0 0 / .22), 0 0 0 .5px rgb(0 0 0 / .06); }
+  #features .sett .ui-switch.is-on { background: #0b57d0; box-shadow: none; }
+  #features .sett .ui-switch.is-on i { transform: translateX(18px); background: #ffffff; }
+  #features .sett .ui-tg.is-active { background: #eef3fd; }
+  /* 2 列のままパネルが狭くなる幅では、行のあきを詰めて 1 段の高さを画像のカードに合わせる */
+  @media (max-width: 1023px) {
+    /* 狭い 2 列では、設定の続きはパネルの下端で地の色に溶かして切る
+       （白いカードが直線で切れて見えないように） */
+    #features .panel--ui .stage { -webkit-mask: linear-gradient(to bottom, #000 calc(100% - 46px), transparent calc(100% - 2px));
+      mask: linear-gradient(to bottom, #000 calc(100% - 46px), transparent calc(100% - 2px)); }
+    #features .sett { gap: 8px; }
+    #features .sett__meta { padding: 10px 14px 8px; }
+    #features .sett__pick { gap: 9px; padding: 9px 14px 12px; }
+    #features .sett .ui-tg { gap: 10px; padding: 11px 14px 12px; }
+    /* パネルが狭いので、行の文字とスイッチをひとまわり小さくして 1 行に収める */
+    #features .sett .ui-tg__label { font-size: 13px; }
+    #features .sett .ui-tg__sub { font-size: 11px; }
+    #features .sett__pickval { font-size: 16px; }
+    #features .sett .ui-switch { width: 40px; height: 24px; }
+    #features .sett .ui-switch i { width: 20px; height: 20px; }
+    #features .sett .ui-switch.is-on i { transform: translateX(16px); }
+  }
+  /* 2 列のまま画面が低い幅（768〜1080）は、段の間のあき 192px のままだと 1 段が 2 画面に
+     収まらない。あきを詰めて収める（この幅では min-height が 2 画面を下回らない） */
+  @media (min-width: 768px) and (max-width: 1079px) {
+    #features .wrap { row-gap: 152px; }
+  }
+  @media (max-width: 639px) {
+    #features .panel--ui { --p-h: 220px; }
+    #features .sett { gap: 8px; }
+    #features .sett .ui-tg { gap: 10px; padding: 13px 14px 14px; }
+    #features .sett__pick { padding: 10px 14px 14px; }
+    #features .sett__meta { padding: 12px 14px 9px; }
+  }
+
+  /* Linux / Windows 機能カードの UI パネル（#features） */
+  #features .panel--desktop { background: var(--ground-bg, #d9ccb7); }
+  #features .panel--desktop .stage { --fx-bg: #ffffff; --fx-ink: #1c1d1e; --fx-muted: #6f6e6a; --fx-accent: #181818; }
+  #features .panel--desktop .stage > .at-right { width: calc(100% - 2 * var(--ax, 24px)); }
+  .dcard { position: relative; width: 100%; min-height: 290px; display: flex; flex-direction: column;
+    background: #ffffff; border: 1px solid #d9dce3; border-radius: 12px; overflow: hidden;
+    box-shadow: 0 1px 2px rgb(16 24 40 / .05), 0 14px 28px -16px rgb(16 24 40 / .24); }
+  .dcard--win { border-radius: 6px; border-color: #dcdad4; font-family: "Yu Gothic UI", var(--font-text); }
+  .dcard__head { display: flex; align-items: center; gap: 8px; height: 36px; padding: 0 14px; flex: none;
+    background: #f5f4f1; border-bottom: 1px solid #e4e2dc; font-size: 12px; color: #56544d; }
+  .dcard--win .dcard__head { background: #f3f3f3; border-bottom-color: #e5e5e5; padding-right: 0; }
+  .dcard__chip { margin-left: auto; padding: 3px 8px; border-radius: 999px; background: #e8effc; color: #1d4ed8;
+    font-size: 11px; font-weight: 500; white-space: nowrap; }
+  .dcard--win .dcard__chip { margin-right: 6px; border-radius: 4px; background: #efeeea; color: #1c1d1e; }
+  .dcard__body { padding: 16px 18px 18px; display: grid; align-content: start; gap: 8px; }
+  .dcard__line { font-size: 16.5px; line-height: 1.6; color: #1c1d1e; }
+  .dsegs { display: inline-flex; flex-wrap: wrap; gap: 2px; align-items: baseline; }
+  .dcard__pop { width: min(216px, 100%); margin-left: 46px; padding: 4px; background: #ffffff;
+    border: 1px solid #d8dce3; border-radius: 8px; box-shadow: 0 10px 24px -8px rgb(15 23 42 / .18); }
+  .dcard--win .dcard__pop { padding: 6px 0; border-radius: 0; border-color: #e6e4df;
+    box-shadow: 0 8px 20px -6px rgb(0 0 0 / .16); }
+  .dcard__pop .lin-cand, .dcard__pop .win-cand { height: 27px; font-size: 13.5px; }
+  /* 実機エディタ風 ステータスバー */
+  .dcard__bar { display: flex; align-items: center; gap: 8px; padding: 8px 14px;
+    border-top: 1px solid #eceae4; border-bottom: 1px solid #eceae4; background: #faf9f7; font-size: 11.5px; color: #6f6e6a; }
+  .dcard--win .dcard__bar { background: #f3f3f3; border-top-color: #e5e5e5; }
+  .dcard__ime { margin-left: auto; padding: 2px 7px; border-radius: 4px; background: #ffffff;
+    border: 1px solid #d8d6cf; font-weight: 700; font-size: 11.5px; color: #1c1d1e; }
+  .dcard__kbd { display: inline-flex; align-items: center; padding: 1px 6px; border: 1px solid #d4d1ca;
+    border-radius: 4px; background: #ffffff; font-family: var(--font-mono); font-size: 10.5px; color: #1c1d1e; }
+  /* 英字混在エディタ表示 */
+  .dedit { display: grid; gap: 10px; font-size: 16px; line-height: 1.65; color: #1c1d1e; }
+  .dedit__row { display: flex; align-items: baseline; gap: 12px; }
+  .dedit__ln { width: 16px; flex: none; text-align: right; font: 400 12px/1 var(--font-mono); color: #9a9891; user-select: none; }
+  .dedit__lat { font-family: var(--font-mono); font-size: 15px; }
+
+  /* Desktop 設定カード（apps/nayuta-settings 2カラム .shell 準拠） */
+  .dsett { container-type: inline-size; width: 100%; background: #f7f6f3; border: 1px solid #e6e4df;
+    border-radius: 10px; overflow: hidden; box-shadow: 0 1px 2px rgb(16 24 40 / .05), 0 14px 28px -16px rgb(16 24 40 / .24); }
+  .dsett--win { border-radius: 6px; font-family: "Yu Gothic UI", var(--font-text); }
+  .dsett__winbar { display: flex; align-items: center; height: 30px; padding-left: 12px;
+    background: #f3f3f3; border-bottom: 1px solid #e5e5e5; font-size: 11.5px; color: #1c1d1e; }
+  .dsett__winbar .win-caps { margin-left: auto; }
+  .dsett__winbar .win-caps span { width: 34px; font-size: 10px; }
+  .dsett__shell { display: grid; grid-template-columns: 132px minmax(0, 1fr); min-height: 310px; }
+  .dsett__side { display: flex; flex-direction: column; padding: 12px 9px; background: #fbfbfa;
+    border-right: 1px solid #e6e4df; }
+  .dsett__brandbox { display: flex; align-items: center; gap: 8px; padding: 2px 4px 12px; }
+  .dsett__mark { width: 18px; height: 18px; color: #1c1d1e; flex: none; }
+  .dsett__brandtext { display: grid; line-height: 1.15; }
+  .dsett__brandtext b { font-size: 12.5px; font-weight: 700; color: #1c1d1e; letter-spacing: -0.02em; }
+  .dsett__brandtext span { font-size: 9.5px; color: #6f6e6a; }
+  .dsett__nav { display: grid; gap: 2px; flex: 1; align-content: start; }
+  .dsett__navitem { display: flex; align-items: center; gap: 6px; padding: 5px 7px; border-radius: 5px;
+    border: 1px solid transparent; font-size: 11px; font-weight: 500; color: #6f6e6a; white-space: nowrap; }
+  .dsett__navitem.is-on { background: #ffffff; color: #1c1d1e; border-color: #e6e4df; }
+  .dsett__navcnt { margin-left: auto; padding: 0 5px; border-radius: 999px; background: #f7f6f3;
+    border: 1px solid #e6e4df; font-family: var(--font-mono); font-size: 9.5px; color: #6f6e6a; }
+  .dsett__sidefoot { padding-top: 10px; border-top: 1px solid #e6e4df; }
+  .dsett__pill { display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px; border-radius: 999px;
+    background: #edf3ec; color: #2f5e33; font-size: 10.5px; font-weight: 500; white-space: nowrap; }
+  .dsett__pill i { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+  .dsett__main { padding: 12px 14px 20px; display: grid; align-content: start; gap: 8px; min-width: 0; }
+  .dsett__head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .dsett__h1 { font-size: 14px; font-weight: 700; color: #1c1d1e; letter-spacing: -0.02em; }
+  .dsett__count { font-family: var(--font-mono); font-size: 10.5px; color: #6f6e6a; }
+  .dsett__card { background: #ffffff; border: 1px solid #e6e4df; border-radius: 8px; overflow: hidden; }
+  .dsett__range { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 9px 12px;
+    border-bottom: 1px solid #e6e4df; }
+  .dsett__rlabel { font-size: 11.5px; font-weight: 600; color: #1c1d1e; }
+  .dsett__rctrl { display: flex; align-items: center; gap: 8px; flex: none; }
+  .dsett__track { position: relative; width: 52px; height: 4px; border-radius: 999px; background: #d4d1ca; }
+  .dsett__track i { position: absolute; left: 0; top: 0; width: 22px; height: 4px; border-radius: 999px; background: #181818; }
+  .dsett__track b { position: absolute; left: 17px; top: -4px; width: 12px; height: 12px; border-radius: 50%; background: #181818; }
+  .dsett__unit { padding: 2px 6px; border: 1px solid #d4d1ca; border-radius: 5px; background: #fbfbfa;
+    font-family: var(--font-mono); font-size: 10.5px; color: #1c1d1e; white-space: nowrap; }
+  .dsett__meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 12px;
+    border-bottom: 1px solid #e6e4df; font-size: 11px; color: #6f6e6a; }
+  .dsett__meta > span { white-space: nowrap; flex: none; }
+  .dsett__meta code { font-family: var(--font-mono); font-size: 10.5px; color: #1c1d1e; background: #f7f6f3;
+    padding: 1px 6px; border: 1px solid #e6e4df; border-radius: 4px; white-space: nowrap; }
+  .dsett .ui-tg { min-height: 0; padding: 9px 12px; gap: 10px; background: none; }
+  .dsett .ui-tg + .ui-tg { box-shadow: inset 0 1px 0 #e6e4df; }
+  .dsett .ui-tg__label { font-size: 12px; font-weight: 600; line-height: 1.35; color: #1c1d1e; word-break: auto-phrase; }
+  .dsett .ui-tg__sub { font-size: 10.5px; line-height: 1.4; color: #6f6e6a; white-space: normal; word-break: auto-phrase; }
+  .dsett .ui-switch { width: 36px; height: 20px; background: #d4d1ca; box-shadow: none; }
+  .dsett .ui-switch i { top: 2px; left: 2px; width: 16px; height: 16px; background: #ffffff; }
+  .dsett .ui-switch.is-on { background: #181818; }
+  .dsett .ui-switch.is-on i { transform: translateX(16px); background: #ffffff; }
+  .dsett .ui-tg.is-active { background: #fbfbfa; }
+  .dsett .ui-tg.is-active .ui-switch.is-on { background: #2456d6; }
+  /* 幅が狭いとき（タブレット 2 列やスマホ 1 列）はサイドバーを折りたたみ、主パネルを広く保つ */
+  @container (max-width: 410px) {
+    .dsett__shell { grid-template-columns: minmax(0, 1fr); }
+    .dsett__side { flex-direction: row; align-items: center; justify-content: space-between;
+      padding: 8px 12px; border-right: 0; border-bottom: 1px solid #e6e4df; }
+    .dsett__brandbox { padding: 0; }
+    .dsett__nav { display: none; }
+    .dsett__sidefoot { padding-top: 0; border-top: 0; }
+    .dsett__range { flex-wrap: wrap; gap: 6px; }
+  }
+  @media (max-width: 639px) {
+    #features .panel--desktop { --p-h: 248px; }
+    .dcard { min-height: 236px; }
+    .dcard__body { padding: 12px 14px 16px; gap: 8px; }
+    .dcard__pop { margin-left: 16px; }
+    .dsett__main { padding: 10px 12px 16px; }
+  }
+  /* the install command */
+  .cmd { margin: 0; padding: var(--s-5) var(--s-5); border: 1px solid var(--line); border-radius: var(--r-md); background: var(--surface);
+    font: 400 13px/1.8 var(--font-mono); color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere; }
+  .plat { display: inline-block; width: auto; height: 20px; margin-right: var(--s-2); vertical-align: -4px; }
+</style>
+</head>
+<body>
+<!-- type: software
+     deal: hero centred (the client's own reference sets a centred statement over one product window; the hero dealer's
+           triptych/collage/split were dealt and set aside for it) · nav nav-mega · close close-type · footer footer--dark →
+           footer on the page's own paper · rhythm dark-band (one ground-inverse band: #privacy) · buttons pill · mark wordmark ·
+           grounds bg-halo on the hero (the one ground)
+     moments: liquid-type in #privacy (the band's headline ripples under the pointer; still on a phone)
+     palette stone-blueprint (start.mjs deal --page software --trade devtool; the first deal, soot-pale-lime, is a near-black
+     ground and clashes with the client's warm paper reference), type plex (IBM Plex Sans + Mono, with the JP cut for Japanese),
+     radius soft: a warm stone ground with one blueprint-blue accent, the colour of the selected candidate in the IME's own UI.
+     Cards are the paper itself (--card, a step lighter than the ground) so each one stands on the page as in the reference.
+     A look at the page: one section per screen, the keyboard and the candidate list are the subject. -->
+
+<header class="nav">
+  <div class="wrap nav__bar">
+    <a class="skip-link" href="#top">{{nav.skip}}</a>
+    <a class="nav__logo" href="#top">{{site.name}}</a>
+    <nav class="nav__links" aria-label="{{nav.main}}">
+      <div class="nav__item">
+        <a class="nav__link" href="#convert">{{nav.convert}} <svg class="chev" viewBox="0 0 12 12" aria-hidden="true"><path d="M3 4.5l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></a>
+        <div class="nav__menu">
+          <div class="wrap grid">
+            <div class="menu-col span-3">
+              <p class="t-label">{{nav.convertLabel}}</p>
+{{#each nav.convertLinks}}              <a href="{{this.href}}">{{this.title}}<span>{{this.sub}}</span></a>
+{{/each}}
+            </div>
+            <div class="menu-col span-3">
+              <p class="t-label">{{nav.engineLabel}}</p>
+{{#each nav.engineLinks}}              <a href="{{this.href}}">{{this.title}}<span>{{this.sub}}</span></a>
+{{/each}}
+            </div>
+            <a class="menu-card span-3 start-10" href="#features">
+              <div class="panel">
+                <div class="stage"><div class="pc" style="padding:16px;display:grid;gap:8px;font:400 13px/1.4 var(--font-text);color:#0d1219;background:#f2f5fa">
+                  <span style="color:#566072;font-weight:500">{{nav.menuCard.label}}</span>
+                  <span style="background:#dbe8f6;border-radius:6px;padding:6px 8px;font-size:16px">{{nav.menuCard.words.0}}</span>
+                  <span style="padding:6px 8px;font-size:16px">{{nav.menuCard.words.1}}</span>
+                  <span style="padding:6px 8px;font-size:16px">{{nav.menuCard.words.2}}</span>
+                  <span style="display:flex;align-items:center;gap:8px;margin-top:2px;padding-top:8px;border-top:1px solid #d3d9e4;color:#566072">
+                    <span style="flex:1">{{nav.menuCard.delayLabel}}</span>
+                    <span style="font-family:var(--font-mono);color:#0d1219">{{nav.menuCard.delay}}</span>
+                  </span>
+                </div></div>
+              </div>
+              <span class="t-card">{{nav.menuCard.title}}</span>
+              <span class="t-small muted">{{nav.menuCard.sub}}</span>
+            </a>
+          </div>
+        </div>
+      </div>
+      <div class="nav__item"><a class="nav__link" href="#features">{{nav.features}}</a></div>
+      <div class="nav__item"><a class="nav__link" href="#engine">{{nav.engine}}</a></div>
+      <div class="nav__item"><a class="nav__link" href="#privacy">{{nav.privacy}}</a></div>
+    </nav>
+    <div class="nav__actions">
+      <a data-main-action class="btn btn--primary" href="#download">{{nav.cta}}</a>
+    </div>
+    <button class="nav__toggle" type="button" aria-expanded="false" aria-label="{{nav.menu}}">
+      <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true"><path d="M2 5h14M2 13h14" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+    </button>
+  </div>
+</header>
+
+<main id="top">
+
+  <!-- HERO (hero--centred): the words on the middle line, the action inside the first screen, then the product
+       at work in one dark window on the lit ground. The window is cut by the fold, as the recipe sets it. -->
+  <section class="hero hero--centred bg-halo" data-enter aria-labelledby="hero-h">
+    <div class="wrap"><div class="hero-text">
+      <div class="hero__c">
+        <a class="pill" href="#download"><span>{{hero.pillVersion}}</span><span class="muted">{{hero.pillNote}}</span></a>
+        <h1 id="hero-h">{{hero.h1}}</h1>
+        <p class="hero__lead">{{hero.lead}}</p>
+        <div class="btn-row">
+          <a data-main-action class="btn btn--primary" href="#download">{{hero.download}}</a>
+          <a class="btn btn--secondary" href="#engine">{{hero.how}}</a>
+        </div>
+        <p class="hero__plats">{{#each hero.platforms}}{{this}}{{#if @last}}{{else}}<span class="dot" aria-hidden="true">・</span>{{/if}}{{/each}}</p>
+      </div>
+      <div class="hero__window" role="img" aria-label="{{hero.windowAria}}" data-aria-linux="{{hero.desktop.linux.aria}}" data-aria-windows="{{hero.desktop.windows.aria}}">
+        <div class="ly-piece kb" aria-hidden="true">
+          <div class="kb__bar os-android"><span class="kb__dots"><i></i><i></i><i></i></span><b>{{hero.windowBar.app}}</b><span>{{hero.windowBar.doc}}</span><span class="kb__sp"></span><span>{{hero.windowBar.mode}}</span><span class="kb__off">{{hero.windowBar.offline}}</span></div>
+          <div class="kb__shot os-android"><img src="{{hero.shot}}" alt="{{hero.shotAlt}}" width="600" height="532"><video class="kb__video" width="{{hero.video.width}}" height="{{hero.video.height}}" muted loop playsinline preload="none" aria-hidden="true" tabindex="-1" data-hero-media="android" data-src="{{hero.video.src}}"></video><button class="loop-pause kb__pause" type="button" hidden aria-pressed="false" data-hero-pause="android" data-label-pause="{{hero.video.pause}}" data-label-play="{{hero.video.play}}"></button></div>
+
+          <div class="kb__desktop os-linux">
+            <div class="lin-bar">
+              <span class="lin-bar__mode"><i></i>{{hero.desktop.linux.badge}}</span>
+              <span class="lin-bar__title">{{hero.desktop.linux.title}}</span>
+              <span class="lin-bar__off">{{hero.desktop.linux.offline}}</span>
+              <span class="lin-bar__win"><span></span><span></span><span></span></span>
+            </div>
+            <div class="kb__shot kb__shot--contain">
+              <img src="{{hero.desktop.linux.shot}}" alt="" width="{{hero.desktop.linux.video.width}}" height="{{hero.desktop.linux.video.height}}">
+              <video class="kb__video" width="{{hero.desktop.linux.video.width}}" height="{{hero.desktop.linux.video.height}}" muted loop playsinline preload="none" aria-hidden="true" tabindex="-1" data-hero-media="linux" data-src="{{hero.desktop.linux.video.src}}"></video>
+              <button class="loop-pause kb__pause" type="button" hidden aria-pressed="false" data-hero-pause="linux" data-label-pause="{{hero.video.pause}}" data-label-play="{{hero.video.play}}"></button>
+            </div>
+          </div>
+
+          <div class="kb__desktop os-windows" data-desktop-hero="windows">
+            <div class="win-bar">
+              <svg class="win-bar__ico" viewBox="0 0 16 16" aria-hidden="true"><rect x="2.5" y="1.5" width="11" height="13" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M5 5.5h6M5 8.5h6M5 11.5h4" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>
+              <span class="win-bar__title">{{hero.desktop.windows.title}}</span>
+              <span class="win-bar__badge"><b>{{hero.desktop.windows.badge}}</b>{{hero.desktop.windows.trayLabel}}</span>
+              <span class="win-caps" aria-hidden="true"><span>&#x2500;</span><span>&#x25A1;</span><span>&#x2715;</span></span>
+            </div>
+            <div class="win-body">
+              <p class="ime-line"><span data-d-before>{{hero.desktop.windows.before}}</span><span class="win-seg is-on" data-d-sel>{{hero.desktop.windows.selected}}</span><span class="win-seg" data-d-after>{{hero.desktop.windows.after}}</span><span class="ime-caret"></span></p>
+              <div class="win-pop" data-d-pop>
+                <ul class="win-cands" data-d-list>
+{{#each hero.desktop.windows.candidates}}                  <li class="win-cand{{this.cls}}"><span class="win-cand__n">{{this.n}}</span><span>{{this.word}}</span></li>
+{{/each}}                </ul>
+              </div>
+              <button class="loop-pause kb__pause" type="button" hidden aria-pressed="false" data-d-pause="windows" data-label-pause="{{hero.video.pause}}" data-label-play="{{hero.video.play}}"></button>
+              <div class="win-tray">
+                <span>{{hero.desktop.windows.trayLabel}} · {{hero.desktop.windows.offline}}</span>
+                <span class="win-tray__sp"></span>
+                <span class="win-tray__ime"><b>{{hero.desktop.windows.badge}}</b><span>JPN</span></span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div></div>
+  </section>
+
+  <!-- 2. COMPARISON: Nayuta vs Zenzai (size, accuracy, speed) -->
+  <section class="section" id="compare" aria-labelledby="compare-h">
+    <div class="wrap">
+      <div class="grid">
+        <div class="span-6"><h2 id="compare-h">{{compare.h2}}</h2></div>
+        <div class="span-6 start-7">
+          <p class="t-lead">{{compare.lead}}</p>
+        </div>
+      </div>
+      <div class="ui cmp fill" role="region" aria-label="{{compare.aria}}" data-compare-app>
+        <div class="cmp__rows">
+          <div class="cmp__band">
+            <div class="cmp__label">
+              <div class="cmp__title"><span>{{compare.size.label}}</span><span class="cmp__scale">0 – {{compare.size.scaleMax}}</span></div>
+              <div class="cmp__sub">{{compare.size.sub}}</div>
+              <div class="cmp__note">{{compare.size.note}}</div>
+            </div>
+            <div class="cmp__body">
+{{#each compare.size.rows}}              <div class="cmp__item{{#if this.accent}} is-me{{/if}}">
+                <div class="cmp__engine"><span class="cmp__name">{{this.name}}</span><span class="cmp__meta">{{this.meta}}</span></div>
+                <div class="cmp__track">{{#if this.splitPct}}<span class="cmp__bar cmp__bar--dict" data-cmp-bar="{{this.splitPct}}" style="--w: {{this.splitPct}}%"></span><span class="cmp__bar cmp__bar--model" data-cmp-bar="40.1" style="--w: 40.1%"></span>{{else}}<span class="cmp__bar" data-cmp-bar="{{this.pct}}" style="--w: {{this.pct}}%"></span>{{/if}}</div>
+                <span class="cmp__val">{{this.value}}</span>
+              </div>
+{{/each}}            </div>
+          </div>
+          <div class="cmp__band">
+            <div class="cmp__label">
+              <div class="cmp__title"><span>{{compare.accuracy.label}}</span><span class="cmp__scale">0 – {{compare.accuracy.scaleMax}}</span></div>
+              <div class="cmp__sub">{{compare.accuracy.sub}}</div>
+              <div class="cmp__note">{{compare.accuracy.note}}</div>
+            </div>
+            <div class="cmp__body">
+{{#each compare.accuracy.rows}}              <div class="cmp__item{{#if this.accent}} is-me{{/if}}">
+                <div class="cmp__engine"><span class="cmp__name">{{this.name}}</span><span class="cmp__meta">{{this.meta}}</span></div>
+                <div class="cmp__track"><span class="cmp__bar" data-cmp-bar="{{this.pct}}" style="--w: {{this.pct}}%"></span></div>
+                <span class="cmp__val">{{this.value}}</span>
+              </div>
+{{/each}}            </div>
+          </div>
+          <div class="cmp__band">
+            <div class="cmp__label">
+              <div class="cmp__title"><span>{{compare.speed.label}}</span></div>
+              <div class="cmp__sub">{{compare.speed.sub}}</div>
+              <div class="cmp__note">{{compare.speed.note}}</div>
+            </div>
+            <div class="cmp__body">
+{{#each compare.speed.rows}}              <div class="cmp__item cmp__item--speed{{#if this.accent}} is-me{{/if}}">
+                <div class="cmp__engine"><span class="cmp__name">{{this.name}}</span><span class="cmp__meta">{{this.meta}}</span></div>
+                <span class="cmp__val cmp__val--text">{{this.value}}</span>
+                <span class="cmp__detail">{{this.detail}}</span>
+              </div>
+{{/each}}            </div>
+          </div>
+        </div>
+        <div class="cmp__foot"><span>{{compare.source}}</span><span class="cmp__disc">{{compare.disclaimer}}</span></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 3. THE PRODUCT: the conversion window, the candidate list beside the memo being typed (app-frame). -->
+  <section class="section" id="convert" aria-labelledby="convert-h">
+    <div class="wrap">
+      <div class="grid">
+        <div class="span-6"><h2 id="convert-h">{{convert.h2}}</h2></div>
+        <div class="span-6 start-7">
+          <p class="t-lead">{{convert.lead}}</p>
+          <p style="margin-top: var(--s-4)"><a class="link" href="{{convert.linkHref}}">{{convert.link}}</a></p>
+        </div>
+      </div>
+      <div class="ui app fill" role="img" aria-label="{{convert.windowAria}}" data-convert-app>
+        <div class="app__pane app__pane--list">
+          <div class="app__head">{{convert.listHead}}<span class="app__meta" data-cv-reading>{{convert.cases.0.reading}}</span><span class="app__phase" data-cv-phase></span></div>
+          <div class="cand-legend">
+            <span class="cand-legend__item"><span class="cand-legend__swatch cand-legend__swatch--base" aria-hidden="true"></span>{{convert.legendBase}}</span>
+            <span class="cand-legend__item"><span class="cand-legend__swatch cand-legend__swatch--ctx" aria-hidden="true"></span>{{convert.legendCtx}}</span>
+          </div>
+          <ul class="cand-bars" data-cv-list>
+{{#each convert.cases.0.candidates}}            <li class="cand-bar{{#if this.win}} is-on{{/if}}" data-cv-cand="{{@index}}">
+              <div class="cand-bar__top"><span class="cand-bar__k">{{this.key}}</span><span class="cand-bar__word">{{this.word}}</span><span class="cand-bar__badge">{{convert.winBadge}}</span></div>
+              <div class="cand-bar__track"><span class="cand-bar__base" style="--base-w: {{this.basePct}}%"></span><span class="cand-bar__ctx" style="--ctx-w: {{this.ctxPct}}%"></span></div>
+            </li>
+{{/each}}          </ul>
+          <div class="cand-clues">
+            <span class="cand-clues__label">{{convert.cluesLabel}}</span>
+            <span class="cand-clues__tags" data-cv-clues>渡る · 駅</span>
+            <span class="cand-clues__note">{{convert.barNote}}</span>
+          </div>
+        </div>
+        <div class="app__pane app__pane--open">
+          <div class="app__head">{{convert.memoHead}}<span class="app__step" data-cv-step>01 / 05</span><span class="app__progress" data-cv-progress></span></div>
+          <ul class="case-list" data-cv-cases>
+{{#each convert.cases}}            <li><button type="button" class="case-item{{#if @first}} is-active{{/if}}" data-cv-case="{{@index}}"><span class="case-item__num">0{{@index}}</span><span class="case-item__text">{{this.before}}<span class="case-item__comp" data-cv-comp>{{this.winner}}</span><span class="case-item__caret" aria-hidden="true"></span>{{this.after}}</span></button></li>
+{{/each}}          </ul>
+          <div class="note__bar"><b>{{convert.bar.app}}</b><span>{{convert.bar.offline}}</span><span class="note__hint">{{convert.hint}}</span></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 3. FOUR THINGS IT DOES (features-2x2, two screens) -->
+  <section class="section g2" id="features" aria-labelledby="features-h">
+    <div class="wrap">
+      <div class="group">
+        <div class="section-head">
+          <h2 id="features-h">{{features.h2}} <span class="muted os-android">{{features.h2sub}}</span><span class="muted os-desktop">{{features.h2subDesktop}}</span></h2>
+        </div>
+        <div class="grid">
+          <article class="card card--row span-6">
+            <h3><span class="os-android">{{features.cards.0.title}}</span><span class="os-desktop">{{features.desktop.live.title}}</span></h3>
+            <p><span class="os-android">{{features.cards.0.text}}</span><span class="os-desktop">{{features.desktop.live.text}}</span></p>
+            <div class="panel os-android"><img class="frame__img" src="{{features.cards.0.shot}}" alt="{{features.cards.0.alt}}" loading="lazy" width="600" height="441"></div>
+            <div class="panel panel--desktop os-linux" role="img" aria-label="Linux でライブ変換と曖昧文節の候補ウィンドウが自動表示された様子"><div class="stage stage--fade-b"><div class="at-right to-edge" style="--ax:24px;--ay:28px;--ay-sm:16px">
+              <div class="ui dcard dcard--linux">
+                <div class="dcard__head"><span class="lin-bar__mode"><i></i>fcitx5 · あ</span><span class="dcard__chip">{{features.desktop.live.status}}</span></div>
+                <div class="dcard__body">
+                  <p class="dcard__line"><span class="dsegs"><span class="lin-seg">{{features.desktop.live.segBefore}}</span><span class="lin-seg is-on">{{features.desktop.live.segSelected}}</span><span class="lin-seg">{{features.desktop.live.segMiddle}}</span><span class="lin-seg is-ambig">{{features.desktop.live.segAmbig}}</span><span class="lin-seg">{{features.desktop.live.segAfter}}</span></span></p>
+                  <div class="dcard__pop">
+{{#each features.desktop.live.candidates}}                    <div class="lin-cand{{this.cls}}"><span class="lin-cand__n">{{this.n}}</span><span>{{this.word}}</span></div>
+{{/each}}                  </div>
+                </div>
+              </div>
+            </div></div></div>
+            <div class="panel panel--desktop os-windows" role="img" aria-label="Windows でライブ変換と曖昧文節の候補ウィンドウが自動表示された様子"><div class="stage stage--fade-b"><div class="at-right to-edge" style="--ax:24px;--ay:28px;--ay-sm:16px">
+              <div class="ui dcard dcard--win">
+                <div class="dcard__head"><span>無題 - メモ帳</span><span class="dcard__chip">{{features.desktop.live.status}}</span><span class="win-caps" aria-hidden="true"><span>&#x2500;</span><span>&#x25A1;</span><span>&#x2715;</span></span></div>
+                <div class="dcard__body">
+                  <p class="dcard__line"><span class="dsegs"><span class="win-seg">{{features.desktop.live.segBefore}}</span><span class="win-seg is-on">{{features.desktop.live.segSelected}}</span><span class="win-seg">{{features.desktop.live.segMiddle}}</span><span class="win-seg is-ambig">{{features.desktop.live.segAmbig}}</span><span class="win-seg">{{features.desktop.live.segAfter}}</span></span></p>
+                  <div class="dcard__pop">
+{{#each features.desktop.live.candidates}}                    <div class="win-cand{{this.cls}}"><span class="win-cand__n">{{this.n}}</span><span>{{this.word}}</span></div>
+{{/each}}                  </div>
+                </div>
+              </div>
+            </div></div></div>
+          </article>
+          <article class="card card--row span-6">
+            <h3><span class="os-android">{{features.cards.1.title}}</span><span class="os-desktop">{{features.desktop.english.title}}</span></h3>
+            <p><span class="os-android">{{features.cards.1.text}}</span><span class="os-desktop">{{features.desktop.english.text}}</span></p>
+            <div class="panel os-android"><img class="frame__img" src="{{features.cards.1.shot}}" alt="{{features.cards.1.alt}}" loading="lazy" width="600" height="441"></div>
+            <div class="panel panel--desktop os-linux" role="img" aria-label="Linux 上で日本語入力のまま英単語や Shift + 英字を混ぜて打つ様子"><div class="stage stage--fade-b"><div class="at-right to-edge" style="--ax:24px;--ay:28px;--ay-sm:16px">
+              <div class="ui dcard dcard--linux">
+                <div class="dcard__head"><span class="lin-bar__mode"><i></i>fcitx5 · あ</span><span class="dcard__chip">メモ</span></div>
+                <div class="dcard__body">
+                  <div class="dedit">
+                    <div class="dedit__row"><span class="dedit__ln">1</span><span><span class="dedit__lat">{{features.desktop.english.line1Latin}}</span>{{features.desktop.english.line1Kana}}</span></div>
+                    <div class="dedit__row"><span class="dedit__ln">2</span><span>{{features.desktop.english.line2Prefix}}<span class="lin-seg dedit__lat">{{features.desktop.english.line2Latin}}</span><span class="ime-caret"></span>{{features.desktop.english.line2After}}</span></div>
+                  </div>
+                </div>
+                <div class="dcard__bar"><span>{{features.desktop.english.statusLeft}}</span><span class="dcard__ime">{{features.desktop.english.statusRight}}</span></div>
+              </div>
+            </div></div></div>
+            <div class="panel panel--desktop os-windows" role="img" aria-label="Windows 上で日本語入力のまま英単語や Shift + 英字を混ぜて打つ様子"><div class="stage stage--fade-b"><div class="at-right to-edge" style="--ax:24px;--ay:28px;--ay-sm:16px">
+              <div class="ui dcard dcard--win">
+                <div class="dcard__head"><span>無題 - メモ帳</span><span class="dcard__chip">TSF</span><span class="win-caps" aria-hidden="true"><span>&#x2500;</span><span>&#x25A1;</span><span>&#x2715;</span></span></div>
+                <div class="dcard__body">
+                  <div class="dedit">
+                    <div class="dedit__row"><span class="dedit__ln">1</span><span><span class="dedit__lat">{{features.desktop.english.line1Latin}}</span>{{features.desktop.english.line1Kana}}</span></div>
+                    <div class="dedit__row"><span class="dedit__ln">2</span><span>{{features.desktop.english.line2Prefix}}<span class="win-seg dedit__lat">{{features.desktop.english.line2Latin}}</span><span class="ime-caret"></span>{{features.desktop.english.line2After}}</span></div>
+                  </div>
+                </div>
+                <div class="dcard__bar"><span>{{features.desktop.english.statusLeft}}</span><span class="dcard__ime">{{features.desktop.english.statusRight}}</span></div>
+              </div>
+            </div></div></div>
+          </article>
+        </div>
+      </div>
+      <div class="grid">
+        <article class="card card--row span-6">
+          <h3><span class="os-android">{{features.cards.2.title}}</span><span class="os-desktop">{{features.desktop.segment.title}}</span></h3>
+          <p><span class="os-android">{{features.cards.2.text}}</span><span class="os-desktop">{{features.desktop.segment.text}}</span></p>
+          <div class="panel panel--tall os-android"><img class="frame__img shot-wide" src="/assets/shots/convert-tall.png" alt="{{features.cards.2.alt}}" loading="lazy" width="600" height="594"><img class="frame__img shot-narrow" src="{{features.cards.2.shot}}" alt="" loading="lazy" width="600" height="441"></div>
+          <div class="panel panel--desktop os-linux" role="img" aria-label="Linux で文節を左右キーで切り替え、Shift + 左右で伸ばし縮めする様子"><div class="stage stage--fade-b"><div class="at-right to-edge" style="--ax:24px;--ay:28px;--ay-sm:16px">
+            <div class="ui dcard dcard--linux">
+              <div class="dcard__head"><span class="lin-bar__mode"><i></i>fcitx5 · あ</span><span class="dcard__chip">メモ</span></div>
+              <div class="dcard__body">
+                <p class="dcard__line"><span class="dsegs">{{#each features.desktop.segment.segments}}<span class="lin-seg dseg{{this.cls}}">{{this.text}}</span>{{/each}}</span></p>
+                <div class="dcard__pop" style="margin-left: 34px">
+{{#each features.desktop.segment.candidates}}                  <div class="lin-cand{{this.cls}}"><span class="lin-cand__n">{{this.n}}</span><span>{{this.word}}</span></div>
+{{/each}}                </div>
+              </div>
+              <div class="dcard__bar">{{#each features.desktop.segment.hints}}<span class="dcard__kbd">{{this}}</span>{{/each}}</div>
+            </div>
+          </div></div></div>
+          <div class="panel panel--desktop os-windows" role="img" aria-label="Windows で文節を左右キーで切り替え、Shift + 左右で伸ばし縮めする様子"><div class="stage stage--fade-b"><div class="at-right to-edge" style="--ax:24px;--ay:28px;--ay-sm:16px">
+            <div class="ui dcard dcard--win">
+              <div class="dcard__head"><span>無題 - メモ帳</span><span class="dcard__chip">TSF</span><span class="win-caps" aria-hidden="true"><span>&#x2500;</span><span>&#x25A1;</span><span>&#x2715;</span></span></div>
+              <div class="dcard__body">
+                <p class="dcard__line"><span class="dsegs">{{#each features.desktop.segment.segments}}<span class="win-seg dseg{{this.cls}}">{{this.text}}</span>{{/each}}</span></p>
+                <div class="dcard__pop" style="margin-left: 34px">
+{{#each features.desktop.segment.candidates}}                  <div class="win-cand{{this.cls}}"><span class="win-cand__n">{{this.n}}</span><span>{{this.word}}</span></div>
+{{/each}}                </div>
+              </div>
+              <div class="dcard__bar">{{#each features.desktop.segment.hints}}<span class="dcard__kbd">{{this}}</span>{{/each}}</div>
+            </div>
+          </div></div></div>
+        </article>
+        <article class="card card--row span-6">
+          <h3><span class="os-android">{{features.cards.3.title}}</span><span class="os-desktop">{{features.desktop.settings.title}}</span></h3>
+          <p><span class="os-android">{{features.cards.3.text}}</span><span class="os-linux">{{features.desktop.settings.textLinux}}</span><span class="os-windows">{{features.desktop.settings.textWindows}}</span></p>
+          <!-- 設定カードはアプリの設定画面（設定 → 各画面）と同じ組み方で描く。 -->
+          <div class="panel panel--ui os-android"><div class="stage stage--fade-b"><div class="at-right to-edge" style="--ax:26px;--ay:40px;--ay-sm:20px" data-ui-loop="android">
+            <div class="ui sett" data-ui="toggles">
+              <p class="sett__label">{{features.cards.3.toggles.title}}</p>
+              <ul class="sett__card">
+                <li class="sett__meta" data-tg-count>{{features.cards.3.toggles.count}}</li>
+                <li class="sett__pick">
+                  <span class="sett__picklabel">{{features.cards.3.toggles.height.label}}</span>
+                  <span class="sett__pickval">{{features.cards.3.toggles.height.value}}<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M3 4.5l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+                </li>
+{{#each features.cards.3.toggles.rows}}                <li class="ui-tg sett__row">
+                  <span class="ui-tg__text"><span class="ui-tg__label">{{this.label}}</span><span class="ui-tg__sub">{{this.sub}}</span></span>
+                  <button class="ui-switch{{#if this.on}} is-on{{/if}}" type="button" role="switch" aria-checked="{{#if this.on}}true{{else}}false{{/if}}" aria-label="{{this.label}}"><i></i></button>
+                </li>
+{{/each}}              </ul>
+            </div>
+          </div></div></div>
+          <div class="panel panel--ui panel--desktop os-linux"><div class="stage stage--fade-b"><div class="at-right to-edge" style="--ax:20px;--ay:24px;--ay-sm:14px" data-ui-loop="linux">
+            <div class="ui dsett dsett--linux" data-ui="toggles">
+              <div class="dsett__shell">
+                <aside class="dsett__side">
+                  <div class="dsett__brandbox">
+                    <svg class="dsett__mark" viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="2" y="2" width="20" height="20" rx="5" fill="currentColor"/><path d="M8 16.5V7.5L16 16.5V7.5" stroke="#f7f6f3" stroke-width="2.1" stroke-linecap="square" stroke-linejoin="miter"/></svg>
+                    <div class="dsett__brandtext"><b>{{features.desktop.settings.brand}}</b><span>{{features.desktop.settings.sub}}</span></div>
+                  </div>
+                  <div class="dsett__nav">
+{{#each features.desktop.settings.tabs}}                    <div class="dsett__navitem{{#if this.active}} is-on{{/if}}"><span>{{this.label}}</span>{{#if this.count}}<span class="dsett__navcnt">{{this.count}}</span>{{/if}}</div>
+{{/each}}                  </div>
+                  <div class="dsett__sidefoot"><span class="dsett__pill"><i></i>{{features.desktop.settings.status}}</span></div>
+                </aside>
+                <div class="dsett__main">
+                  <div class="dsett__head"><span class="dsett__h1">{{features.desktop.settings.linux.title}}</span><span class="dsett__count" data-tg-count>{{features.desktop.settings.linux.count}}</span></div>
+                  <ul class="dsett__card">
+                    <li class="dsett__meta"><span>{{features.desktop.settings.linux.keyLabel}}</span><code>{{features.desktop.settings.linux.keyValue}}</code></li>
+                    <li class="dsett__range"><span class="dsett__rlabel">{{features.desktop.settings.waitLabel}}</span><span class="dsett__rctrl"><span class="dsett__track"><i></i><b></b></span><span class="dsett__unit">{{features.desktop.settings.waitValue}}</span></span></li>
+{{#each features.desktop.settings.linux.rows}}                    <li class="ui-tg">
+                      <span class="ui-tg__text"><span class="ui-tg__label">{{this.label}}</span><span class="ui-tg__sub">{{this.sub}}</span></span>
+                      <button class="ui-switch{{#if this.on}} is-on{{/if}}" type="button" role="switch" aria-checked="{{#if this.on}}true{{else}}false{{/if}}" aria-label="{{this.label}}"><i></i></button>
+                    </li>
+{{/each}}                  </ul>
+                </div>
+              </div>
+            </div>
+          </div></div></div>
+          <div class="panel panel--ui panel--desktop os-windows"><div class="stage stage--fade-b"><div class="at-right to-edge" style="--ax:20px;--ay:24px;--ay-sm:14px" data-ui-loop="windows">
+            <div class="ui dsett dsett--win" data-ui="toggles">
+              <div class="dsett__winbar"><span>Nayuta 設定</span><span class="win-caps" aria-hidden="true"><span>&#x2500;</span><span>&#x25A1;</span><span>&#x2715;</span></span></div>
+              <div class="dsett__shell">
+                <aside class="dsett__side">
+                  <div class="dsett__brandbox">
+                    <svg class="dsett__mark" viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="2" y="2" width="20" height="20" rx="5" fill="currentColor"/><path d="M8 16.5V7.5L16 16.5V7.5" stroke="#f7f6f3" stroke-width="2.1" stroke-linecap="square" stroke-linejoin="miter"/></svg>
+                    <div class="dsett__brandtext"><b>{{features.desktop.settings.brand}}</b><span>{{features.desktop.settings.sub}}</span></div>
+                  </div>
+                  <div class="dsett__nav">
+{{#each features.desktop.settings.tabs}}                    <div class="dsett__navitem{{#if this.active}} is-on{{/if}}"><span>{{this.label}}</span>{{#if this.count}}<span class="dsett__navcnt">{{this.count}}</span>{{/if}}</div>
+{{/each}}                  </div>
+                  <div class="dsett__sidefoot"><span class="dsett__pill"><i></i>{{features.desktop.settings.status}}</span></div>
+                </aside>
+                <div class="dsett__main">
+                  <div class="dsett__head"><span class="dsett__h1">{{features.desktop.settings.windows.title}}</span><span class="dsett__count" data-tg-count>{{features.desktop.settings.windows.count}}</span></div>
+                  <ul class="dsett__card">
+                    <li class="dsett__meta"><span>{{features.desktop.settings.windows.keyLabel}}</span><code>{{features.desktop.settings.windows.keyValue}}</code></li>
+                    <li class="dsett__range"><span class="dsett__rlabel">{{features.desktop.settings.waitLabel}}</span><span class="dsett__rctrl"><span class="dsett__track"><i></i><b></b></span><span class="dsett__unit">{{features.desktop.settings.waitValue}}</span></span></li>
+{{#each features.desktop.settings.windows.rows}}                    <li class="ui-tg">
+                      <span class="ui-tg__text"><span class="ui-tg__label">{{this.label}}</span><span class="ui-tg__sub">{{this.sub}}</span></span>
+                      <button class="ui-switch{{#if this.on}} is-on{{/if}}" type="button" role="switch" aria-checked="{{#if this.on}}true{{else}}false{{/if}}" aria-label="{{this.label}}"><i></i></button>
+                    </li>
+{{/each}}                  </ul>
+                </div>
+              </div>
+            </div>
+          </div></div></div>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <!-- 4. HOW THE CONVERSION WORKS: the head and the copy's five measurements on the left, the card that
+       names each stage and its cost on the right. -->
+  <section class="section" id="engine" aria-labelledby="engine-h">
+    <div class="wrap">
+      <div class="grid grid--top">
+        <div class="span-5 stack-5">
+          <div class="section-head">
+            <h2 id="engine-h">{{engine.h2}}</h2>
+            <p class="t-lead">{{engine.lead}}</p>
+          </div>
+          <ul class="rows">
+{{#each engine.rows}}            <li><span class="rows__name">{{this.name}}</span><span class="rows__value">{{this.value}}</span></li>
+{{/each}}          </ul>
+          <p><a class="link" href="{{engine.linkHref}}">{{engine.link}}</a></p>
+        </div>
+        <div class="frame frame--split span-6 start-7">
+          <div class="ctx ui" role="img" aria-label="{{engine.card.aria}}">
+            <p class="ctx__h">{{engine.card.head}}</p>
+{{#each engine.card.rows}}            <div class="ctx__row">
+              <span class="ctx__in">{{this.in}}</span>
+              <span class="ctx__out">{{this.out}}</span>
+            </div>
+{{/each}}            <p class="ctx__foot">{{engine.card.foot}}</p>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 5. THE BAND: what does not leave the device. The dealt statement moment (liquid-type) on the page's light band. -->
+  <section class="section ground-inverse" id="privacy" aria-labelledby="privacy-h">
+    <div class="wrap">
+      <div class="section-head" data-moment="liquid-type">
+        <h2 id="privacy-h" class="mo-lt__type">{{privacy.h2}}</h2>
+        <p>{{privacy.lead}}</p>
+      </div>
+      <div class="grid">
+        <div class="span-6">
+          <ul class="rows">
+{{#each privacy.rows}}            <li><span class="rows__name">{{#if this.linuxName}}<span class="os-android">{{this.name}}</span><span class="os-linux">{{this.linuxName}}</span><span class="os-windows">{{this.windowsName}}</span>{{else}}{{this.name}}{{/if}}</span><span class="rows__value">{{#if this.linuxValue}}<span class="os-android">{{this.value}}</span><span class="os-linux">{{this.linuxValue}}</span><span class="os-windows">{{this.windowsValue}}</span>{{else}}{{this.value}}{{/if}}</span></li>
+{{/each}}          </ul>
+        </div>
+        <div class="span-6 start-7 stack-4">
+{{#each privacy.notes}}          <p class="os-android">{{this}}</p>
+{{/each}}{{#each privacy.desktopNotes}}          <p class="os-desktop">{{this}}</p>
+{{/each}}{{#each privacy.links}}          <p><a class="link" href="{{this.href}}">{{this.label}}</a></p>
+{{/each}}
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 6. PLATFORMS AND INSTALL. The section reads the visitor's OS (html[data-os], set in the head) and shows
+       that platform's steps first; without script every block shows. -->
+  <section class="section" id="download" aria-labelledby="download-h">
+    <div class="wrap">
+      <div class="section-head">
+        <h2 id="download-h">{{download.h2}}</h2>
+        <p>
+          <span class="osline" data-os="android">{{download.osline.android}}</span>
+          <span class="osline" data-os="linux">{{download.osline.linux}}</span>
+          <span class="osline" data-os="windows">{{download.osline.windows}}</span>
+          <span class="osline" data-os="macos">{{download.osline.macos}}</span>
+          <span class="osline" data-os="other">{{download.osline.other}}</span>
+        </p>
+      </div>
+      <div class="grid grid--top">
+        <div class="span-6">
+          <div class="rel ui" role="img" aria-label="{{download.release.aria}}">
+            <div class="rel__head">
+              <img class="rel__mark" data-icon="github" src="/assets/icons/github.svg" alt="" width="256" height="250" loading="lazy">
+              <b>{{download.release.version}}</b>
+              <span class="rel__tag">{{download.release.tag}}</span>
+            </div>
+            <ul class="rel__list">
+{{#each download.release.rows}}              <li data-for="{{this.os}}">{{#if this.icon}}<img class="rel__ico" data-icon="{{this.icon}}" src="/assets/icons/{{this.icon}}.svg" alt="" width="{{this.w}}" height="{{this.h}}" loading="lazy">{{/if}}<span class="rel__os{{#if this.icon}}{{else}} rel__soon{{/if}}">{{this.label}}</span>{{#if this.icon}}<span class="rel__mine" data-for="{{this.os}}">{{download.release.mine}}</span>{{/if}}<span class="rel__file">{{this.file}}</span></li>
+{{/each}}
+            </ul>
+            <p class="rel__foot">{{download.release.foot}}</p>
+          </div>
+          <p style="margin-top: var(--s-5)"><a class="link" href="{{download.release.linkHref}}">{{download.release.link}}</a></p>
+        </div>
+        <div class="span-6 start-7">
+          <div class="osblock" data-os="android">
+            <p class="t-label">{{download.blocks.android.label}}</p>
+            <ul class="rows rows--spec">
+{{#each download.blocks.android.rows}}              <li><span class="rows__name">{{this.name}}</span><span class="rows__value">{{this.value}}</span></li>
+{{/each}}            </ul>
+{{#each download.blocks.android.notes}}            <p class="t-small">{{this}}</p>
+{{/each}}
+          </div>
+          <div class="osblock" data-os="linux">
+            <p class="t-label">{{download.blocks.linux.label}}</p>
+            <pre class="cmd"><code>{{download.blocks.linux.command}}</code></pre>
+{{#each download.blocks.linux.notes}}            <p class="t-small">{{this}}</p>
+{{/each}}
+          </div>
+          <div class="osblock" data-os="windows">
+            <p class="t-label">{{download.blocks.windows.label}}</p>
+            <ul class="rows rows--spec">
+{{#each download.blocks.windows.rows}}              <li><span class="rows__name">{{this.name}}</span><span class="rows__value">{{this.value}}</span></li>
+{{/each}}            </ul>
+{{#each download.blocks.windows.notes}}            <p class="t-small">{{this}}</p>
+{{/each}}
+          </div>
+          <div class="osblock" data-os="macos">
+            <p class="t-label">{{download.blocks.macos.label}}</p>
+{{#each download.blocks.macos.notes}}            <p class="t-small">{{this}}</p>
+{{/each}}
+          </div>
+          <div class="osblock" data-os="other">
+            <p class="t-label">{{download.blocks.other.label}}</p>
+{{#each download.blocks.other.notes}}            <p class="t-small">{{this}}</p>
+{{/each}}
+          </div>
+        </div>
+      </div>
+      <dl class="spec-band">
+{{#each download.spec}}        <div><dt>{{this.name}}</dt><dd>{{this.value}}</dd></div>
+{{/each}}      </dl>
+    </div>
+  </section>
+
+</main>
+
+<!-- THE CLOSE AND THE FOOTER (one screen). The close repeats the main action word for word. -->
+<footer class="footer closing ground-base" id="contact" aria-labelledby="close-h">
+  <div class="wrap">
+    <div class="closing__cta close--type">
+      <div class="section-head">
+        <h2 id="close-h">{{close.h2}}</h2>
+        <p>{{close.lead}}</p>
+      </div>
+      <a data-main-action class="btn btn--primary btn--xl" href="#download">{{close.cta}}</a>
+    </div>
+    <div class="closing__links">
+      <div class="grid">
+        <div class="span-4 stack-4">
+          <a class="nav__logo" href="#top">{{site.name}}</a>
+          <p class="footer__lede">{{close.lede}}</p>
+        </div>
+{{#each close.columns}}        <div class="span-2 footer__col"><h3>{{this.title}}</h3><ul>{{#each this.links}}<li><a href="{{this.href}}">{{this.label}}</a></li>{{/each}}</ul></div>
+{{/each}}
+      </div>
+      <div class="footer__legal">
+        <span>{{close.copyright}} &nbsp; <a href="{{close.legal.0.href}}">{{close.legal.0.label}}</a> &nbsp; <a href="{{close.legal.1.href}}">{{close.legal.1.label}}</a></span>
+        <div class="socials"></div>
+        <span class="credits">{{close.credits}}</span>
+      </div>
+    </div>
+  </div>
+</footer>
+
+<script>
+(function(){
+  var os=document.documentElement.dataset.os||'android';
+  var isLin=os==='linux',isWin=os==='windows',isDesk=isLin||isWin;
+  var m={{json download.actions}},l=m[os];
+  if(l)document.querySelectorAll('[data-main-action]').forEach(function(a){a.textContent=l;});
+  var hw=document.querySelector('.hero__window');
+  if(hw){
+    var aria=isLin?hw.dataset.ariaLinux:isWin?hw.dataset.ariaWindows:'';
+    if(aria)hw.setAttribute('aria-label',aria);
+  }
+  // 非表示 OS 側のアクセシビリティ属性と自動ループ（data-ui-loop）を無効化し、表示中の OS だけが動くようにする
+  var inactive=[];
+  if(isLin)inactive.push('.os-android','.os-windows');
+  else if(isWin)inactive.push('.os-android','.os-linux');
+  else inactive.push('.os-linux','.os-windows','.os-desktop');
+  document.querySelectorAll(inactive.join(',')).forEach(function(el){
+    el.setAttribute('aria-hidden','true');
+    if(el.hasAttribute('data-ui-loop'))el.removeAttribute('data-ui-loop');
+    el.querySelectorAll('[data-ui-loop]').forEach(function(u){u.removeAttribute('data-ui-loop');});
+    el.querySelectorAll('[data-ui]').forEach(function(u){u.setAttribute('data-ui-still','');});
+  });
+})();
+</script>
+<script>
+/* the hero's demo clip: Android uses hero.mp4, Linux uses linux-hero.mp4; Windows frames are driven by GSAP in src/motion-gsap.ts. */
+(function(){
+  var d={{json hero.desktop}};
+  window.__NAYUTA_HERO_FRAMES__={linux:d.linux.frames,windows:d.windows.frames};
+  window.__NAYUTA_CONVERT_CASES__={{json convert.cases}};
+  var os=document.documentElement.dataset.os||'android';
+  if(os==='windows')return;
+  var key=os==='linux'?'linux':'android';
+  var v=document.querySelector('[data-hero-media="'+key+'"]'),b=document.querySelector('[data-hero-pause="'+key+'"]');
+  if(!v||!b)return;
+  var PAUSE='<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="4.6" y="3.4" width="2.4" height="9.2" rx="1" fill="currentColor"/><rect x="9" y="3.4" width="2.4" height="9.2" rx="1" fill="currentColor"/></svg>',
+      PLAY='<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5.6 3.4l7 4.6-7 4.6z" fill="currentColor"/></svg>';
+  var wide=window.matchMedia('(min-width: 640px)'),still=window.matchMedia('(prefers-reduced-motion: reduce)');
+  function label(){var p=b.classList.contains('is-paused');b.innerHTML=p?PLAY:PAUSE;b.setAttribute('aria-pressed',p?'true':'false');b.setAttribute('aria-label',p?b.dataset.labelPlay:b.dataset.labelPause);}
+  function show(){b.hidden=false;label();}
+  function start(){
+    if(!wide.matches||still.matches||v.dataset.started)return;
+    v.dataset.started='1';v.src=v.dataset.src;
+    var r=v.play();if(r&&r.catch)r.catch(function(){});
+  }
+  b.addEventListener('click',function(){
+    var p=!b.classList.contains('is-paused');b.classList.toggle('is-paused',p);
+    if(p){v.pause();}else{v.play().catch(function(){});}label();
+  });
+  v.addEventListener('playing',function(){v.classList.add('is-live');show();});
+  start();wide.addEventListener('change',start);
+})();
+</script>
+<script type="module" src="/assets/system.js"></script>
+<script type="module" src="/assets/motion/motion.js"></script>
+<script type="module" src="/assets/layout/layout.js"></script>
+<script type="module" src="/src/motion-gsap.ts"></script>
+</body>
+</html>

@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="ja" data-type="software" data-radius="soft" data-buttons="pill">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{page.title}}</title>
+<meta name="description" content="{{page.description}}">
+<meta name="theme-color" content="{{meta.themeColor}}">
+<meta name="site-kind" content="software">
+<meta name="page-type" content="software">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="__FONT_URL__" rel="stylesheet">
+<link rel="stylesheet" href="assets/system.css">
+<style>
+:root {
+  --p-bg: #dfdedb; --p-surface: #d3d2ce; --p-ink: #26251e; --p-muted: #5a5850;
+  --p-accent: #2456d6; --p-accent-ink: #ffffff; --p-action: #2456d6; --p-action-ink: #ffffff;
+  --font-display: "IBM Plex Sans JP", "IBM Plex Sans", system-ui, sans-serif;
+  --font-text: "IBM Plex Sans JP", "IBM Plex Sans", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  --display-weight: 500; --display-tracking: -0.025em; --display-tracking-xl: -0.035em;
+}
+main { padding: calc(var(--nav) + var(--s-9)) 0 var(--s-10); }
+h1 { font-size: var(--t-h2); }
+h2 { font-size: var(--t-h3); margin-top: var(--s-8); }
+p, li { max-width: 62ch; }
+ul { margin: var(--s-3) 0 0; padding-left: 1.2em; }
+li { margin-top: var(--s-2); }
+</style>
+</head>
+<body>
+<header class="nav"><div class="wrap nav__bar"><a class="nav__logo" href="index.html">{{site.name}}</a>
+<div class="nav__actions"><a class="btn btn--primary" href="index.html#download">{{nav.cta}}</a></div></div></header>
+<main><div class="wrap">
+<h1>{{page.h1}}</h1>
+{{#each page.blocks}}{{#if this.h2}}<h2>{{this.h2}}</h2>
+{{/if}}{{#if this.p}}<p>{{this.p}}</p>
+{{/if}}{{#if this.list}}<ul>{{#each this.list}}<li>{{this}}</li>{{/each}}</ul>
+{{/if}}{{/each}}{{#each page.links}}<p><a class="link" href="{{this.href}}">{{this.label}}</a></p>
+{{/each}}</div></main>
+</body>
+</html>
