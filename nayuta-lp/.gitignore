@@ -34,3 +34,30 @@ shots
 !public/assets/shots/
 
 # 生成物。index.html / privacy.html / terms.html は中身をレビューできるよう追跡する（dist は追わない）
+
+# public/assets は確認用ページごと持ち込んだツールキット。3 ページが読むのは一部だけで、
+# 部品は data-ui ・ data-moment の名前から実行時に読む（ui/toggles/fragment.html、
+# moments/liquid-type/* など）。次の 2 つは追わない。
+#   - 確認用ページ（demo / gallery / check / lab、レイアウトの見比べ）
+#   - その確認にだけ使う素材（図解・レイアウト用の写真・アイコンの見本）
+# 外したものは作業ツリーに残る。戻すときは `git checkout <外す前のコミット> -- <パス>`。
+public/assets/**/demo*.html
+public/assets/**/gallery.html
+public/assets/**/check.html
+public/assets/**/fonts.html
+public/assets/**/hero-*.html
+public/assets/**/_lab/
+public/assets/**/_demo/
+public/assets/diagrams/
+public/assets/icons/demo/
+public/assets/layout/img/
+public/assets/ui/icons/
+public/assets/starter.html
+public/assets/ui/index.html
+public/assets/ui/cards.html
+public/assets/motion/_hover-test.html
+
+# どこからも参照されていない画面写真
+public/assets/shots/linux-hero.png
+public/assets/shots/linux-live.png
+public/assets/shots/settings.png
