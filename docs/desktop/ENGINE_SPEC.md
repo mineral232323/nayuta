@@ -176,6 +176,9 @@ ONNX custom metadata（未設定時の既定値）:
 ```text
 入力: reading, left_context, right_context
   │
+  ├─ 0. 入力読みの正規化   lattice::normalize_reading_with_map
+  │     全角・半角カタカナ（濁点/半濁点結合含む）→ ひらがな、全角数字 → 半角数字
+  │     （全角括弧・句読点・長音は保持。`segments` は元読み文字位置へ逆写像）
   ├─ 1. 左文脈エンコード   nayuta_decoder::NayutaEngine::encode_left_context
   │     左文脈末尾をバンドルの表層ハッシュで最長一致分割し、
   │     直近 LEFT_CONTEXT_SLOTS(=6) 語の (hist_ids, hist_func) と

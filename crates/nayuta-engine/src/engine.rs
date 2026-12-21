@@ -34,9 +34,10 @@ use crate::english_words::EnglishWordList;
 use crate::error::{EngineError, Result};
 use crate::lattice::{
     build_segment_candidates, choose_span_replacement, evaluate_segment_ambiguity,
-    fuse_path_score, hira2kata, AmbiguityMode, Arc, ArcCandidate, SegmentCandidateInput,
-    CANDIDATES_FOR_READING, CANDIDATES_PER_SPAN, CASCADE_MARGIN, MAX_CANDIDATES, MAX_PATHS,
-    MAX_SUGGESTIONS, PATH_COST_DIV, SPAN_COST_DIV, SPAN_TAU_ERR, SPAN_TAU_MARGIN,
+    fuse_path_score, hira2kata, normalize_reading, normalize_reading_with_map, AmbiguityMode, Arc,
+    ArcCandidate, SegmentCandidateInput, CANDIDATES_FOR_READING, CANDIDATES_PER_SPAN,
+    CASCADE_MARGIN, MAX_CANDIDATES, MAX_PATHS, MAX_SUGGESTIONS, PATH_COST_DIV, SPAN_COST_DIV,
+    SPAN_TAU_ERR, SPAN_TAU_MARGIN,
 };
 use crate::user_dict::UserDictionary;
 use crate::vocab::CharVocab;
@@ -180,13 +181,27 @@ fn env_usize(name: &str) -> Option<usize> {
         .filter(|value| *value > 0)
 }
 
-/// 環境変数の真偽上書き（`0`/`off`/`false`/`no` 以外は真）。
+/// 環境変数の真偽文字列を解釈する（空文字は `default`、`0`/`0.0`/`off`/`false`/`no` は偽、それ以外は真）。
+fn parse_env_flag(raw: &str, default: bool) -> bool {
+    let value = raw.trim().to_ascii_lowercase();
+    if value.is_empty() {
+        return default;
+    }
+    if matches!(value.as_str(), "0" | "off" | "false" | "no") {
+        return false;
+    }
+    if let Ok(num) = value.parse::<f64>() {
+        if num.is_finite() {
+            return num != 0.0;
+        }
+    }
+    true
+}
+
+/// 環境変数の真偽上書き（`0`/`0.0`/`off`/`false`/`no` は偽、空文字は既定値）。
 fn env_flag(name: &str, default: bool) -> bool {
     match std::env::var(name) {
-        Ok(value) => {
-            let value = value.trim().to_ascii_lowercase();
-            !matches!(value.as_str(), "0" | "off" | "false" | "no")
-        }
+        Ok(value) => parse_env_flag(&value, default),
         Err(_) => default,
     }
 }
@@ -1197,7 +1212,9 @@ impl Converter for NayutaEngine {
         if reading.is_empty() {
             return Vec::new();
         }
-        let result = self.hybrid_paths(reading, context, right_context);
+        let normalized = normalize_reading(reading);
+        let norm = normalized.as_ref();
+        let result = self.hybrid_paths(norm, context, right_context);
         let mut out: Vec<String> = Vec::with_capacity(MAX_SUGGESTIONS);
         let push = |surface: &str, out: &mut Vec<String>| {
             if surface.is_empty() || out.iter().any(|s| s == surface) {
@@ -1208,7 +1225,7 @@ impl Converter for NayutaEngine {
 
         // 読み全体に一致するユーザー辞書語のうち、先頭固定分が最優先
         // （v1 のユーザー辞書弧と同じ扱い）。 文脈優先分は経路の後ろへ回す。
-        let (leading, contextual) = self.user_entries_for_span(reading);
+        let (leading, contextual) = self.user_entries_for_span(norm);
         for surface in &leading {
             push(surface, &mut out);
         }
@@ -1219,7 +1236,7 @@ impl Converter for NayutaEngine {
             push(&path.text, &mut out);
         }
         // 括弧だけの読みは、同じ種類の別表記を候補に並べる（（ → 「 『 【 …、#53）。
-        for variant in crate::brackets::variants(reading) {
+        for variant in crate::brackets::variants(norm) {
             if out.len() >= MAX_SUGGESTIONS {
                 break;
             }
@@ -1232,11 +1249,14 @@ impl Converter for NayutaEngine {
             push(surface, &mut out);
         }
         if self.english_runtime_enabled.load(Ordering::Relaxed) && out.len() < MAX_SUGGESTIONS {
-            if let Some(surface) = self.english.as_ref().and_then(|e| e.lookup(reading)) {
+            if let Some(surface) = self.english.as_ref().and_then(|e| e.lookup(norm)) {
                 push(surface, &mut out);
             }
         }
         // Stage 1 が読めない環境でも読みを落とさない（経路が空・不足時のフォールバック）。
+        if out.len() < 2 {
+            push(norm, &mut out);
+        }
         if out.len() < 2 {
             push(reading, &mut out);
         }
@@ -1256,13 +1276,16 @@ impl Converter for NayutaEngine {
         if reading.is_empty() {
             return Vec::new();
         }
-        let chars: Vec<char> = reading.chars().collect();
-        let result = self.hybrid_paths(reading, context, right_context);
+        let orig_len = reading.chars().count();
+        let (normalized, orig_map) = normalize_reading_with_map(reading);
+        let norm = normalized.as_ref();
+        let chars: Vec<char> = norm.chars().collect();
+        let result = self.hybrid_paths(norm, context, right_context);
         let Some(best) = result.paths.first() else {
             // 経路が 1 本も無いときも読みを落とさない。
             return vec![Segment {
                 start: 0,
-                end: chars.len(),
+                end: orig_len,
                 candidates: vec![reading.to_string()],
                 ambiguous: false,
                 ambiguity_score: 0.0,
@@ -1271,18 +1294,27 @@ impl Converter for NayutaEngine {
         if best.path.is_empty() {
             return vec![Segment {
                 start: 0,
-                end: chars.len(),
+                end: orig_len,
                 candidates: vec![reading.to_string()],
                 ambiguous: false,
                 ambiguity_score: 0.0,
             }];
         }
 
+        let map_pos = |pos: usize| -> usize {
+            match orig_map.as_deref() {
+                Some(map) => map.get(pos).copied().unwrap_or(orig_len),
+                None => pos.min(orig_len),
+            }
+        };
+
         let mut out: Vec<Segment> = Vec::with_capacity(best.path.len());
         for (i, edge) in best.path.iter().enumerate() {
-            let start = edge.start.min(chars.len());
-            let end = edge.end.clamp(start, chars.len());
-            let span: String = chars[start..end].iter().collect();
+            let n_start = edge.start.min(chars.len());
+            let n_end = edge.end.clamp(n_start, chars.len());
+            let span: String = chars[n_start..n_end].iter().collect();
+            let start = map_pos(n_start);
+            let end = map_pos(n_end).max(start);
             let chosen = if edge.surface.is_empty() {
                 span.clone()
             } else {
@@ -1334,6 +1366,8 @@ impl Converter for NayutaEngine {
         if reading.is_empty() {
             return Vec::new();
         }
+        let normalized = normalize_reading(reading);
+        let norm = normalized.as_ref();
         let mut out: Vec<String> = Vec::new();
         let push = |surface: &str, out: &mut Vec<String>| {
             if surface.is_empty() || out.iter().any(|s| s == surface) {
@@ -1341,30 +1375,30 @@ impl Converter for NayutaEngine {
             }
             out.push(surface.to_string());
         };
-        let (leading, contextual) = self.user_entries_for_span(reading);
+        let (leading, contextual) = self.user_entries_for_span(norm);
         for surface in &leading {
             push(surface, &mut out);
         }
         if self.english_runtime_enabled.load(Ordering::Relaxed) {
-            if let Some(surface) = self.english.as_ref().and_then(|e| e.lookup(reading)) {
+            if let Some(surface) = self.english.as_ref().and_then(|e| e.lookup(norm)) {
                 push(surface, &mut out);
             }
         }
-        for candidate in self.stage1_candidates(reading, CANDIDATES_FOR_READING) {
+        for candidate in self.stage1_candidates(norm, CANDIDATES_FOR_READING) {
             push(&candidate.surface, &mut out);
         }
         for surface in &contextual {
             push(surface, &mut out);
         }
         // 括弧だけの読みは、同じ種類の別表記を候補に並べる（#53）。
-        for variant in crate::brackets::variants(reading) {
+        for variant in crate::brackets::variants(norm) {
             push(&variant, &mut out);
         }
-        push(&hira2kata(reading), &mut out);
-        if let Some(numeral) = crate::numeral::parse_compound(reading) {
+        push(&hira2kata(norm), &mut out);
+        if let Some(numeral) = crate::numeral::parse_compound(norm) {
             push(&numeral, &mut out);
         }
-        push(reading, &mut out);
+        push(norm, &mut out);
         out
     }
 
@@ -1384,7 +1418,8 @@ impl Converter for NayutaEngine {
         if reading.is_empty() || surface.is_empty() {
             return false;
         }
-        !is_known_system_word(&self.stage1, self.english.as_ref(), reading, surface)
+        let norm = normalize_reading(reading);
+        !is_known_system_word(&self.stage1, self.english.as_ref(), norm.as_ref(), surface)
     }
 
     fn remember_user_entry(&self, reading: &str, surface: &str) {
@@ -1452,6 +1487,17 @@ mod tests {
         assert_eq!(env_usize("NAYUTA_SURELY_UNSET_VARIABLE"), None);
         assert!(env_flag("NAYUTA_SURELY_UNSET_VARIABLE", true));
         assert!(!env_flag("NAYUTA_SURELY_UNSET_VARIABLE", false));
+
+        // 数値の 0（0.0 / -0.0 / 00 / 0e0）も偽として扱う。
+        for falsy in ["0", "0.0", "-0.0", "00", "0e0", "off", "OFF", "false", "no"] {
+            assert!(!parse_env_flag(falsy, true), "expected false for {falsy:?}");
+        }
+        for truthy in ["1", "1.0", "2", "-1", "on", "true", "yes"] {
+            assert!(parse_env_flag(truthy, false), "expected true for {truthy:?}");
+        }
+        // 空文字・空白のみは既定値へフォールバックする。
+        assert!(parse_env_flag("", true));
+        assert!(!parse_env_flag("   ", false));
     }
 
     #[test]

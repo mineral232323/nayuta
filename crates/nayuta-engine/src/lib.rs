@@ -52,10 +52,10 @@ pub use english_words::EnglishWordList;
 pub use error::{EngineError, Result};
 pub use lattice::{
     build_segment_candidates, evaluate_segment_ambiguity, fuse_path_score, hira2kata,
-    initial_segment_index, log_sigmoid, next_segment_index, AmbiguityMode, Arc, ArcCandidate,
-    SegmentCandidateInput, AMBIGUOUS_ERR_PROB, AMBIGUITY_COST_MARGIN, CANDIDATES_FOR_READING,
-    CANDIDATES_PER_SPAN, CASCADE_MARGIN, MAX_CANDIDATES, MAX_PATHS, MAX_SUGGESTIONS,
-    PATH_COST_DIV, RESERVED_TAIL_SLOTS,
+    initial_segment_index, log_sigmoid, next_segment_index, normalize_reading,
+    normalize_reading_with_map, AmbiguityMode, Arc, ArcCandidate, SegmentCandidateInput,
+    AMBIGUOUS_ERR_PROB, AMBIGUITY_COST_MARGIN, CANDIDATES_FOR_READING, CANDIDATES_PER_SPAN,
+    CASCADE_MARGIN, MAX_CANDIDATES, MAX_PATHS, MAX_SUGGESTIONS, PATH_COST_DIV, RESERVED_TAIL_SLOTS,
 };
 pub use unigram_vocab::UnigramVocab;
 pub use user_dict::UserDictionary;

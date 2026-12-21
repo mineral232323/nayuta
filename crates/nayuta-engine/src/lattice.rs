@@ -5,8 +5,11 @@
 //! Stage 2（`SurfaceRefiner`）の間で共有する型と関数だけを残している。 I/O も ONNX も
 //! 持たないので単体テストで検証できる。
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::fmt;
+
+use unicode_normalization::UnicodeNormalization;
 
 use crate::numeral;
 
@@ -114,6 +117,110 @@ pub fn hira2kata(s: &str) -> String {
             }
         })
         .collect()
+}
+
+/// 入力読みに正規化対象の文字（全角・半角カタカナ、全角数字）が含まれるか。
+#[inline]
+fn needs_reading_normalization(ch: char) -> bool {
+    let code = ch as u32;
+    (0x30A1..=0x30F6).contains(&code)
+        || (0xFF10..=0xFF19).contains(&code)
+        || (0xFF61..=0xFF9F).contains(&code)
+}
+
+/// 全角カタカナ（`ァ..=ヶ`、`ヴ` 含む）をひらがなへ写す。
+#[inline]
+fn fullwidth_kata_to_hira(ch: char) -> Option<char> {
+    let code = ch as u32;
+    if (0x30A1..=0x30F6).contains(&code) {
+        char::from_u32(code - 0x60)
+    } else {
+        None
+    }
+}
+
+/// 変換入力の読みをひらがな・半角数字ベースへ正規化する（元の文字位置対応表付き）。
+///
+/// 対象は以下のみとし、全角括弧（`（` 等）や全角句読点・長音（`、。ー`）は壊さない:
+/// - 全角カタカナ（`ァ`..=`ヶ`・`ヴ`）→ ひらがな（`ぁ`..=`ゖ`・`ゔ`）
+/// - 半角カタカナ（`ｦ`..=`ﾝ` + 濁点/半濁点 `ﾞ`/`ﾟ` 結合、`ｰ`→`ー`、`｡｢｣､･`→`。「」、・`）→ ひらがな等
+/// - 全角数字（`０`..=`９`）→ 半角数字（`'0'`..=`'9'`）
+///
+/// 変更不要な入力（通常のひらがな列）はヒープ確保なしで `(Cow::Borrowed(reading), None)` を返す。
+/// 変更が発生した場合は `(Cow::Owned(normalized), Some(orig_pos))` を返し、`orig_pos[k]` が
+/// 正規化後 `k` 文字目に対応する元文字列上の文字添字（末尾に元文字数）になる。
+pub fn normalize_reading_with_map(reading: &str) -> (Cow<'_, str>, Option<Vec<usize>>) {
+    if !reading.chars().any(needs_reading_normalization) {
+        return (Cow::Borrowed(reading), None);
+    }
+
+    let chars: Vec<char> = reading.chars().collect();
+    let mut out = String::with_capacity(reading.len());
+    let mut orig_pos = Vec::with_capacity(chars.len() + 1);
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        let code = ch as u32;
+        if let Some(hira) = fullwidth_kata_to_hira(ch) {
+            orig_pos.push(i);
+            out.push(hira);
+            i += 1;
+        } else if (0xFF10..=0xFF19).contains(&code) {
+            orig_pos.push(i);
+            out.push(char::from_u32(code - 0xFF10 + '0' as u32).unwrap_or(ch));
+            i += 1;
+        } else if (0xFF61..=0xFF9F).contains(&code) {
+            // 半角カタカナ直後の濁点/半濁点（`ｶﾞ` / `ﾊﾟ` / `ｳﾞ` 等）は 1 文字に結合する。
+            let combined = if i + 1 < chars.len() && matches!(chars[i + 1], '\u{FF9E}' | '\u{FF9F}')
+            {
+                let pair: String = [ch, chars[i + 1]].into_iter().collect();
+                let mut norm = pair.nfkc();
+                match (norm.next(), norm.next()) {
+                    (Some(c), None) => fullwidth_kata_to_hira(c),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some(hira) = combined {
+                orig_pos.push(i);
+                out.push(hira);
+                i += 2;
+            } else {
+                let mapped = match ch {
+                    '\u{FF61}' => '。',
+                    '\u{FF62}' => '「',
+                    '\u{FF63}' => '」',
+                    '\u{FF64}' => '、',
+                    '\u{FF65}' => '・',
+                    '\u{FF70}' => 'ー',
+                    _ => {
+                        let single: String = ch.to_string().nfkc().collect();
+                        let mut it = single.chars();
+                        match (it.next(), it.next()) {
+                            (Some(c), None) => fullwidth_kata_to_hira(c).unwrap_or(c),
+                            _ => ch,
+                        }
+                    }
+                };
+                orig_pos.push(i);
+                out.push(mapped);
+                i += 1;
+            }
+        } else {
+            orig_pos.push(i);
+            out.push(ch);
+            i += 1;
+        }
+    }
+    orig_pos.push(chars.len());
+    (Cow::Owned(out), Some(orig_pos))
+}
+
+/// 変換入力の読みをひらがな・半角数字ベースへ正規化する。
+pub fn normalize_reading(reading: &str) -> Cow<'_, str> {
+    normalize_reading_with_map(reading).0
 }
 
 /// Phase C の経路融合スコア（`surface_refiner.fuse_path_scores`）。
@@ -762,5 +869,30 @@ mod tests {
             initial_segment_index(&[false, false], &[0.1, 0.9], true),
             1
         );
+    }
+
+    #[test]
+    fn normalize_reading_handles_katakana_halfwidth_and_digits() {
+        // 通常のひらがな・ASCII・全角括弧・句読点は借用のまま無変更。
+        let (plain, map) = normalize_reading_with_map("きょうは（2026ねん）、いい天気。");
+        assert!(matches!(plain, Cow::Borrowed(_)));
+        assert_eq!(plain, "きょうは（2026ねん）、いい天気。");
+        assert!(map.is_none());
+
+        // 全角カタカナ（ヴ含む）・長音はひらがなへ。
+        assert_eq!(normalize_reading("コウサイ"), "こうさい");
+        assert_eq!(normalize_reading("ヴィーッキ"), "ゔぃーっき");
+
+        // 半角カタカナ（濁点・半濁点結合、長音、句読点含む）。
+        let (half, map) = normalize_reading_with_map("ｶﾞｯｺｳﾉﾊﾟｿｺﾝｰ");
+        assert_eq!(half, "がっこうのぱそこんー");
+        // 元: ｶ(0) ﾞ(1) ｯ(2) ｺ(3) ｳ(4) ﾉ(5) ﾊ(6) ﾟ(7) ｿ(8) ｺ(9) ﾝ(10) ｰ(11) -> len=12
+        assert_eq!(map.as_deref(), Some(&[0, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12][..]));
+        assert_eq!(normalize_reading("ｺｳｻｲ"), "こうさい");
+        assert_eq!(normalize_reading("ｳﾞｧｲｵﾘﾝ"), "ゔぁいおりん");
+        assert_eq!(normalize_reading("｢ﾃｽﾄ｣｡"), "「てすと」。");
+
+        // 全角数字は半角数字へ、全角括弧はそのまま残す。
+        assert_eq!(normalize_reading("２０２６ねん（１００）"), "2026ねん（100）");
     }
 }

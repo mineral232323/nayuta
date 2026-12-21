@@ -404,7 +404,9 @@ done
 §4 の施策を実際に流した結果を記録する。計測は
 [scripts/eval/decode_profile_sweep.py](../scripts/eval/decode_profile_sweep.py) で行い、
 **出荷アセットは変更せず** `cp -r android/app/src/main/assets /tmp/assets-tune` した
-コピーの `.nv2b` だけを書き換えた。
+コピーの `.nv2b` だけを書き換えた。なお同スクリプトは `--bench` 配下の原本
+（`ja-ime-bench/sets/<name>.jsonl` や `ajimee/JWTD_v2/v1/evaluation_items.json`）から
+`parity_*_in.jsonl` を `--work` 配下へ自動生成するため、事前の手作業ファイル無しで再現できる。
 
 ```bash
 # Stage 1 単体（boundary_katakana は有効、SurfaceRefiner のみ無効）
