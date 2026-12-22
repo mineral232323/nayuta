@@ -18,7 +18,7 @@
 | **候補ウィンドウ** | 標準 `IMKCandidates` は使わず、**自前の非アクティブ `NSPanel`** で描画（位置ずれ・注釈崩れ回避） |
 | **署名・配布形態** | Apple Developer 証明書なしの **ad-hoc 署名 (`codesign -s -`)** + **`nayuta-macos-arm64.zip`**（`Nayuta.app` / `install.sh` / `uninstall.sh` 同梱） |
 | **インストール先** | 既定はユーザー領域 **`~/Library/Input Methods/Nayuta.app`**（`sudo` 不要）。`install.sh --system` で `/Library/Input Methods/` にも対応 |
-| **CI / リリース連動** | `.github/workflows/desktop-macos.yml` で PR / `master` push 時にテスト・ビルド・Artifact 出力を実行。**`v*` タグでの GitHub Release 自動添付は実機テスト完了後に有効化する** |
+| **CI / リリース連動** | `.github/workflows/desktop-macos.yml` で PR / `master` push 時にテスト・ビルド・Artifact 出力を実行。`v*` タグでは GitHub Release へ `nayuta-macos-arm64.zip` / `SHA256SUMS-macos.txt` を自動添付する（実機検証完了後に有効化済み） |
 
 ---
 
@@ -310,7 +310,7 @@ Linux ホスト上で書いた Swift / packaging コードを `macos-latest`（A
 
 ### 6.1 トリガー設計
 - `workflow_dispatch`: 任意ブランチから手動実行可能
-- `push`: `branches: [master]`（および将来の `tags: ["v*"]` 用枠。ただし Release アップロード step は実機検証完了まで無効化しておく）
+- `push`: `branches: [master]` と `tags: ["v*"]`。`v*` タグでは Release アップロード step も実行する
 - `pull_request`: `Cargo.toml`, `Cargo.lock`, `crates/**`, `frontends/macos/**`, `apps/nayuta-settings/**`, `packaging/macos/**`, `scripts/desktop/**`, `.github/workflows/desktop-macos.yml`
 
 ### 6.2 検証パイプライン（全ステップ PASS を実機投入ゲートとする）
@@ -367,6 +367,6 @@ bash nayuta-macos/install.sh
 
 ### 7.3 実機検証完了後の本リリース統合タスク
 実機テストで見つかった微修正を反映して安定したら、以下を行って正式に統合リリース対象に加える:
-1. `.github/workflows/desktop-macos.yml` の `Publish GitHub Release` ステップ（`v*` タグ時に `nayuta-macos-arm64.zip` と `SHA256SUMS-macos.txt` を `gh release upload --clobber`）を有効化。
+1. ~~`.github/workflows/desktop-macos.yml` の `Publish GitHub Release` ステップ（`v*` タグ時に `nayuta-macos-arm64.zip` と `SHA256SUMS-macos.txt` を `gh release upload --clobber`）を有効化~~ 完了。
 2. `crates/nayuta-updater` に macOS アセット名（`nayuta-macos-arm64.zip` / `SHA256SUMS-macos.txt`）を追加。
 3. [docs/desktop/README.md](README.md)、[docs/desktop/ARCHITECTURE.md](ARCHITECTURE.md)、[docs/ci-cd.md](../ci-cd.md)、[AGENTS.md](../../AGENTS.md) の配布物一覧を更新。

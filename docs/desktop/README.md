@@ -2,7 +2,7 @@
 
 Nayuta の Desktop フロントエンドです。Android と同じ変換エンジン（`.ndict` mmap 辞書 +
 Bigram 誘導ビーム + 2段 BERT + オンライン学習）を、Linux `fcitx5` / IBus、Windows（TSF、Beta）で
-使えるようにします。macOS（IMKit）はプロトコルと C ABI だけ用意した Beta / 低優先度です。
+使えるようにします。macOS（IMKit、Apple Silicon のみ・ad-hoc 署名）は実機検証済みの Beta です。
 
 Android 版を含むリポジトリ全体は [トップの README](../../README.md) を参照してください。
 このディレクトリのドキュメントは Desktop 固有の内容だけを扱います。
@@ -58,7 +58,7 @@ sudo apt install "./nayuta_${ver}_amd64.deb"
   - `fcitx5` (Linux, C++20 / CMake)
   - `ibus` (Linux, Pure Rust / D-Bus)
   - `windows` (Beta, 純 Rust の TSF COM DLL + Win32 候補ウィンドウ)
-  - `macos` (Beta / Low priority, Swift IMKit。未実装)
+  - `macos` (Beta, Swift IMKit。Apple Silicon のみ・ad-hoc 署名)
 - **設定アプリ (`apps/nayuta-settings`)**: Tauri v2 製。ユーザー辞書管理・学習リセット・変換設定。
 
 ## ドキュメント
