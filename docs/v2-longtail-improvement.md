@@ -734,3 +734,51 @@ McNemar（出荷 → FT、accepted）:
 （`cand_logits` の温度・しきい値）で、どちらもデータ／校正の作業でありモデル構造の変更ではない。
 計測は `.cache/refiner-corpus/{train_span,train_path,gate}.sh` と
 `gate/{control,controlspan,ft,ftspan}` に残してある。
+
+> この優先順位は §10.8 の棚卸しで更新した（Stage 1 の N-best 再現率が先）。
+
+### 10.8 「アテンションをきかせる」の効きしろ（2026-12-23・実装の棚卸し）
+
+Refiner のスコアリングに注意機構を足す案の見積もり。**まだ実測していない**（§2 の誤り分解と
+`oracle@K` の実測値から上限を出す計算）。実装の現状は次のとおり。
+
+| 箇所 | 現状の実装 | 注意機構 |
+|---|---|---|
+| エンコーダ（ModernBERT-ja 70m・12 層） | 窓は左 32 / 右 16 サブワード（`REFINER_MAX_CTX` / `REFINER_MAX_RIGHT_CTX`） | 自己注意は**窓内の全文脈**に効いている |
+| スパン表現 | `pool_spans` = `[starts, ends)` の**平均**（[surface_refiner.py:1035](/home/ryouta/products/Nayuta/train/surface_refiner.py:1035)）、境界は 1 トークンを gather（`:1050`） | 学習可能な注意プーリングではない |
+| 誤り検出・候補再採点 | `err_head`（`:937`）/ `cand_head`（`:947`）は**文節ごとに独立**した MLP。入力は `[h_span, h_left, h_right]` と `[h_ctx, c, h_ctx*c]` | 文節同士は互いを見ない |
+| 経路スコア | `path_head([CLS], 有効スパン平均)` の**1 スカラー**（`:1237`） | 経路同士の比較はしない（比較は `lattice::fuse_path_score` の線形融合のみ） |
+| 候補内の比較 | `cand_head` の後段で K 上の `CrossEntropyLoss` + 最難負例マージン（`refiner_losses`） | **すでに listwise**。ここに足す余地はほぼ無い |
+
+**天井の見積もり**: `holdout-2026-12` の残り誤り 36 件（§10.7 で ④ を 2 件解消済み）を
+§2 の分類に割り当てると、スパン側のアテンションで動くのは ④ だけ。
+
+| 分類 | 残件数 | アテンションで解けるか |
+|---|---:|---|
+| ① ラティス構築不能（単漢字の読み欠落） | 8 | × 辞書（Phase 3） |
+| ② 複合語・外来語の `.nv2b` 未登録 | 7 | × 辞書（Phase 3） |
+| ③ 辞書にはあるが Stage 1 の 4 経路から脱落 | 17 | × **経路がモデルに渡っていない** |
+| ④ N-best 内の選択ミス | 4 | ○ |
+| **合計** | **36** | **上積みは最大 +4 件（+4.8 pt）** |
+
+一方 Stage 1 側の天井は開いている。`oracle@K` は `@4 = 52/84 (61.9 %)` → `@8 = 54 (64.3 %)` →
+`@16 = 54` → `@64 = 61 (72.6 %)` で、律速は `MAX_PATHS = 4`
+（[lattice.rs:21](/home/ryouta/products/Nayuta/crates/nayuta-engine/src/lattice.rs:21)）と
+`decode_profile.beam_size = 16`
+（[decoder.rs:414](/home/ryouta/products/Nayuta/crates/nayuta-decoder/src/decoder.rs:414)）。
+経路を増やすと「増えた経路から 1 本を選ぶ」側の負荷が上がるので、**注意を入れるなら文節ヘッドより
+経路選択側**が筋。
+
+実装上の制約は 1 つクリアできる。同梱モデルから生成した op 設定
+（`scripts/android/build-ort.sh` → `create_reduced_build_config.py`、現行 `.cache/ort/ops-1.31.1.config`）に
+**`Softmax` が既に入っている**（`boundary_katakana.onnx` 由来）ので、注意機構を足しても
+`libonnxruntime.so` の作り直しは不要。
+
+優先順（実施は未定）:
+
+1. **N-best の天井を実測**（学習ゼロ）: `MAX_PATHS` と `decode_profile.beam_size` を一時的に上げて
+   凍結セット A/B。③ にどれだけ届くかを先に確定させる。レイテンシとのトレードオフも同時に取る。
+2. 届いたら**経路選択の listwise 化・注意化**。`path_logits` は経路ごとの 1 スカラー出力なので、
+   経路間比較を入れるには ONNX の出力契約と `engine.rs` の融合式（`fuse_path_score`）の変更が要る。
+3. スパン間 self-attention（文節 MLP の前に 1 層、W 軸方向）。天井 +4.8 pt、実装 1 時間 + FT 80 分。
+4. ① ② はモデルでは動かない。Phase 3（辞書・ラティスの読み追加）の仕事。
