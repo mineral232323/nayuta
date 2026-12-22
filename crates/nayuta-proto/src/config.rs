@@ -273,6 +273,10 @@ pub struct AndroidConfig {
     /// `InputAction::Key` としてセッションへ流してローマ字からかなに変換する。
     /// かなへの変換は Desktop と同じ共通テーブルなので、配列が違っても経路は 1 本（#58）。
     pub kana_layout: KanaLayout,
+    /// フローティング表示時のかな入力を強制的に 12 キーフリックにする。
+    ///
+    /// `false`（既定）またはドッキング時は `kana_layout` の設定に従う。
+    pub floating_kana_flick: bool,
     /// 初回起動時のチュートリアルを完了済みか。
     pub onboarding_completed: bool,
     /// 最後に通知したリリースの識別子（`tag@sha256`）。二重通知を防ぐ。
@@ -303,6 +307,7 @@ impl Default for AndroidConfig {
             auto_switch_input_type: true,
             alphabet_layout: AlphabetLayout::Qwerty,
             kana_layout: KanaLayout::Flick,
+            floating_kana_flick: false,
             onboarding_completed: false,
             last_notified_tag: String::new(),
             last_update_check_ms: 0,
@@ -745,6 +750,7 @@ auto_return_to_japanese = true
             auto_switch_input_type: false,
             alphabet_layout: AlphabetLayout::Dvorak,
             kana_layout: KanaLayout::Dvorak,
+            floating_kana_flick: true,
             onboarding_completed: true,
             last_notified_tag: "v0.4.0@abcd".to_string(),
             last_update_check_ms: 1_700_000_000_000,

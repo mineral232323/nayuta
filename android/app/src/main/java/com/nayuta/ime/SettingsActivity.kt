@@ -8,10 +8,12 @@ import android.os.Build
 import android.os.Bundle
 import android.text.Editable
 import android.text.TextWatcher
+import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -28,6 +30,7 @@ import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.nayuta.ime.converter.dict.UserDictEntry
 import com.nayuta.ime.converter.dict.UserDictionary
 import com.nayuta.ime.converter.dict.UserPos
+import com.nayuta.ime.keyboard.TabletLayoutPolicy
 import com.nayuta.ime.onboarding.OnboardingActivity
 import com.nayuta.ime.onboarding.OnboardingLogic
 import com.nayuta.ime.rust.NayutaRustBridge
@@ -176,6 +179,23 @@ class SettingsActivity : AppCompatActivity() {
 
     private fun dp(v: Int): Int = (v * density).toInt()
 
+    /** タブレットや横画面では設定カード列を最大幅（680dp）に収めて中央寄せする。 */
+    private fun applyContentColumnMaxWidth(availableWidthPx: Int) {
+        if (availableWidthPx <= 0) return
+        val lp = (contentColumn.layoutParams as? FrameLayout.LayoutParams) ?: return
+        val maxPx = TabletLayoutPolicy.settingsContentWidthPx(availableWidthPx, density)
+        val wantedWidth = if (maxPx < availableWidthPx) {
+            maxPx
+        } else {
+            ViewGroup.LayoutParams.MATCH_PARENT
+        }
+        if (lp.width != wantedWidth) {
+            lp.width = wantedWidth
+            lp.gravity = Gravity.CENTER_HORIZONTAL
+            contentColumn.layoutParams = lp
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         NayutaSettings.init(this)
@@ -208,8 +228,34 @@ class SettingsActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(8), dp(16), dp(24))
         }
-        scrollView = ScrollView(this).apply { addView(contentColumn) }
-        root.addView(scrollView)
+        // タブレットや横画面でカードが画面幅いっぱいに間延びしないよう最大幅で中央寄せする。
+        val contentHost = FrameLayout(this).apply {
+            addView(
+                contentColumn,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.CENTER_HORIZONTAL,
+                ),
+            )
+            addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+                applyContentColumnMaxWidth(v.width)
+            }
+        }
+        scrollView = ScrollView(this).apply {
+            isFillViewport = true
+            addView(
+                contentHost,
+                ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ),
+            )
+        }
+        root.addView(
+            scrollView,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f),
+        )
 
         // Android 15 以降は edge-to-edge が強制されるため、システムバーの
         // インセットを自前で避ける（ツールバーがステータスバーに潜らないように）
@@ -757,6 +803,12 @@ class SettingsActivity : AppCompatActivity() {
                 "kana_layout",
                 selected = NayutaSettings.kanaLayoutIndex(NayutaSettings.kanaLayoutMode),
             ) { index -> NayutaSettings.kanaLayoutMode = NayutaSettings.kanaLayoutModeOf(index) },
+            toggleRow(
+                category,
+                "floating_kana_flick",
+                get = { NayutaSettings.floatingKanaFlickEnabled },
+                set = { on -> NayutaSettings.floatingKanaFlickEnabled = on },
+            ),
             choiceRow(
                 englishCategory,
                 "alphabet_layout",

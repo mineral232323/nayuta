@@ -413,6 +413,13 @@ impl SettingsCatalog {
                         Android,
                         Some("android.kana_layout"),
                     ),
+                    toggle(
+                        "floating_kana_flick",
+                        "フローティング時はかなをフリック",
+                        "フローティング表示のかな入力を 12 キーフリックにします。オフやドッキング時は「かな入力の配列」の設定に従います。",
+                        Android,
+                        Some("android.floating_kana_flick"),
+                    ),
                     choice(
                         "key_height",
                         "キーの高さ",
@@ -869,6 +876,7 @@ mod tests {
         assert!(android_ids.contains(&"flick_sensitivity"));
         assert!(android_ids.contains(&"alphabet_layout"));
         assert!(android_ids.contains(&"kana_layout"));
+        assert!(android_ids.contains(&"floating_kana_flick"));
         // Desktop 固有の項目は出ない。
         assert!(!android_ids.contains(&"intra_threads"));
         assert!(!android_ids.contains(&"keymap"));
@@ -883,6 +891,7 @@ mod tests {
         assert!(desktop_ids.contains(&"exclusions"));
         assert!(!desktop_ids.contains(&"key_height"));
         assert!(!desktop_ids.contains(&"flick_hint"));
+        assert!(!desktop_ids.contains(&"floating_kana_flick"));
 
         // 共通項目は両方に出る。
         for id in ["live_conversion", "theme", "user_dict_add", "engine_status"] {

@@ -179,4 +179,56 @@ class NayutaImeRomajiTest {
         )
         assertEquals("1 文字で Shift は解除される", "OFF", ime.snapshot()["shiftState"])
     }
+
+    @Test
+    fun `floating_kana_flick がオンならフローティング時だけフリック入力になり戻すと規定に従う`() {
+        NayutaSettings.kanaLayoutMode = NayutaSettings.KANA_LAYOUT_QWERTY
+        NayutaSettings.floatingKanaFlickEnabled = true
+        kanaPage()
+
+        // ドッキング時は規定（QWERTY）に従い、英字はローマ字として流れる。
+        ime.service.onText("k")
+        ime.drain()
+        assertTrue(
+            "ドッキング時は Key として流れる（実際: ${ime.bridge.actions}）",
+            keyActions().any { it.contains("\"Char\":\"k\"") },
+        )
+
+        // フローティング時はフリック入力に切り替わり、かなを直接積む。
+        ime.bridge.actions.clear()
+        ime.service.setFloatingMode(true)
+        ime.service.onText("か")
+        ime.drain()
+        assertTrue(
+            "フローティング時は Key を流さない（実際: ${ime.bridge.actions}）",
+            keyActions().isEmpty(),
+        )
+        assertTrue("読みにかが積まれる（実際: ${ime.reading()}）", ime.reading().contains("か"))
+
+        // ドッキングへ戻すと規定（QWERTY）に戻る。
+        ime.bridge.actions.clear()
+        ime.service.setFloatingMode(false)
+        ime.service.onText("a")
+        ime.drain()
+        assertTrue(
+            "ドッキング復帰後は Key として流れる（実際: ${ime.bridge.actions}）",
+            keyActions().any { it.contains("\"Char\":\"a\"") },
+        )
+    }
+
+    @Test
+    fun `floating_kana_flick がオフならフローティング時も規定のかな配列に従う`() {
+        NayutaSettings.kanaLayoutMode = NayutaSettings.KANA_LAYOUT_QWERTY
+        NayutaSettings.floatingKanaFlickEnabled = false
+        kanaPage()
+
+        ime.service.setFloatingMode(true)
+        ime.service.onText("k")
+        ime.drain()
+        assertTrue(
+            "オプションオフならフローティング時も Key として流れる（実際: ${ime.bridge.actions}）",
+            keyActions().any { it.contains("\"Char\":\"k\"") },
+        )
+        ime.service.setFloatingMode(false)
+    }
 }

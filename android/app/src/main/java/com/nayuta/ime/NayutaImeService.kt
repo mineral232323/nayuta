@@ -1,5 +1,8 @@
 package com.nayuta.ime
 
+import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.GradientDrawable
 import android.inputmethodservice.InputMethodService
 import android.os.Build
 import android.os.Handler
@@ -9,14 +12,22 @@ import android.text.Spanned
 import android.text.style.BackgroundColorSpan
 import android.text.style.UnderlineSpan
 import android.util.Log
+import android.util.TypedValue
+import android.view.Gravity
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
+import android.view.ViewGroup
+import android.view.ViewOutlineProvider
+import android.view.Window
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.ExtractedTextRequest
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.TextView
 import com.nayuta.ime.keyboard.AlphabetArrangement
 import com.nayuta.ime.keyboard.AlphabetInputController
 import com.nayuta.ime.keyboard.AlphabetSettingsSnapshot
@@ -25,6 +36,7 @@ import com.nayuta.ime.keyboard.CandidateView
 import com.nayuta.ime.keyboard.EditorContext
 import com.nayuta.ime.keyboard.EditorPort
 import com.nayuta.ime.keyboard.FlickDirection
+import com.nayuta.ime.keyboard.FloatingHandleBar
 import com.nayuta.ime.keyboard.KanaArrangement
 import com.nayuta.ime.keyboard.FlickKeyboardView
 import com.nayuta.ime.keyboard.KanaMarks
@@ -32,7 +44,11 @@ import com.nayuta.ime.keyboard.KeyboardColors
 import com.nayuta.ime.keyboard.KeyboardLayout
 import com.nayuta.ime.keyboard.KeyboardLayouts
 import com.nayuta.ime.keyboard.KeyboardMode
+import com.nayuta.ime.keyboard.KeyboardQuickActionsView
+import com.nayuta.ime.keyboard.KeyboardWindowState
+import com.nayuta.ime.keyboard.KeyboardWindowStateStore
 import com.nayuta.ime.keyboard.ShiftState
+import com.nayuta.ime.keyboard.TabletLayoutPolicy
 import com.nayuta.ime.rust.MiniJson
 import com.nayuta.ime.rust.NayutaRustBridge
 import com.nayuta.ime.rust.NayutaRustBridge.InputActions
@@ -84,14 +100,44 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
     @Volatile
     private var sessionThread: Thread? = null
 
+    private var rootFrame: FrameLayout? = null
+    private var keyboardCard: LinearLayout? = null
     private var keyboardView: FlickKeyboardView? = null
     private var candidateView: CandidateView? = null
 
-    /** 候補とクイック記号ツールバーを重ねる上部バー（高さ 48dp）。 */
-    private var topBarContainer: FrameLayout? = null
+    /** 候補・クイック記号・タブレット用アクションを並べる上部バー（高さ 48dp）。 */
+    private var topBarContainer: LinearLayout? = null
+
+    /** 候補とクイック記号バーとフローティングドラッグ帯を重ねる領域。 */
+    private var topBarMainFrame: FrameLayout? = null
 
     /** 英字・記号モードで予測候補が無いときに出すクイック記号バー。 */
     private var alphabetToolbarView: AlphabetToolbarView? = null
+
+    /** フローティング中に出すドラッグ領域（モード名を表示）。 */
+    private var floatingDragStrip: TextView? = null
+
+    /** タブレット・フローティング時の右端クイック操作ボタン群。 */
+    private var quickActionsView: KeyboardQuickActionsView? = null
+
+    /** フローティングモード下部のドラッグ移動＆右下リサイズハンドル。 */
+    private var floatingHandleBar: FloatingHandleBar? = null
+
+    /** ウィンドウ配置状態（フローティング ON/OFF・位置・サイズ）。 */
+    private lateinit var windowStateStore: KeyboardWindowStateStore
+    private var windowState: KeyboardWindowState = KeyboardWindowState()
+
+    /** ドラッグ移動・リサイズ中の一時状態（px）。 */
+    private var floatingLeftPx: Float = 0f
+    private var floatingTopPx: Float = 0f
+    private var floatingPositionInitialized: Boolean = false
+    private var floatingDragActive: Boolean = false
+    private var resizeWidthAccumPx: Float = 0f
+    private var resizeHeightAccumPx: Float = 0f
+    private var lastContainerWidthPx: Int = 0
+    private var lastContainerHeightPx: Int = 0
+    private var lastOrientationLandscape: Boolean = false
+    private var lastAppliedFloatingMode: Boolean? = null
 
     /**
      * 英字直接入力の状態遷移（Shift / CapsLock / 自動大文字化 / 単語削除 /
@@ -174,7 +220,8 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
                     // 上部バーの中身だけが変わるのでキーボードは作り直さない
                     NayutaSettings.KEY_ALPHABET_TOOLBAR -> updateTopBar()
                     NayutaSettings.KEY_ALPHABET_LAYOUT,
-                    NayutaSettings.KEY_KANA_LAYOUT -> refreshKeyboardLayout()
+                    NayutaSettings.KEY_KANA_LAYOUT,
+                    NayutaSettings.KEY_FLOATING_KANA_FLICK -> refreshKeyboardLayout()
                     else -> {
                         KeyboardColors.resolve(this)
                         setInputView(onCreateInputView())
@@ -196,6 +243,9 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
             }
         }
         alphabetController = AlphabetInputController(inputConnectionPort())
+        windowStateStore = KeyboardWindowStateStore(this)
+        windowState = windowStateStore.load()
+        lastOrientationLandscape = isLandscapeOrientation()
         com.nayuta.ime.debug.DebugHooks.attachService(this)
     }
 
@@ -259,30 +309,34 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         android.util.Log.d("NayutaInset", "onCreateInputView called")
         // 端末のダークモード設定を反映してから組む
         KeyboardColors.resolve(this)
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(KeyboardColors.keyboardBackground)
-            // QWERTY 最上段の押下バルーン・長押しポップアップは、キーボードの
-            // 上端より上（上部バーの帯）へはみ出して描く必要がある。
+
+        val root = FrameLayout(this).apply {
             clipChildren = false
             clipToPadding = false
+        }
+
+        // キーボード本体（上部バー＋キー面＋フローティングハンドル）を 1 枚のカードにまとめる。
+        // ドッキング時は従来どおり全幅配置、フローティング時は角丸カードとして自由配置する。
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            clipChildren = false
+            clipToPadding = false
+            outlineProvider = ViewOutlineProvider.BACKGROUND
+            // 最上段キーの押下バルーン・長押しポップアップを上へはみ出させるため切らない
+            clipToOutline = false
         }
 
         // 端末によっては IME のウィンドウがナビゲーションバー（ジェスチャーバー）
         // の裏まで伸びて最下段のキーが隠れる。一方、窓がバーの上で止まっている
         // 端末（AQUOS など）では同じインセット値を足すと余白が二重になる。
-        // 実際の画面座標で「重なっている分だけ」を補正する。
-        //
-        // アタッチ時の 1 回だけ計算すると、レイアウト前で height が 0 だったり、
-        // IME 表示アニメーション中でインセットが 0 だったりした値のまま固定され、
-        // 余白が出たり消えたりする（issue #1 / #2）。インセット変化とレイアウト
-        // 変化の両方で再計算する。
+        // 実際の画面座標で「重なっている分だけ」を補正する（フローティング時は
+        // カードの Y クランプに使い、root には下パディングを入れない）。
         root.setOnApplyWindowInsetsListener { v, insets ->
-            v.post { applyBottomInset(v) }
+            v.post { onRootBoundsOrInsetsChanged(v) }
             insets
         }
         root.addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
-            v.post { applyBottomInset(v) }
+            v.post { onRootBoundsOrInsetsChanged(v) }
         }
 
         val candidates = CandidateView(this).apply {
@@ -292,16 +346,25 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
             onInsertText = { text -> onText(text) }
             onCursorMove = { direction -> onSpaceSwipeCursor(if (direction == FlickDirection.LEFT) -1 else 1) }
         }
+        val dragStrip = buildFloatingDragStrip()
+        val quickActions = KeyboardQuickActionsView(this).apply {
+            onToggleFloating = { toggleFloatingMode() }
+        }
         val keyboard = FlickKeyboardView(this).apply {
             listener = this@NayutaImeService
             setLayout(layoutFor(mode))
         }
+        val handleBar = FloatingHandleBar(this).apply {
+            listener = floatingHandleListener()
+            visibility = View.GONE
+        }
 
-        // 候補バーとクイック記号バーは同じ 48dp の帯に重ねる。候補があるときは
-        // 候補、無いときはクイック記号バーを出し、どちらも無ければ帯ごと畳む。
-        val topBar = FrameLayout(this).apply {
-            clipChildren = false
-            clipToPadding = false
+        // 候補バー・クイック記号バー・ドラッグ帯を重ねる領域（右端にアクション群を並べる）。
+        // 候補や記号チップの横スクロールが右端ボタンへはみ出さないようここはクリップする
+        // （押下バルーンは keyboardView 側からカード階層へ描くため影響を受けない）。
+        val mainFrame = FrameLayout(this).apply {
+            clipChildren = true
+            clipToPadding = true
             addView(
                 candidates,
                 FrameLayout.LayoutParams(
@@ -316,34 +379,147 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
                     FrameLayout.LayoutParams.MATCH_PARENT,
                 ),
             )
+            addView(
+                dragStrip,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                ),
+            )
         }
         toolbar.visibility = View.GONE
+        dragStrip.visibility = View.GONE
+
+        val topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            clipChildren = false
+            clipToPadding = false
+            addView(
+                mainFrame,
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f),
+            )
+            addView(
+                quickActions,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                ),
+            )
+        }
         topBar.visibility = View.GONE
 
-        root.addView(
+        card.addView(
             topBar,
             // Gboard のサジェスチョン行と同じ 48dp（Material の最小タップ領域）
-            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(48)),
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(TabletLayoutPolicy.TOP_BAR_HEIGHT_DP.toInt()),
+            ),
         )
-        root.addView(
+        card.addView(
             keyboard,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ),
         )
+        card.addView(
+            handleBar,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ),
+        )
 
+        root.addView(
+            card,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
+            ),
+        )
+
+        rootFrame = root
+        keyboardCard = card
         candidateView = candidates
         alphabetToolbarView = toolbar
+        floatingDragStrip = dragStrip
+        quickActionsView = quickActions
+        topBarMainFrame = mainFrame
         topBarContainer = topBar
+        floatingHandleBar = handleBar
         keyboardView = keyboard
+        floatingPositionInitialized = false
+        lastAppliedFloatingMode = null
+
         com.nayuta.ime.debug.DebugHooks.attachInputViews(keyboard, candidates)
+        applyWindowModeLayout(force = true)
         updateTopBar()
         return root
     }
 
     /**
-     * ナビゲーションバーと重なっている分だけ下パディングを入れる。
+     * IME ウィンドウの配置をドッキング / フローティングへ合わせる。
+     *
+     * フローティング時はウィンドウ自体を画面全体へ広げつつ背景を透明にし、
+     * [onComputeInsets] でカード領域だけをタッチ可能にする。
+     */
+    override fun onConfigureWindow(win: Window, isFullscreen: Boolean, isCandidatesOnly: Boolean) {
+        super.onConfigureWindow(win, isFullscreen, isCandidatesOnly)
+        applyImeWindowLayout(win)
+    }
+
+    /**
+     * フローティング中は背後のアプリを押し上げず、カード外のタップを背後へ貫通させる。
+     */
+    override fun onComputeInsets(outInsets: Insets) {
+        super.onComputeInsets(outInsets)
+        if (!windowState.floating) return
+        val root = rootFrame ?: return
+        val card = keyboardCard ?: return
+        val decor = window?.window?.decorView
+        val decorHeight = decor?.height?.takeIf { it > 0 } ?: root.height.takeIf { it > 0 } ?: return
+
+        outInsets.contentTopInsets = decorHeight
+        outInsets.visibleTopInsets = decorHeight
+        outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_REGION
+        if (card.width <= 0 || card.height <= 0 || card.visibility != View.VISIBLE) {
+            outInsets.touchableRegion.setEmpty()
+            return
+        }
+        val loc = IntArray(2)
+        card.getLocationInWindow(loc)
+        outInsets.touchableRegion.set(
+            loc[0],
+            loc[1],
+            loc[0] + card.width,
+            loc[1] + card.height,
+        )
+    }
+
+    /** インセット変化やレイアウトサイズ変化を受けたときの共通更新。 */
+    private fun onRootBoundsOrInsetsChanged(v: View) {
+        if (v.height <= 0 || v.width <= 0) return
+        val sizeChanged = v.width != lastContainerWidthPx || v.height != lastContainerHeightPx
+        lastContainerWidthPx = v.width
+        lastContainerHeightPx = v.height
+
+        if (windowState.floating) {
+            if (v.paddingBottom != 0) v.setPadding(0, 0, 0, 0)
+            if (sizeChanged || !floatingPositionInitialized) {
+                applyFloatingCardLayout(recomputeFromNormalized = true)
+            }
+        } else {
+            applyBottomInset(v)
+            if (sizeChanged) applyDockedCardLayout()
+        }
+        updateTopBar()
+    }
+
+    /**
+     * ナビゲーションバーと重なっている分だけ下パディングを入れる（ドッキング時用）。
      *
      * IME のウィンドウは端末によって「画面下端まで伸びる」場合と
      * 「ナビゲーションバーの上で止まる」場合がある。実際の画面座標で
@@ -352,8 +528,17 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
      * パディングが変わるときだけ `setPadding` する（レイアウトの再入を防ぐ）。
      */
     private fun applyBottomInset(v: View) {
-        if (v.height <= 0) return
-        val insets = v.rootWindowInsets ?: return
+        if (v.height <= 0 || windowState.floating) return
+        val wanted = bottomSystemBarOverlapPx(v)
+        if (v.paddingBottom != wanted) {
+            v.setPadding(0, 0, 0, wanted)
+            android.util.Log.d("NayutaInset", "docked pad=$wanted")
+        }
+    }
+
+    /** View 下端とナビゲーションバーが重なっている高さ（px）。 */
+    private fun bottomSystemBarOverlapPx(v: View): Int {
+        val insets = v.rootWindowInsets ?: return 0
         val navBottom = if (Build.VERSION.SDK_INT >= 30) {
             insets.getInsets(WindowInsets.Type.systemBars()).bottom
         } else {
@@ -361,20 +546,28 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
             insets.systemWindowInsetBottom
         }
         val screenH = screenHeightPx()
-        if (screenH <= 0) return
+        if (screenH <= 0 || navBottom <= 0) return 0
         val loc = IntArray(2)
         v.getLocationOnScreen(loc)
         val viewBottom = loc[1] + v.height
         val navTop = screenH - navBottom
         // 重なりはナビゲーションバーの高さを超えない（座標が過渡状態でも暴れない）
-        val wanted = (viewBottom - navTop).coerceIn(0, navBottom)
-        if (v.paddingBottom != wanted) {
-            v.setPadding(0, 0, 0, wanted)
-            android.util.Log.d(
-                "NayutaInset",
-                "screenH=$screenH navBottom=$navBottom viewBottom=$viewBottom navTop=$navTop pad=$wanted",
-            )
+        return (viewBottom - navTop).coerceIn(0, navBottom)
+    }
+
+    /** View 上端とステータスバーが重なっている高さ（px）。 */
+    private fun topSystemBarOverlapPx(v: View): Int {
+        val insets = v.rootWindowInsets ?: return 0
+        val statusTop = if (Build.VERSION.SDK_INT >= 30) {
+            insets.getInsets(WindowInsets.Type.systemBars()).top
+        } else {
+            @Suppress("DEPRECATION")
+            insets.systemWindowInsetTop
         }
+        if (statusTop <= 0) return 0
+        val loc = IntArray(2)
+        v.getLocationOnScreen(loc)
+        return (statusTop - loc[1]).coerceIn(0, statusTop)
     }
 
     /** 画面の物理的な高さ（システムバーを含む）。 */
@@ -390,15 +583,42 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         }
     }
 
+    /** 現在のコンテナ幅（px）。未計測時は画面幅へフォールバックする。 */
+    private fun containerWidthPx(): Int =
+        rootFrame?.width?.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
+
+    /** 現在の画面幅（dp）。 */
+    private fun currentScreenWidthDp(): Float {
+        val density = resources.displayMetrics.density
+        if (density <= 0f) return 0f
+        return containerWidthPx() / density
+    }
+
+    private fun isLandscapeOrientation(): Boolean =
+        resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
+
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
         super.onConfigurationChanged(newConfig)
+        val landscape = newConfig.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
+        val orientationChanged = landscape != lastOrientationLandscape
+        lastOrientationLandscape = landscape
+
         val wasDark = KeyboardColors.isDark
-        if (KeyboardColors.resolve(this) == wasDark) return
-        // テーマが変わったときだけ塗り直す
-        candidateView?.applyTheme()
-        alphabetToolbarView?.applyTheme()
-        keyboardView?.applyTheme()
-        (keyboardView?.parent as? View)?.setBackgroundColor(KeyboardColors.keyboardBackground)
+        val themeChanged = KeyboardColors.resolve(this) != wasDark
+        if (themeChanged) {
+            candidateView?.applyTheme()
+            alphabetToolbarView?.applyTheme()
+            quickActionsView?.applyTheme()
+            floatingHandleBar?.applyTheme()
+            floatingDragStrip?.setTextColor(KeyboardColors.keySubText)
+            keyboardView?.applyTheme()
+            applyWindowSurfaceStyle()
+        }
+        if (orientationChanged || rootFrame != null) {
+            floatingPositionInitialized = false
+            applyWindowModeLayout(force = orientationChanged)
+            updateTopBar()
+        }
     }
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
@@ -417,7 +637,8 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         refreshKeyboardLayout()
         syncInputMode()
         updateEnglishPredictions()
-        // 表示のたびにインセットを取り直す（ウィンドウの高さが変わることがある）
+        // 表示のたびにインセットとウィンドウ配置を取り直す（回転・分割画面・高さ変更への追従）
+        applyWindowModeLayout(force = false)
         keyboardView?.rootView?.requestApplyInsets()
     }
 
@@ -582,13 +803,13 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
     /**
      * かな入力がローマ字配列か（#58）。
      *
-     * 設定 `kana_layout` が QWERTY / Dvorak のとき、かなページの文字キーは
+     * 有効なかな配列が QWERTY / Dvorak のとき、かなページの文字キーは
      * `InputAction::Key(KeyChar)` として流し、Rust のローマ字テーブルでかなに変換する。
-     * フリック（既定）ではキーがかなを直接出すので、従来どおり [commitDirectText] ではなく
-     * `InsertKana` の経路になる。
+     * フリック（既定、または `floating_kana_flick` 有効時のフローティング表示）では
+     * キーがかなを直接出すので、従来どおり `InsertKana` の経路になる。
      */
     private val romajiInputActive: Boolean
-        get() = mode == KeyboardMode.KANA && NayutaSettings.kanaLayoutIsRomaji
+        get() = mode == KeyboardMode.KANA && kanaArrangement() != KanaArrangement.FLICK
 
     /**
      * かなページの英字キーをローマ字としてセッションへ流す（#58）。
@@ -1014,11 +1235,21 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         else -> AlphabetArrangement.QWERTY
     }
 
-    /** 設定値からかな入力の配列を決める。 */
-    private fun kanaArrangement(): KanaArrangement = when (NayutaSettings.kanaLayoutMode) {
-        NayutaSettings.KANA_LAYOUT_QWERTY -> KanaArrangement.QWERTY
-        NayutaSettings.KANA_LAYOUT_DVORAK -> KanaArrangement.DVORAK
-        else -> KanaArrangement.FLICK
+    /**
+     * 現在の表示状態と設定値からかな入力の配列を決める。
+     *
+     * `floating_kana_flick` がオンかつフローティング表示中は、既定の `kana_layout`
+     * に関わらず 12 キーフリックを使う。それ以外は設定に従う。
+     */
+    private fun kanaArrangement(): KanaArrangement {
+        if (windowState.floating && NayutaSettings.floatingKanaFlickEnabled) {
+            return KanaArrangement.FLICK
+        }
+        return when (NayutaSettings.kanaLayoutMode) {
+            NayutaSettings.KANA_LAYOUT_QWERTY -> KanaArrangement.QWERTY
+            NayutaSettings.KANA_LAYOUT_DVORAK -> KanaArrangement.DVORAK
+            else -> KanaArrangement.FLICK
+        }
     }
 
     /**
@@ -1031,6 +1262,10 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         layoutComposing = lastSnapshot.isComposing
         layoutSegmentConverting = lastSnapshot.isSegmentConverting
         keyboardView?.setLayout(layoutFor(mode), keepPress = keepPress)
+        if (windowState.floating) {
+            updateFloatingDragStripLabel()
+        }
+        updateTopBar()
     }
 
     /**
@@ -1052,8 +1287,8 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
     /**
      * 上部 48dp バーの表示を現在の状態へ合わせる。
      *
-     * - かな・数字テンキー: 候補があれば候補バー、無ければ帯ごと畳む（従来と同じ）
-     * - 英字・記号: 予測候補 → 候補バー / 無ければクイック記号バー / それも無ければ畳む
+     * - スマホ幅かつ非フローティング: 従来どおり候補・英字記号バーが無ければ帯ごと畳む
+     * - タブレット幅またはフローティング中: 切替ボタンにいつでも触れるよう帯を常設する
      *
      * 帯を出しているときは [FlickKeyboardView.topOverflowAllowancePx] に 48dp を渡し、
      * 最上段キーの長押しポップアップが帯へはみ出せるようにする。
@@ -1062,36 +1297,519 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         val bar = topBarContainer ?: return
         val candidatesView = candidateView ?: return
         val toolbar = alphabetToolbarView
+        val dragStrip = floatingDragStrip
+        val quickActions = quickActionsView
+
+        val isFloating = windowState.floating
+        val isWide = TabletLayoutPolicy.isWideWidth(currentScreenWidthDp())
+        val keepTopBarVisible = isFloating || isWide
         val hasEnglishCandidates = directInputMode && englishCandidates.isNotEmpty()
+        var showingPrimary = false
+
         when {
             !directInputMode -> {
                 toolbar?.visibility = View.GONE
                 val hasCandidates = candidateBarHasItems()
                 candidatesView.visibility = if (hasCandidates) View.VISIBLE else View.GONE
-                bar.visibility = if (hasCandidates) View.VISIBLE else View.GONE
+                showingPrimary = hasCandidates
             }
 
             hasEnglishCandidates -> {
                 candidatesView.visibility = View.VISIBLE
                 toolbar?.visibility = View.GONE
-                bar.visibility = View.VISIBLE
+                showingPrimary = true
             }
 
             toolbar != null && NayutaSettings.alphabetToolbarEnabled -> {
                 candidatesView.visibility = View.GONE
                 toolbar.visibility = View.VISIBLE
-                bar.visibility = View.VISIBLE
+                showingPrimary = true
             }
 
             else -> {
                 candidatesView.visibility = View.GONE
                 toolbar?.visibility = View.GONE
-                bar.visibility = View.GONE
+                showingPrimary = false
             }
         }
+
+        if (keepTopBarVisible) {
+            if (isFloating) {
+                updateFloatingDragStripLabel()
+                dragStrip?.visibility = if (showingPrimary) View.GONE else View.VISIBLE
+            } else {
+                // ドッキング時は空バーにモード名や区切り線を出さず、右端のフローティング切替アイコンだけ残す。
+                dragStrip?.visibility = View.GONE
+            }
+            quickActions?.visibility = View.VISIBLE
+            val showBarChrome = isFloating || showingPrimary
+            quickActions?.useTransparentBackground = isFloating || !showingPrimary
+            quickActions?.showChrome = showBarChrome
+            quickActions?.updateState(floating = isFloating)
+            bar.visibility = View.VISIBLE
+        } else {
+            dragStrip?.visibility = View.GONE
+            quickActions?.visibility = View.GONE
+            bar.visibility = if (showingPrimary) View.VISIBLE else View.GONE
+        }
+
         keyboardView?.topOverflowAllowancePx =
-            if (bar.visibility == View.VISIBLE) dp(48).toFloat() else 0f
+            if (bar.visibility == View.VISIBLE) {
+                dp(TabletLayoutPolicy.TOP_BAR_HEIGHT_DP.toInt()).toFloat()
+            } else {
+                0f
+            }
     }
+
+    // ------------------------------------------------------------------
+    // タブレット最適化・フローティングモード
+    // ------------------------------------------------------------------
+
+    /** フローティングモードを ON / OFF 切り替える。 */
+    internal fun toggleFloatingMode() {
+        setFloatingMode(!windowState.floating)
+    }
+
+    /** フローティングモードを明示的に設定して保存・再レイアウトする。 */
+    internal fun setFloatingMode(enabled: Boolean) {
+        if (windowState.floating == enabled) return
+        windowState = windowState.copy(floating = enabled)
+        windowStateStore.save(windowState)
+        floatingPositionInitialized = false
+        // フローティング切替でかな配列が変わる場合がある（floating_kana_flick）
+        keyboardView?.setLayout(layoutFor(mode))
+        applyWindowModeLayout(force = true)
+        updateTopBar()
+        refreshInsets()
+    }
+
+    /** フローティングの位置・サイズを既定値へ戻す。 */
+    private fun resetFloatingGeometry() {
+        windowState = windowState.withResetFloatingGeometry()
+        windowStateStore.save(windowState)
+        floatingPositionInitialized = false
+        applyFloatingCardLayout(recomputeFromNormalized = true)
+        refreshInsets()
+    }
+
+    /** 現在の状態に応じてウィンドウ・背景・カード配置を反映する。 */
+    private fun applyWindowModeLayout(force: Boolean = false) {
+        val floating = windowState.floating
+        val modeChanged = force || lastAppliedFloatingMode != floating
+        lastAppliedFloatingMode = floating
+
+        val root = rootFrame ?: return
+        val handle = floatingHandleBar
+        val keyboard = keyboardView
+
+        window?.window?.let { win -> applyImeWindowLayout(win) }
+        applyWindowSurfaceStyle()
+
+        if (floating) {
+            if (root.paddingBottom != 0) root.setPadding(0, 0, 0, 0)
+            root.minimumHeight = screenHeightPx().coerceAtLeast(0)
+            val currentLp = root.layoutParams
+            if (currentLp != null) {
+                currentLp.height = ViewGroup.LayoutParams.MATCH_PARENT
+                root.layoutParams = currentLp
+            } else {
+                root.layoutParams = ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                )
+            }
+            handle?.visibility = View.VISIBLE
+            keyboard?.rowUnitDpOverride = TabletLayoutPolicy.floatingRowUnitDp(
+                baseRowUnitDp = NayutaSettings.rowUnitDp,
+                heightScale = windowState.floatingHeightScale,
+            )
+            if (modeChanged) applyFloatingCardLayout(recomputeFromNormalized = true)
+        } else {
+            root.minimumHeight = 0
+            val currentLp = root.layoutParams
+            if (currentLp != null) {
+                currentLp.height = ViewGroup.LayoutParams.WRAP_CONTENT
+                root.layoutParams = currentLp
+            } else {
+                root.layoutParams = ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                )
+            }
+            handle?.visibility = View.GONE
+            keyboard?.rowUnitDpOverride = null
+            applyDockedCardLayout()
+            applyBottomInset(root)
+        }
+        root.requestLayout()
+        refreshInsets()
+    }
+
+    /** IME ウィンドウの寸法・背景を現在モードに合わせる。 */
+    private fun applyImeWindowLayout(win: Window) {
+        if (windowState.floating) {
+            win.setLayout(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+            )
+            win.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+        } else {
+            win.setLayout(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+            )
+        }
+    }
+
+    /** カード・バー・背景の色と角丸・影をモードとテーマへ合わせる。 */
+    private fun applyWindowSurfaceStyle() {
+        val root = rootFrame ?: return
+        val card = keyboardCard ?: return
+        val topBar = topBarContainer ?: return
+        val floating = windowState.floating
+
+        candidateView?.useTransparentBackground = floating
+        alphabetToolbarView?.useTransparentBackground = floating
+        quickActionsView?.useTransparentBackground = floating || !isTopBarShowingPrimary()
+        keyboardView?.useTransparentBackground = floating
+
+        if (floating) {
+            val radiusPx = dpFloat(TabletLayoutPolicy.FLOATING_CORNER_RADIUS_DP)
+            val strokeColor = if (floatingDragActive) {
+                KeyboardColors.keySubTextActive
+            } else {
+                KeyboardColors.divider
+            }
+            root.setBackgroundColor(Color.TRANSPARENT)
+            card.background = GradientDrawable().apply {
+                cornerRadius = radiusPx
+                setColor(KeyboardColors.keyboardBackground)
+                setStroke(dpFloat(1f).toInt().coerceAtLeast(1), strokeColor)
+            }
+            card.elevation = dpFloat(if (floatingDragActive) 16f else 10f)
+            topBar.background = GradientDrawable().apply {
+                cornerRadii = floatArrayOf(radiusPx, radiusPx, radiusPx, radiusPx, 0f, 0f, 0f, 0f)
+                setColor(KeyboardColors.stripBackground)
+            }
+        } else {
+            root.setBackgroundColor(KeyboardColors.keyboardBackground)
+            card.background = null
+            card.elevation = 0f
+            topBar.background = null
+        }
+    }
+
+    /** ドッキング時は従来どおり全幅・下揃えで配置する。 */
+    private fun applyDockedCardLayout() {
+        val card = keyboardCard ?: return
+        val lp = (card.layoutParams as? FrameLayout.LayoutParams) ?: return
+        val newWidth = FrameLayout.LayoutParams.MATCH_PARENT
+        val newGravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+        if (lp.width != newWidth ||
+            lp.height != FrameLayout.LayoutParams.WRAP_CONTENT ||
+            lp.gravity != newGravity ||
+            lp.leftMargin != 0 ||
+            lp.rightMargin != 0 ||
+            lp.topMargin != 0
+        ) {
+            lp.width = newWidth
+            lp.height = FrameLayout.LayoutParams.WRAP_CONTENT
+            lp.gravity = newGravity
+            lp.leftMargin = 0
+            lp.rightMargin = 0
+            lp.topMargin = 0
+            card.layoutParams = lp
+        }
+    }
+
+    /** フローティングカードの幅・高さ・座標を反映する。 */
+    private fun applyFloatingCardLayout(recomputeFromNormalized: Boolean) {
+        val root = rootFrame ?: return
+        val card = keyboardCard ?: return
+        val lp = (card.layoutParams as? FrameLayout.LayoutParams) ?: return
+        val density = resources.displayMetrics.density
+        val containerW = root.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
+        val containerH = root.height.takeIf { it > 0 } ?: screenHeightPx()
+        val cardW = TabletLayoutPolicy.floatingWidthPx(windowState.floatingWidthDp, containerW, density)
+        val cardH = estimateFloatingCardHeightPx(card)
+        val navBottom = bottomSystemBarOverlapPx(root)
+        val topSafe = topSystemBarOverlapPx(root)
+        val marginPx = dpFloat(TabletLayoutPolicy.FLOATING_MARGIN_DP).toInt()
+
+        val rect = if (recomputeFromNormalized || !floatingPositionInitialized) {
+            val pos = windowState.positionFor(isLandscapeOrientation())
+            TabletLayoutPolicy.computeFloatingRect(
+                containerWidthPx = containerW,
+                containerHeightPx = containerH,
+                navBottomPx = navBottom,
+                topSafePx = topSafe,
+                cardWidthPx = cardW,
+                cardHeightPx = cardH,
+                marginPx = marginPx,
+                position = pos,
+            )
+        } else {
+            val (clamped, _) = TabletLayoutPolicy.clampAndNormalize(
+                leftPx = floatingLeftPx.toInt(),
+                topPx = floatingTopPx.toInt(),
+                containerWidthPx = containerW,
+                containerHeightPx = containerH,
+                navBottomPx = navBottom,
+                topSafePx = topSafe,
+                cardWidthPx = cardW,
+                cardHeightPx = cardH,
+                marginPx = marginPx,
+            )
+            clamped
+        }
+
+        floatingLeftPx = rect.left.toFloat()
+        floatingTopPx = rect.top.toFloat()
+        floatingPositionInitialized = true
+
+        if (lp.width != cardW ||
+            lp.height != FrameLayout.LayoutParams.WRAP_CONTENT ||
+            lp.gravity != (Gravity.TOP or Gravity.START) ||
+            lp.leftMargin != rect.left ||
+            lp.rightMargin != 0 ||
+            lp.topMargin != rect.top
+        ) {
+            lp.width = cardW
+            lp.height = FrameLayout.LayoutParams.WRAP_CONTENT
+            lp.gravity = Gravity.TOP or Gravity.START
+            lp.leftMargin = rect.left
+            lp.rightMargin = 0
+            lp.topMargin = rect.top
+            card.layoutParams = lp
+        }
+    }
+
+    /** 現在の設定とバー高さからフローティングカードの予定高さを算出する（初回レイアウト前対応）。 */
+    private fun estimateFloatingCardHeightPx(card: View): Int {
+        if (card.height > 0) return card.height
+        val density = resources.displayMetrics.density
+        val rowUnitDp = TabletLayoutPolicy.floatingRowUnitDp(
+            baseRowUnitDp = NayutaSettings.rowUnitDp,
+            heightScale = windowState.floatingHeightScale,
+        )
+        val bodyH = com.nayuta.ime.keyboard.KeyboardLayoutCalculator.desiredHeightPx(rowUnitDp, density)
+        val topBarH = dpFloat(TabletLayoutPolicy.TOP_BAR_HEIGHT_DP)
+        val handleH = dpFloat(TabletLayoutPolicy.FLOATING_HANDLE_HEIGHT_DP)
+        return (topBarH + bodyH + handleH).toInt()
+    }
+
+    /** ドラッグ移動（差分 px）。 */
+    private fun moveFloatingBy(dxRawPx: Float, dyRawPx: Float) {
+        if (!windowState.floating) return
+        floatingLeftPx += dxRawPx
+        floatingTopPx += dyRawPx
+        applyFloatingCardLayout(recomputeFromNormalized = false)
+    }
+
+    /** ドラッグ終了時に正規化位置を保存し、タッチ貫通領域を更新する。 */
+    private fun finishFloatingMove() {
+        val root = rootFrame ?: return
+        val card = keyboardCard ?: return
+        val containerW = root.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
+        val containerH = root.height.takeIf { it > 0 } ?: screenHeightPx()
+        val cardW = card.width.takeIf { it > 0 } ?: TabletLayoutPolicy.floatingWidthPx(
+            windowState.floatingWidthDp,
+            containerW,
+            resources.displayMetrics.density,
+        )
+        val cardH = estimateFloatingCardHeightPx(card)
+        val (clamped, normalized) = TabletLayoutPolicy.clampAndNormalize(
+            leftPx = floatingLeftPx.toInt(),
+            topPx = floatingTopPx.toInt(),
+            containerWidthPx = containerW,
+            containerHeightPx = containerH,
+            navBottomPx = bottomSystemBarOverlapPx(root),
+            topSafePx = topSystemBarOverlapPx(root),
+            cardWidthPx = cardW,
+            cardHeightPx = cardH,
+            marginPx = dpFloat(TabletLayoutPolicy.FLOATING_MARGIN_DP).toInt(),
+        )
+        floatingLeftPx = clamped.left.toFloat()
+        floatingTopPx = clamped.top.toFloat()
+        windowState = windowState.withPosition(isLandscapeOrientation(), normalized)
+        windowStateStore.save(windowState)
+        refreshInsets()
+    }
+
+    /** 右下グリップのドラッグで幅・高さをリサイズする。 */
+    private fun resizeFloatingBy(dxRawPx: Float, dyRawPx: Float) {
+        if (!windowState.floating) return
+        val density = resources.displayMetrics.density
+        if (density <= 0f) return
+        resizeWidthAccumPx += dxRawPx
+        resizeHeightAccumPx += dyRawPx
+        val screenWidthDp = containerWidthPx() / density
+        val newWidthDp = TabletLayoutPolicy.clampFloatingWidthDp(
+            widthDp = windowState.floatingWidthDp + resizeWidthAccumPx / density,
+            screenWidthDp = screenWidthDp,
+        )
+        val newHeightScale = TabletLayoutPolicy.clampFloatingHeightScale(
+            windowState.floatingHeightScale + (resizeHeightAccumPx / density) / 180f,
+        )
+        resizeWidthAccumPx = 0f
+        resizeHeightAccumPx = 0f
+        windowState = windowState.copy(
+            floatingWidthDp = newWidthDp,
+            floatingHeightScale = newHeightScale,
+        )
+        keyboardView?.rowUnitDpOverride = TabletLayoutPolicy.floatingRowUnitDp(
+            baseRowUnitDp = NayutaSettings.rowUnitDp,
+            heightScale = newHeightScale,
+        )
+        applyFloatingCardLayout(recomputeFromNormalized = false)
+    }
+
+    private fun finishFloatingResize() {
+        windowStateStore.save(windowState)
+        finishFloatingMove()
+    }
+
+    /** `onComputeInsets` を再計算させる。 */
+    private fun refreshInsets() {
+        window?.window?.decorView?.requestLayout()
+    }
+
+    /** 下部ハンドルのリスナ。 */
+    private fun floatingHandleListener() = object : FloatingHandleBar.Listener {
+        override fun onMoveStart() {
+            floatingDragActive = true
+            applyWindowSurfaceStyle()
+        }
+
+        override fun onMoveBy(dxRawPx: Float, dyRawPx: Float) {
+            moveFloatingBy(dxRawPx, dyRawPx)
+        }
+
+        override fun onMoveEnd() {
+            floatingDragActive = false
+            applyWindowSurfaceStyle()
+            finishFloatingMove()
+        }
+
+        override fun onResizeStart() {
+            floatingDragActive = true
+            resizeWidthAccumPx = 0f
+            resizeHeightAccumPx = 0f
+            applyWindowSurfaceStyle()
+        }
+
+        override fun onResizeBy(dxRawPx: Float, dyRawPx: Float) {
+            resizeFloatingBy(dxRawPx, dyRawPx)
+        }
+
+        override fun onResizeEnd() {
+            floatingDragActive = false
+            applyWindowSurfaceStyle()
+            finishFloatingResize()
+        }
+
+        override fun onResetGeometry() {
+            resetFloatingGeometry()
+        }
+    }
+
+    /** 上部バーが空のときに出すドラッグ帯（現在のモード名を控えめに表示）。 */
+    private fun buildFloatingDragStrip(): TextView {
+        val touchSlop = ViewConfiguration.get(this).scaledTouchSlop.toFloat()
+        var downRawX = 0f
+        var downRawY = 0f
+        var lastRawX = 0f
+        var lastRawY = 0f
+        var dragging = false
+        var lastTapMs = 0L
+
+        return TextView(this).apply {
+            gravity = Gravity.CENTER_VERTICAL or Gravity.START
+            setPadding(dp(14), 0, dp(8), 0)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextColor(KeyboardColors.keySubText)
+            setOnTouchListener { v, event ->
+                if (!windowState.floating) return@setOnTouchListener false
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        downRawX = event.rawX
+                        downRawY = event.rawY
+                        lastRawX = downRawX
+                        lastRawY = downRawY
+                        dragging = false
+                        true
+                    }
+
+                    MotionEvent.ACTION_MOVE -> {
+                        val dxTotal = event.rawX - downRawX
+                        val dyTotal = event.rawY - downRawY
+                        if (!dragging) {
+                            if (dxTotal * dxTotal + dyTotal * dyTotal < touchSlop * touchSlop) {
+                                return@setOnTouchListener true
+                            }
+                            dragging = true
+                            floatingDragActive = true
+                            applyWindowSurfaceStyle()
+                        }
+                        val dx = event.rawX - lastRawX
+                        val dy = event.rawY - lastRawY
+                        lastRawX = event.rawX
+                        lastRawY = event.rawY
+                        moveFloatingBy(dx, dy)
+                        true
+                    }
+
+                    MotionEvent.ACTION_UP -> {
+                        if (dragging) {
+                            dragging = false
+                            floatingDragActive = false
+                            applyWindowSurfaceStyle()
+                            finishFloatingMove()
+                        } else {
+                            val now = event.eventTime
+                            if (lastTapMs > 0L && now - lastTapMs in 0L..320L) {
+                                lastTapMs = 0L
+                                resetFloatingGeometry()
+                            } else {
+                                lastTapMs = now
+                            }
+                            v.performClick()
+                        }
+                        true
+                    }
+
+                    MotionEvent.ACTION_CANCEL -> {
+                        if (dragging) {
+                            dragging = false
+                            floatingDragActive = false
+                            applyWindowSurfaceStyle()
+                            finishFloatingMove()
+                        }
+                        true
+                    }
+
+                    else -> false
+                }
+            }
+        }
+    }
+
+    private fun updateFloatingDragStripLabel() {
+        val strip = floatingDragStrip ?: return
+        val modeLabel = when (mode) {
+            KeyboardMode.KANA -> "かな"
+            KeyboardMode.ALPHABET -> "ABC"
+            KeyboardMode.NUMBER -> "123"
+            KeyboardMode.SYMBOL, KeyboardMode.SYMBOL_2 -> "記号"
+        }
+        strip.text = "Nayuta・$modeLabel"
+        strip.setTextColor(KeyboardColors.keySubText)
+    }
+
+    private fun isTopBarShowingPrimary(): Boolean =
+        candidateView?.visibility == View.VISIBLE || alphabetToolbarView?.visibility == View.VISIBLE
+
+    private fun dpFloat(value: Float): Float = value * resources.displayMetrics.density
 
     /**
      * 候補バーに今まさに出ている候補があるか。
