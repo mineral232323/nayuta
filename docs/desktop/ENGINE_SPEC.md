@@ -352,5 +352,7 @@ nayuta-cli update [--check] [--apply] [--prerelease <bool>] [--json]
 `refiner-data` は行の `words`（`[読み, 表記]` の列）から正解を作り、Stage 1 n-best の文節候補と局所スコアを
 `train_surface_refiner.py` / `train_refiner_paths.py` が読む JSONL へ書き出す
 （`crates/nayuta-engine/src/refiner_data.rs`、手順は `docs/v2-longtail-improvement.md` §5.2.1）。
+スコアは実行時と同じ尺度にする: 文節は `s1_scores = -(cost - chosen_cost) / SPAN_COST_DIV`、
+経路は `base_cost = (paths[0].total_score - total_score) / PATH_COST_DIV`（上記 4. と同じ式）。
 
 `convert` / `segments` / `repl` / `parity` / `refiner-data` はエンジンをインプロセスで開き、`--data` を省略すると `NAYUTA_DATA_DIR` → `dirs::data_dir()` の順で解決する。`user-dict` / `config` / `learning` / `daemon-status` はデーモンへ IPC する（`--socket` か `NAYUTA_SOCKET_PATH`）。
