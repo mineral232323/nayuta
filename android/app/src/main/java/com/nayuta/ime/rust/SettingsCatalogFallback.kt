@@ -257,6 +257,13 @@ internal object SettingsCatalogFallback {
                     SCOPE_ANDROID,
                     "android.kana_layout",
                 ),
+                toggle(
+                    "floating_kana_flick",
+                    "フローティング時はかなをフリック",
+                    "フローティング表示のかな入力を 12 キーフリックにします。オフやドッキング時は「かな入力の配列」の設定に従います。",
+                    SCOPE_ANDROID,
+                    "android.floating_kana_flick",
+                ),
                 choice(
                     "key_height",
                     "キーの高さ",

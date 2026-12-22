@@ -49,6 +49,14 @@ class CandidateView @JvmOverloads constructor(
 
     private val dividerPaint = Paint().apply { color = KeyboardColors.divider }
 
+    /** フローティングカード内など、親の背景をそのまま使うときは true。 */
+    var useTransparentBackground: Boolean = false
+        set(value) {
+            if (field == value) return
+            field = value
+            setBackgroundColor(if (value) Color.TRANSPARENT else KeyboardColors.stripBackground)
+        }
+
     /** テーマ切替時に同じ候補を塗り直すために保持する。 */
     private var lastCandidates: List<String> = emptyList()
     private var lastSelectedIndex: Int = 0
@@ -113,7 +121,7 @@ class CandidateView @JvmOverloads constructor(
     /** ダーク/ライト切替の再適用。 */
     fun applyTheme() {
         dividerPaint.color = KeyboardColors.divider
-        setBackgroundColor(KeyboardColors.stripBackground)
+        setBackgroundColor(if (useTransparentBackground) Color.TRANSPARENT else KeyboardColors.stripBackground)
         if (lastCandidates.isNotEmpty()) submit(lastCandidates, lastSelectedIndex)
         invalidate()
     }

@@ -97,6 +97,19 @@ class FlickKeyboardView @JvmOverloads constructor(
      */
     var topOverflowAllowancePx: Float = 0f
 
+    /**
+     * 1 行あたりの高さ（dp）の一時上書き（フローティングリサイズ用）。
+     *
+     * `null` のときは通常どおり設定値（`NayutaSettings.rowUnitDp`）を使う。
+     */
+    var rowUnitDpOverride: Float? = null
+        set(value) {
+            if (field == value) return
+            field = value
+            requestLayout()
+            invalidate()
+        }
+
     /** QWERTY の副作用（入力・振動・再描画・遅延処理）を View 側へ戻すための境界。 */
     private val qwertyTouchHost = object : QwertyTouchHost {
         override fun onEmitText(text: String) {
@@ -307,7 +320,7 @@ class FlickKeyboardView @JvmOverloads constructor(
     }
 
     private fun desiredHeight(): Float = KeyboardLayoutCalculator.desiredHeightPx(
-        rowUnitDp = com.nayuta.ime.NayutaSettings.rowUnitDp,
+        rowUnitDp = rowUnitDpOverride ?: com.nayuta.ime.NayutaSettings.rowUnitDp,
         density = resources.displayMetrics.density,
     )
 
@@ -910,9 +923,17 @@ class FlickKeyboardView @JvmOverloads constructor(
     /** キーの角丸。Material 3 の medium shape（12dp）に近い値。 */
     private val keyCornerRadius: Float get() = dp(10f)
 
+    /** フローティングカード内など、親の背景をそのまま使うときは true。 */
+    var useTransparentBackground: Boolean = false
+        set(value) {
+            if (field == value) return
+            field = value
+            setBackgroundColor(if (value) Color.TRANSPARENT else KeyboardColors.keyboardBackground)
+        }
+
     /** ダーク/ライト切替の再適用（ラベルの色は描画時に参照しているので背景だけでよい）。 */
     fun applyTheme() {
-        setBackgroundColor(KeyboardColors.keyboardBackground)
+        setBackgroundColor(if (useTransparentBackground) Color.TRANSPARENT else KeyboardColors.keyboardBackground)
         invalidate()
     }
 

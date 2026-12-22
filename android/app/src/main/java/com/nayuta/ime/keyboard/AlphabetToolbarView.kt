@@ -52,6 +52,14 @@ class AlphabetToolbarView @JvmOverloads constructor(
     private val sans = Typeface.create("sans-serif", Typeface.NORMAL)
     private val sansMedium = Typeface.create("sans-serif-medium", Typeface.NORMAL)
 
+    /** フローティングカード内など、親の背景をそのまま使うときは true。 */
+    var useTransparentBackground: Boolean = false
+        set(value) {
+            if (field == value) return
+            field = value
+            setBackgroundColor(if (value) Color.TRANSPARENT else KeyboardColors.stripBackground)
+        }
+
     /** 現在の入力欄種別。 */
     private var fieldKind: EditorFieldKind = EditorFieldKind.TEXT
 
@@ -106,7 +114,7 @@ class AlphabetToolbarView @JvmOverloads constructor(
     /** ダーク/ライトテーマ切替の再適用。 */
     fun applyTheme() {
         dividerPaint.color = KeyboardColors.divider
-        setBackgroundColor(KeyboardColors.stripBackground)
+        setBackgroundColor(if (useTransparentBackground) Color.TRANSPARENT else KeyboardColors.stripBackground)
         separator.setBackgroundColor(KeyboardColors.divider)
         styleCursorButton(cursorLeft)
         styleCursorButton(cursorRight)

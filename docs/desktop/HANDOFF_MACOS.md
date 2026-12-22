@@ -21,7 +21,7 @@ macOS IMKit IME を実機で検証し、見つけた問題を修正して PR を
 | macOS CI | `pull_request` / `master` push / `v*` タグで実行 (`.github/workflows/desktop-macos.yml`、`macos-latest` = arm64) |
 | CI Artifact | `nayuta-macos-arm64`（`nayuta-macos-arm64.zip` + `SHA256SUMS-macos.txt`、30 日保持） |
 | 署名 | **ad-hoc (`codesign -s -`) のみ**。Apple Developer 証明書・公証 (notarization) は無し |
-| リリース | 統合タグ `v*` への Release 添付は **未だ無効**（`Publish GitHub Release` ステップが `if: false`） |
+| リリース | 統合タグ `v*` で `nayuta-macos-arm64.zip` / `SHA256SUMS-macos.txt` を添付する（`Publish GitHub Release` は `refs/tags/v*` のときだけ実行） |
 | 対応 CPU | **Apple Silicon (`arm64` / `aarch64-apple-darwin`) のみ**。Intel Mac は対象外 |
 | 対応 OS | macOS 13 Ventura 以降（開発・CI は Sonoma / Sequoia 想定） |
 | Swift フロントエンド | `NayutaCore`（77 単体テスト）＋ `NayutaIM`（IMKit コントローラ / 自前 `NSPanel` 候補ウィンドウ）まで実装済み |
@@ -402,15 +402,13 @@ NAYUTA_LOG=debug "$HOME/Library/Input Methods/Nayuta.app/Contents/MacOS/nayuta-d
 
 ### 8.1 実機検証完了後のリリース統合（残タスク）
 
-1. `.github/workflows/desktop-macos.yml` の `Publish GitHub Release` ステップの `if: false` を
-   `if: startsWith(github.ref, 'refs/tags/v')` に変えて有効化する（コメントに
-   「実機テスト完了後に有効化する」と書いてある箇所）。
-2. `crates/nayuta-updater` に macOS アセット名
+1. ~~`Publish GitHub Release` ステップを `if: startsWith(github.ref, 'refs/tags/v')` で有効化~~
+   完了（実機検証後に有効化済み）。
+2. [ ] `crates/nayuta-updater` に macOS アセット名
    (`nayuta-macos-arm64.zip` / `SHA256SUMS-macos.txt`) を追加する。
-3. [docs/desktop/README.md](README.md)、[ARCHITECTURE.md](ARCHITECTURE.md)、
-   [docs/ci-cd.md](../ci-cd.md)、[AGENTS.md](../../AGENTS.md) の配布物一覧を更新する
-   （現在 macOS は「準備中 / 未配布」）。
-4. バージョンは 5 箇所同時に上げる（`AGENTS.md` の「モノレポ統合後のルール」）。
+3. [ ] [docs/desktop/README.md](README.md)、[ARCHITECTURE.md](ARCHITECTURE.md)、
+   [docs/ci-cd.md](../ci-cd.md)、[AGENTS.md](../../AGENTS.md) の配布物一覧を更新する。
+4. [ ] バージョンは 5 箇所同時に上げる（`AGENTS.md` の「モノレポ統合後のルール」）。
    さらに `frontends/macos/Info.plist.in` の `@VERSION@` は `build-bundle.sh` が埋めるので、
    テンプレートに固定値を書かないこと。
 

@@ -304,8 +304,9 @@ jobs:
           retention-days: 30
 
       - name: Publish GitHub Release
-        # 実機テスト完了後に有効化する (docs/desktop/HANDOFF_MACOS.md §8)。
-        if: false
+        # Linux / Windows と同じく、統合タグ `v*` のときだけ添付する。
+        # PR / master push / workflow_dispatch ではビルドと Artifact 出力までに留める。
+        if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |

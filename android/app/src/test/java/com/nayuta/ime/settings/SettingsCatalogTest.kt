@@ -139,8 +139,10 @@ class SettingsCatalogTest {
         // Android 固有（キーボード・英字配列）
         assertTrue(androidIds.contains("vibrate"))
         assertTrue(androidIds.contains("alphabet_layout"))
+        assertTrue(androidIds.contains("floating_kana_flick"))
         assertFalse(desktopIds.contains("vibrate"))
         assertFalse(desktopIds.contains("alphabet_layout"))
+        assertFalse(desktopIds.contains("floating_kana_flick"))
 
         // Desktop 固有（スレッド数・モード切替キー）
         assertTrue(desktopIds.contains("intra_threads"))

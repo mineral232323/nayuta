@@ -56,6 +56,7 @@ object NayutaSettings {
     const val KEY_AUTO_SWITCH_INPUT_TYPE = "auto_switch_input_type"
     const val KEY_ALPHABET_LAYOUT = "alphabet_layout"
     const val KEY_KANA_LAYOUT = "kana_layout"
+    const val KEY_FLOATING_KANA_FLICK = "floating_kana_flick"
 
     // ---- 既定値 ----
     const val DEFAULT_LIVE_DELAY = 500
@@ -90,6 +91,9 @@ object NayutaSettings {
 
     /** かな入力の配列の既定値（従来どおり 12 キーフリック）。 */
     const val DEFAULT_KANA_LAYOUT = 0
+
+    /** フローティング時のかな入力を強制的に 12 キーフリックにするか（既定はオフ）。 */
+    const val DEFAULT_FLOATING_KANA_FLICK = false
 
     /** かな入力の配列の保存値（[kanaLayoutMode] に入る値）。 */
     const val KANA_LAYOUT_FLICK = 0
@@ -506,6 +510,13 @@ object NayutaSettings {
     /** かな入力がローマ字配列（QWERTY / Dvorak）か。 */
     val kanaLayoutIsRomaji: Boolean
         get() = kanaLayoutMode != KANA_LAYOUT_FLICK
+
+    /** フローティング表示のかな入力を強制的に 12 キーフリックにするか。 */
+    var floatingKanaFlickEnabled: Boolean
+        get() = androidBool("floating_kana_flick", DEFAULT_FLOATING_KANA_FLICK)
+        set(value) = update(KEY_FLOATING_KANA_FLICK) {
+            it.setAndroid("floating_kana_flick", value)
+        }
 
     /** 英字キーボードの配列（0=QWERTY / 1=12 キーフリック英字 / 2=Dvorak）。 */
     var alphabetLayoutMode: Int
