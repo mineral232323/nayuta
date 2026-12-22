@@ -185,6 +185,10 @@ v2 では動かないため、v2 Stage 1 をそのまま回す生成器を `nayu
 - `s1_scores` は実行時と同じ `-(cost - chosen_cost) / SPAN_COST_DIV`（既定 `2000`、`--cost-div` で変更）。
   v1 の学習時は連接コスト込みの生コスト（数千のオーダー）だったため、**v1 の `.pt` から継続する場合は
   尺度が違う**点に注意。今回のように HF ベースから学習し直す場合は実行時と揃う。
+- 経路レコードの `base_cost` も実行時（`engine.rs` の Phase C）と同じ
+  `(最良経路の total_score - その経路の total_score) / PATH_COST_DIV`（`500`）にする。
+  最良経路が `0.0` で他が正になる。生の `-total_score` を入れると `train_refiner_paths.py` が
+  学ぶコスト重みの尺度が実行時と 500 倍ずれ、経路選択が壊れる（実測は §10.5）。
 - 出力は `train_surface_refiner.load_jsonl` / `train_refiner_paths.load_records` でそのまま読めることを
   確認済み（2026-12-21、`data/dev/valid.jsonl` の 40 文で span 410 文節・経路 20 文）。
 

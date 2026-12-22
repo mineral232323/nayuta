@@ -17,12 +17,17 @@
 //! 局所スコア `s1_scores` は、実行時（[`crate::lattice::fuse_span_scores`]）と同じ
 //! `-(cost - chosen_cost) / cost_div` で正規化する。v1 の学習時は連接コスト込みの
 //! 生コストだったため尺度が違う点に注意（§5.2 の注記）。
+//!
+//! 経路レコードの `base_cost` も実行時（`engine.rs` の Phase C）と同じ
+//! `(最良経路の total_score - その経路の total_score) / PATH_COST_DIV` にする。
+//! 生の `-total_score` を入れると `train_refiner_paths.py` が学ぶコスト重みの尺度が
+//! 実行時と 500 倍ずれ、経路選択が壊れる（§10.5）。
 
 use std::collections::HashMap;
 
 use serde::Serialize;
 
-use crate::lattice::{fuse_span_scores, ArcCandidate};
+use crate::lattice::{fuse_span_scores, ArcCandidate, PATH_COST_DIV};
 
 /// Stage 1 が返した 1 文節ぶんの候補。
 #[derive(Clone, Debug)]
@@ -280,6 +285,9 @@ pub fn path_sample(
             }
         }
     }
+    // 実行時（`engine.rs` の Phase C）と同じ基準に揃える。学習側は
+    // `-path_w_cost * base_cost` で評価するので、最良経路が 0 で他が正になる。
+    let top_score = paths[0].total_score;
     Some(PathSample {
         ctx: ctx.to_string(),
         read: reading.to_string(),
@@ -295,7 +303,10 @@ pub fn path_sample(
                     .collect()
             })
             .collect(),
-        base_cost: paths.iter().map(|path| -path.total_score).collect(),
+        base_cost: paths
+            .iter()
+            .map(|path| (top_score - path.total_score) / PATH_COST_DIV)
+            .collect(),
     })
 }
 
@@ -414,7 +425,7 @@ mod tests {
         let sample = path_sample("", "へいがく", "兵学", &paths, 8).expect("gold path exists");
         assert_eq!(sample.gold, 1);
         assert_eq!(sample.paths.len(), 2);
-        assert_eq!(sample.base_cost, vec![100.0, 200.0]);
+        assert_eq!(sample.base_cost, vec![0.0, 0.2]);
         // (0,4) の候補列は経路 1 の採用表記だけ、和集合として 2 件分の span がある。
         assert_eq!(sample.span_cands.len(), 3);
         assert!(sample
