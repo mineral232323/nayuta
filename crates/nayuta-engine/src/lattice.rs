@@ -5,8 +5,11 @@
 //! Stage 2（`SurfaceRefiner`）の間で共有する型と関数だけを残している。 I/O も ONNX も
 //! 持たないので単体テストで検証できる。
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::fmt;
+
+use unicode_normalization::UnicodeNormalization;
 
 use crate::numeral;
 
@@ -22,6 +25,15 @@ pub const CASCADE_MARGIN: f64 = 2000.0;
 pub const PATH_COST_DIV: f64 = 500.0;
 /// 1 文節あたりに Stage 1 から引く候補数。
 pub const CANDIDATES_PER_SPAN: usize = 8;
+/// スパン差し替えで候補コストを Refiner のスコア尺度へ写す除数（校正済み `span_cost_div`）。
+///
+/// 小さいほど辞書コストが支配的になり、Stage 1 の文脈判断を打ち消しやすい。dev セットの
+/// 掃引では `2000` 付近が最良で、`500`（= `PATH_COST_DIV` と同じ）は改悪だった。
+pub const SPAN_COST_DIV: f64 = 2000.0;
+/// スパン差し替えを検討する誤変換確率の下限（校正済み `span_tau_err`）。
+pub const SPAN_TAU_ERR: f32 = 0.70;
+/// スパン差し替えに要求する融合スコアの差（校正済み `span_tau_margin`）。
+pub const SPAN_TAU_MARGIN: f32 = 1.00;
 /// `candidates_for` が Stage 1 から引く候補数。
 pub const CANDIDATES_FOR_READING: usize = 16;
 /// 1 文節に返す候補数の上限（`BERT_MAX_CANDIDATES` と同値）。
@@ -107,6 +119,110 @@ pub fn hira2kata(s: &str) -> String {
         .collect()
 }
 
+/// 入力読みに正規化対象の文字（全角・半角カタカナ、全角数字）が含まれるか。
+#[inline]
+fn needs_reading_normalization(ch: char) -> bool {
+    let code = ch as u32;
+    (0x30A1..=0x30F6).contains(&code)
+        || (0xFF10..=0xFF19).contains(&code)
+        || (0xFF61..=0xFF9F).contains(&code)
+}
+
+/// 全角カタカナ（`ァ..=ヶ`、`ヴ` 含む）をひらがなへ写す。
+#[inline]
+fn fullwidth_kata_to_hira(ch: char) -> Option<char> {
+    let code = ch as u32;
+    if (0x30A1..=0x30F6).contains(&code) {
+        char::from_u32(code - 0x60)
+    } else {
+        None
+    }
+}
+
+/// 変換入力の読みをひらがな・半角数字ベースへ正規化する（元の文字位置対応表付き）。
+///
+/// 対象は以下のみとし、全角括弧（`（` 等）や全角句読点・長音（`、。ー`）は壊さない:
+/// - 全角カタカナ（`ァ`..=`ヶ`・`ヴ`）→ ひらがな（`ぁ`..=`ゖ`・`ゔ`）
+/// - 半角カタカナ（`ｦ`..=`ﾝ` + 濁点/半濁点 `ﾞ`/`ﾟ` 結合、`ｰ`→`ー`、`｡｢｣､･`→`。「」、・`）→ ひらがな等
+/// - 全角数字（`０`..=`９`）→ 半角数字（`'0'`..=`'9'`）
+///
+/// 変更不要な入力（通常のひらがな列）はヒープ確保なしで `(Cow::Borrowed(reading), None)` を返す。
+/// 変更が発生した場合は `(Cow::Owned(normalized), Some(orig_pos))` を返し、`orig_pos[k]` が
+/// 正規化後 `k` 文字目に対応する元文字列上の文字添字（末尾に元文字数）になる。
+pub fn normalize_reading_with_map(reading: &str) -> (Cow<'_, str>, Option<Vec<usize>>) {
+    if !reading.chars().any(needs_reading_normalization) {
+        return (Cow::Borrowed(reading), None);
+    }
+
+    let chars: Vec<char> = reading.chars().collect();
+    let mut out = String::with_capacity(reading.len());
+    let mut orig_pos = Vec::with_capacity(chars.len() + 1);
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        let code = ch as u32;
+        if let Some(hira) = fullwidth_kata_to_hira(ch) {
+            orig_pos.push(i);
+            out.push(hira);
+            i += 1;
+        } else if (0xFF10..=0xFF19).contains(&code) {
+            orig_pos.push(i);
+            out.push(char::from_u32(code - 0xFF10 + '0' as u32).unwrap_or(ch));
+            i += 1;
+        } else if (0xFF61..=0xFF9F).contains(&code) {
+            // 半角カタカナ直後の濁点/半濁点（`ｶﾞ` / `ﾊﾟ` / `ｳﾞ` 等）は 1 文字に結合する。
+            let combined = if i + 1 < chars.len() && matches!(chars[i + 1], '\u{FF9E}' | '\u{FF9F}')
+            {
+                let pair: String = [ch, chars[i + 1]].into_iter().collect();
+                let mut norm = pair.nfkc();
+                match (norm.next(), norm.next()) {
+                    (Some(c), None) => fullwidth_kata_to_hira(c),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some(hira) = combined {
+                orig_pos.push(i);
+                out.push(hira);
+                i += 2;
+            } else {
+                let mapped = match ch {
+                    '\u{FF61}' => '。',
+                    '\u{FF62}' => '「',
+                    '\u{FF63}' => '」',
+                    '\u{FF64}' => '、',
+                    '\u{FF65}' => '・',
+                    '\u{FF70}' => 'ー',
+                    _ => {
+                        let single: String = ch.to_string().nfkc().collect();
+                        let mut it = single.chars();
+                        match (it.next(), it.next()) {
+                            (Some(c), None) => fullwidth_kata_to_hira(c).unwrap_or(c),
+                            _ => ch,
+                        }
+                    }
+                };
+                orig_pos.push(i);
+                out.push(mapped);
+                i += 1;
+            }
+        } else {
+            orig_pos.push(i);
+            out.push(ch);
+            i += 1;
+        }
+    }
+    orig_pos.push(chars.len());
+    (Cow::Owned(out), Some(orig_pos))
+}
+
+/// 変換入力の読みをひらがな・半角数字ベースへ正規化する。
+pub fn normalize_reading(reading: &str) -> Cow<'_, str> {
+    normalize_reading_with_map(reading).0
+}
+
 /// Phase C の経路融合スコア（`surface_refiner.fuse_path_scores`）。
 ///
 /// ```text
@@ -161,6 +277,70 @@ pub fn fuse_path_score(
         sum_cand += f64::from(logits[pred]) - log_sum_exp;
     }
     -w_cost * base_cost + w_head * path_logit + w_err * sum_err as f32 + w_cand * sum_cand as f32
+}
+
+// ---------------------------------------------------------------------------
+// 文節単位の差し替え（Phase C の勝者に対する局所編集）
+// ---------------------------------------------------------------------------
+
+/// 1 文節の候補融合スコア（`s1_local + gamma_cand * cand_logits`）。
+///
+/// `chosen_cost` を基準にした相対コストへ正規化するので、値の大小は
+/// 「その文節の中でどの候補が良いか」だけを表す（`docs/desktop/ENGINE_SPEC.md` §3.3）。
+/// `candidates` と `logits` の短い方までの長さを返す。
+pub fn fuse_span_scores(
+    candidates: &[ArcCandidate],
+    logits: &[f32],
+    chosen_cost: i32,
+    gamma_cand: f32,
+    cost_div: f64,
+) -> Vec<f32> {
+    let div = if cost_div.is_finite() && cost_div > 0.0 {
+        cost_div
+    } else {
+        SPAN_COST_DIV
+    };
+    let len = candidates.len().min(logits.len());
+    (0..len)
+        .map(|j| {
+            let relative = -((candidates[j].cost - chosen_cost) as f64 / div) as f32;
+            relative + gamma_cand * logits[j]
+        })
+        .collect()
+}
+
+/// 勝者経路の 1 文節を差し替えるかを判定し、差し替え先の候補添字を返す。
+///
+/// 空表記の候補（無効スロット）は対象外。有効候補が 2 件未満、または
+/// 採用済み候補が候補列に無いときは差し替えない。最良候補が採用済み候補より
+/// `tau_margin` 以上良いときだけ `Some(添字)` を返す。
+#[allow(clippy::too_many_arguments)]
+pub fn choose_span_replacement(
+    candidates: &[ArcCandidate],
+    logits: &[f32],
+    chosen: usize,
+    chosen_cost: i32,
+    gamma_cand: f32,
+    cost_div: f64,
+    tau_margin: f32,
+) -> Option<usize> {
+    let fused = fuse_span_scores(candidates, logits, chosen_cost, gamma_cand, cost_div);
+    let valid: Vec<usize> = (0..fused.len())
+        .filter(|j| !candidates[*j].surface.trim().is_empty())
+        .collect();
+    if valid.len() < 2 || !valid.contains(&chosen) {
+        return None;
+    }
+    let best = *valid
+        .iter()
+        .max_by(|a, b| fused[**a].total_cmp(&fused[**b]))?;
+    if best == chosen {
+        return None;
+    }
+    if fused[best] - fused[chosen] < tau_margin {
+        return None;
+    }
+    Some(best)
 }
 
 // ---------------------------------------------------------------------------
@@ -470,6 +650,58 @@ mod tests {
     }
 
     #[test]
+    fn fuse_span_scores_normalises_against_the_chosen_cost() {
+        // 採用表記と同じコストの候補は、ロジット差だけで並ぶ。
+        let cands = span(&[("瞳孔", 6000), ("同項", 6000), ("撞孔", 2600)]);
+        let fused = fuse_span_scores(&cands, &[0.0, 1.0, -4.0], 6000, 1.0, 500.0);
+        assert!((fused[0]).abs() < 1e-6);
+        assert!((fused[1] - 1.0).abs() < 1e-6);
+        // 3400 安い候補は +6.8 からロジット -4.0 で +2.8。
+        assert!((fused[2] - 2.8).abs() < 1e-5);
+
+        // 除数が 0 以下でも校正済みの既定値へ落ちて発散しない。
+        let fallback = fuse_span_scores(&cands, &[0.0, 1.0, -4.0], 6000, 1.0, 0.0);
+        assert_eq!(
+            fallback,
+            fuse_span_scores(&cands, &[0.0, 1.0, -4.0], 6000, 1.0, SPAN_COST_DIV)
+        );
+    }
+
+    #[test]
+    fn choose_span_replacement_needs_the_error_prob_and_a_margin() {
+        let cands = span(&[("虹彩", 6000), ("交際", 5200), ("", 0)]);
+        let chosen = 0usize;
+        // 差し替え先は 交際（融合スコアで 1.4 上回る）。
+        let fused = fuse_span_scores(&cands, &[0.0, 0.6, 0.0], 6000, 0.832, 500.0);
+        assert!((fused[1] - ((800.0_f64 / 500.0) as f32 + 0.832 * 0.6)).abs() < 1e-5);
+        assert_eq!(
+            choose_span_replacement(&cands, &[0.0, 0.6, 0.0], chosen, 6000, 0.832, 500.0, 1.0),
+            Some(1)
+        );
+        // マージンが足りなければ差し替えない。
+        assert_eq!(
+            choose_span_replacement(&cands, &[0.0, 0.6, 0.0], chosen, 6000, 0.832, 500.0, 3.0),
+            None
+        );
+        // 採用表記より良い候補が無ければ差し替えない。
+        assert_eq!(
+            choose_span_replacement(&cands, &[3.0, -3.0, 0.0], chosen, 6000, 0.832, 500.0, 0.1),
+            None
+        );
+        // 有効候補が 1 件（他は空表記）の文節は対象外。
+        let single = span(&[("虹彩", 6000), ("", 0)]);
+        assert_eq!(
+            choose_span_replacement(&single, &[0.0, 9.0], chosen, 6000, 0.832, 500.0, 0.1),
+            None
+        );
+        // 採用表記が候補列に無い（合成カタカナ等）ときも差し替えない。
+        assert_eq!(
+            choose_span_replacement(&cands, &[0.0, 0.6, 0.0], 7, 6000, 0.832, 500.0, 0.1),
+            None
+        );
+    }
+
+    #[test]
     fn segment_candidates_keep_the_reserved_tail() {
         let cands = span(&[
             ("今日", 1200),
@@ -637,5 +869,30 @@ mod tests {
             initial_segment_index(&[false, false], &[0.1, 0.9], true),
             1
         );
+    }
+
+    #[test]
+    fn normalize_reading_handles_katakana_halfwidth_and_digits() {
+        // 通常のひらがな・ASCII・全角括弧・句読点は借用のまま無変更。
+        let (plain, map) = normalize_reading_with_map("きょうは（2026ねん）、いい天気。");
+        assert!(matches!(plain, Cow::Borrowed(_)));
+        assert_eq!(plain, "きょうは（2026ねん）、いい天気。");
+        assert!(map.is_none());
+
+        // 全角カタカナ（ヴ含む）・長音はひらがなへ。
+        assert_eq!(normalize_reading("コウサイ"), "こうさい");
+        assert_eq!(normalize_reading("ヴィーッキ"), "ゔぃーっき");
+
+        // 半角カタカナ（濁点・半濁点結合、長音、句読点含む）。
+        let (half, map) = normalize_reading_with_map("ｶﾞｯｺｳﾉﾊﾟｿｺﾝｰ");
+        assert_eq!(half, "がっこうのぱそこんー");
+        // 元: ｶ(0) ﾞ(1) ｯ(2) ｺ(3) ｳ(4) ﾉ(5) ﾊ(6) ﾟ(7) ｿ(8) ｺ(9) ﾝ(10) ｰ(11) -> len=12
+        assert_eq!(map.as_deref(), Some(&[0, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12][..]));
+        assert_eq!(normalize_reading("ｺｳｻｲ"), "こうさい");
+        assert_eq!(normalize_reading("ｳﾞｧｲｵﾘﾝ"), "ゔぁいおりん");
+        assert_eq!(normalize_reading("｢ﾃｽﾄ｣｡"), "「てすと」。");
+
+        // 全角数字は半角数字へ、全角括弧はそのまま残す。
+        assert_eq!(normalize_reading("２０２６ねん（１００）"), "2026ねん（100）");
     }
 }

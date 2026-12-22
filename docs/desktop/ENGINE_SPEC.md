@@ -176,6 +176,9 @@ ONNX custom metadata（未設定時の既定値）:
 ```text
 入力: reading, left_context, right_context
   │
+  ├─ 0. 入力読みの正規化   lattice::normalize_reading_with_map
+  │     全角・半角カタカナ（濁点/半濁点結合含む）→ ひらがな、全角数字 → 半角数字
+  │     （全角括弧・句読点・長音は保持。`segments` は元読み文字位置へ逆写像）
   ├─ 1. 左文脈エンコード   nayuta_decoder::NayutaEngine::encode_left_context
   │     左文脈末尾をバンドルの表層ハッシュで最長一致分割し、
   │     直近 LEFT_CONTEXT_SLOTS(=6) 語の (hist_ids, hist_func) と
@@ -184,7 +187,8 @@ ONNX custom metadata（未設定時の既定値）:
   ├─ 3. Stage 1 デコード   decode_with_katakana_nbest(..., MAX_PATHS = 4)
   ├─ 4. カスケード判定     margin = paths[0].total_score - paths[1].total_score
   ├─ 5. Stage 2 Phase C    SurfaceRefiner::refine_batch（1 バッチ）→ fuse_path_score で 1 本選択
-  └─ 6. 候補組み立て       convert / segments / candidates_for
+  ├─ 6. スパン差し替え     勝者の各文節を p_err と cand_logits で局所編集（追加 forward なし）
+  └─ 7. 候補組み立て       convert / segments / candidates_for
 ```
 
 ### 3.1 定数（`crates/nayuta-engine/src/lattice.rs`）
@@ -194,6 +198,9 @@ ONNX custom metadata（未設定時の既定値）:
 | `MAX_PATHS` | `4` | Stage 1 から取る経路数（校正済み `cascade_paths`） |
 | `CASCADE_MARGIN` | `2000.0` | 上位 2 本のスコア差がこれ未満なら Stage 2 を起動 |
 | `PATH_COST_DIV` | `500.0` | Stage 1 のコスト差を Refiner のスコア尺度へ写す除数 |
+| `SPAN_COST_DIV` | `2000.0` | スパン差し替えで候補コストを融合スコアへ写す除数 |
+| `SPAN_TAU_ERR` | `0.70` | スパン差し替えを検討する `p_err` の下限 |
+| `SPAN_TAU_MARGIN` | `1.00` | スパン差し替えに要求する融合スコア差 |
 | `CANDIDATES_PER_SPAN` | `8` | 1 文節あたりに Stage 1 から引く候補数 |
 | `CANDIDATES_FOR_READING` | `16` | `candidates_for` が Stage 1 から引く候補数 |
 | `MAX_CANDIDATES` | `8` | 1 文節に返す候補の上限（`BERT_MAX_CANDIDATES` と同値） |
@@ -223,6 +230,18 @@ score = -w_cost * base_cost
 ```
 
 5. 最大スコアの経路を先頭に置き、表記が同じ経路は重複させずに後続へ並べる。勝者の `err_probs` が各文節の曖昧判定に使われる。
+6. 勝者の各文節 `w` について、`p_err[w] >= SPAN_TAU_ERR` なら候補列を融合スコアで並べ直し、差し替えるかを判定する（追加の forward は無し）:
+
+```text
+fused[w][j] = -((cand[w][j].cost - chosen[w].cost) / SPAN_COST_DIV) + gamma_cand * cand_logits[w][j]
+```
+
+- 有効候補（空表記を除く）が 2 件以上、かつ採用表記が候補列にある文節だけが対象
+- `fused` 最大の候補が採用表記と異なり、その差が `SPAN_TAU_MARGIN` 以上のとき差し替える
+- `gamma_cand` は `surface_refiner.onnx` の metadata（既定は無ければ `1.0`、上書きは `NAYUTA_SPAN_GAMMA`）
+- 差し替えた経路を**先頭候補**にし、編集前の勝者経路を 2 番手に残す（フォールバック性の維持）
+- 合成候補（カタカナ・複合数詞・ひらがな読み）は採用表記と同じ基準コストを持つ。`0` を入れると「無料の候補」として最上位に来てしまうため
+- **既定は無効**。有効化は `NAYUTA_SPAN_REPLACE=1`（校正済みの動作点は `SPAN_*` 定数）。dev セットでは効くが凍結セットでは有意な改善にならないため、`SurfaceRefiner` を v2 分割粒度で再学習するまで既定では切っておく（`docs/v2-longtail-improvement.md` §10）
 
 ### 3.4 候補組み立て
 
@@ -321,6 +340,7 @@ nayuta-cli convert --text <reading> [--context <ctx>] [--right-context <ctx>] [-
 nayuta-cli segments --text <reading> [--context <ctx>] [--right-context <ctx>] [--assets <dir>] [--data <dir>] [--json]
 nayuta-cli repl [--assets <dir>] [--data <dir>] [--context <ctx>]        # モデルロードは 1 回のみ
 nayuta-cli parity --input <jsonl|txt> [--assets <dir>] [--data <dir>] [--quiet]   # p50/p95 計測
+nayuta-cli refiner-data --input <corpus.jsonl> --out <jsonl> [--level spans|paths|both] [--paths 4] [--candidates 8] [--cost-div <f64>] [--limit <n>] [--assets <dir>] [--data <dir>]   # Stage 2 の学習データ生成
 nayuta-cli daemon-status [--socket <path>] [--json]
 nayuta-cli user-dict add|remove <reading> <surface> / list / export [--output <file>] / import <file> / clear
 nayuta-cli config show [--json] / path / set <key> <value>
@@ -329,4 +349,10 @@ nayuta-cli learning export [--output <file>] / import <file> / reset
 nayuta-cli update [--check] [--apply] [--prerelease <bool>] [--json]
 ```
 
-`convert` / `segments` / `repl` / `parity` はエンジンをインプロセスで開き、`--data` を省略すると `NAYUTA_DATA_DIR` → `dirs::data_dir()` の順で解決する。`user-dict` / `config` / `learning` / `daemon-status` はデーモンへ IPC する（`--socket` か `NAYUTA_SOCKET_PATH`）。
+`refiner-data` は行の `words`（`[読み, 表記]` の列）から正解を作り、Stage 1 n-best の文節候補と局所スコアを
+`train_surface_refiner.py` / `train_refiner_paths.py` が読む JSONL へ書き出す
+（`crates/nayuta-engine/src/refiner_data.rs`、手順は `docs/v2-longtail-improvement.md` §5.2.1）。
+スコアは実行時と同じ尺度にする: 文節は `s1_scores = -(cost - chosen_cost) / SPAN_COST_DIV`、
+経路は `base_cost = (paths[0].total_score - total_score) / PATH_COST_DIV`（上記 4. と同じ式）。
+
+`convert` / `segments` / `repl` / `parity` / `refiner-data` はエンジンをインプロセスで開き、`--data` を省略すると `NAYUTA_DATA_DIR` → `dirs::data_dir()` の順で解決する。`user-dict` / `config` / `learning` / `daemon-status` はデーモンへ IPC する（`--socket` か `NAYUTA_SOCKET_PATH`）。

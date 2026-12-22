@@ -6,7 +6,9 @@ use std::time::Instant;
 
 use clap::{Parser, Subcommand};
 use nayuta_client::{ClientConfig, NayutaClient};
-use nayuta_engine::{open_engine, Converter, NayutaEngine, Segment};
+use nayuta_engine::{
+    open_engine, path_sample, span_sample, Converter, NayutaEngine, Segment,
+};
 use nayuta_proto::{default_config_path, AutoEnglishConfig, EngineStatus, Response, UserPos};
 use nayuta_updater::{apply_update, check_for_updates, UpdaterConfig};
 use serde::{Deserialize, Serialize};
@@ -148,6 +150,40 @@ enum Command {
         /// Print only the summary, not every conversion.
         #[arg(long)]
         quiet: bool,
+    },
+    /// Write Stage 2 (`SurfaceRefiner`) training data as JSONL (`docs/v2-longtail-improvement.md` §5.2).
+    RefinerData {
+        /// Corpus JSONL: one `{"read": ..., "words": [[reading, surface], ...]}` per line
+        /// (`data/dev/valid.jsonl` works as-is). `ctx` is optional.
+        #[arg(long)]
+        input: PathBuf,
+        /// Output JSONL (`-` for stdout).
+        #[arg(long)]
+        out: PathBuf,
+        /// Stage 1 n-best paths to record.
+        #[arg(long, default_value_t = 4)]
+        paths: usize,
+        /// Candidates per span (`train_surface_refiner.py`'s `MAX_K`).
+        #[arg(long, default_value_t = 8)]
+        candidates: usize,
+        /// Record kind: `spans` (`train_surface_refiner.py`), `paths`
+        /// (`train_refiner_paths.py`) or `both` (one file; each loader skips the other's rows).
+        /// `paths` drops sentences whose reference surface is absent from the Stage 1 n-best.
+        #[arg(long, default_value = "spans")]
+        level: String,
+        /// Stop after N sentences (0 = all).
+        #[arg(long, default_value_t = 0)]
+        limit: usize,
+        /// `span_scores` divisor: `-(cost - chosen_cost) / SPAN_COST_DIV`
+        /// (defaults to the runtime `SPAN_COST_DIV`).
+        #[arg(long)]
+        cost_div: Option<f64>,
+        /// Assets directory.
+        #[arg(long)]
+        assets: Option<PathBuf>,
+        /// Data directory.
+        #[arg(long)]
+        data: Option<PathBuf>,
     },
 }
 
@@ -447,6 +483,126 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
     }
     let rank = (p * sorted.len() as f64).ceil() as usize;
     sorted[rank.saturating_sub(1).min(sorted.len() - 1)]
+}
+
+/// One corpus row for `refiner-data`.
+#[derive(Debug, Deserialize)]
+struct RefinerDataInput {
+    read: String,
+    #[serde(default)]
+    words: Vec<(String, String)>,
+    #[serde(default)]
+    ctx: String,
+}
+
+/// `refiner-data`: Stage 1 の n-best から Stage 2 の学習データを作る。
+///
+/// 正解は `words`（読みと表記の列）から作る。`words` が無い行と、読みの連結が
+/// `read` と一致しない行は捨てる（`docs/v2-longtail-improvement.md` §5.2）。
+#[allow(clippy::too_many_arguments)]
+fn cmd_refiner_data(
+    input: PathBuf,
+    out: PathBuf,
+    paths: usize,
+    candidates: usize,
+    level: &str,
+    limit: usize,
+    cost_div: Option<f64>,
+    assets: Option<PathBuf>,
+    data: Option<PathBuf>,
+) -> Result<(), String> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Level {
+        Spans,
+        Paths,
+        Both,
+    }
+    let level = match level {
+        "spans" => Level::Spans,
+        "paths" => Level::Paths,
+        "both" => Level::Both,
+        other => return Err(format!("--level must be spans/paths/both: {other}")),
+    };
+    let cost_div = cost_div.unwrap_or(nayuta_engine::lattice::SPAN_COST_DIV);
+    if !(cost_div.is_finite() && cost_div > 0.0) {
+        return Err(format!("--cost-div must be positive: {cost_div}"));
+    }
+
+    let text = std::fs::read_to_string(&input)
+        .map_err(|e| format!("failed to read {}: {e}", input.display()))?;
+    let engine = load(assets, data)?;
+
+    let mut sentences = 0usize;
+    let mut written_spans = 0usize;
+    let mut written_paths = 0usize;
+    let mut skipped = 0usize;
+    let mut skipped_paths = 0usize;
+    let mut spans_out = 0usize;
+    let mut err_spans = 0usize;
+    let mut lines: Vec<String> = Vec::new();
+    for (number, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let row: RefinerDataInput = serde_json::from_str(line)
+            .map_err(|e| format!("{}:{}: {e}", input.display(), number + 1))?;
+        let joined: String = row.words.iter().map(|(read, _)| read.as_str()).collect();
+        if row.words.is_empty() || joined != row.read {
+            skipped += 1;
+            continue;
+        }
+        let gold: String = row.words.iter().map(|(_, surface)| surface.as_str()).collect();
+        let stage1 = engine.refiner_training_paths(&row.read, &row.ctx, paths, candidates);
+        if stage1.is_empty() {
+            skipped += 1;
+            continue;
+        }
+        let top = &stage1[0];
+        if level != Level::Paths {
+            let sample = span_sample(&row.ctx, &row.read, &gold, top, &row.words, cost_div, candidates);
+            for segment in &sample.segments {
+                spans_out += 1;
+                err_spans += usize::from(segment.is_err != 0);
+            }
+            lines.push(serde_json::to_string(&sample).map_err(|e| e.to_string())?);
+            written_spans += 1;
+        }
+        if level != Level::Spans {
+            match path_sample(&row.ctx, &row.read, &gold, &stage1, candidates) {
+                Some(sample) => {
+                    lines.push(serde_json::to_string(&sample).map_err(|e| e.to_string())?);
+                    written_paths += 1;
+                }
+                None => skipped_paths += 1,
+            }
+        }
+        sentences += 1;
+        if limit > 0 && sentences >= limit {
+            break;
+        }
+    }
+
+    let body = if lines.is_empty() {
+        String::new()
+    } else {
+        let mut body = lines.join("\n");
+        body.push('\n');
+        body
+    };
+    if out.as_os_str() == "-" {
+        print!("{body}");
+    } else {
+        std::fs::write(&out, body)
+            .map_err(|e| format!("failed to write {}: {e}", out.display()))?;
+    }
+    eprintln!(
+        "refiner-data: sentences={sentences} spans={written_spans} paths={written_paths} \
+         skipped={skipped} skipped_paths={skipped_paths} span_rows={spans_out} \
+         err_spans={err_spans} cost_div={cost_div} out={}",
+        out.display()
+    );
+    Ok(())
 }
 
 fn cmd_parity(
@@ -907,6 +1063,19 @@ fn main() {
             prerelease,
             json,
         } => cmd_update(check, apply, prerelease, json),
+        Command::RefinerData {
+            input,
+            out,
+            paths,
+            candidates,
+            level,
+            limit,
+            cost_div,
+            assets,
+            data,
+        } => cmd_refiner_data(
+            input, out, paths, candidates, &level, limit, cost_div, assets, data,
+        ),
         Command::Parity {
             input,
             assets,

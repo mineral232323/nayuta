@@ -97,6 +97,24 @@ fn converts_known_readings_with_the_v2_hybrid() {
 
     // 空読みは空。
     assert!(engine.convert("", "").is_empty());
+
+    // 全角カタカナ・半角カタカナ・全角数字はひらがな・半角数字に正規化して変換できる。
+    let hira = engine.convert("こうさい", "");
+    assert_eq!(engine.convert("コウサイ", ""), hira);
+    assert_eq!(engine.convert("ｺｳｻｲ", ""), hira);
+    assert_eq!(
+        engine.convert("２０２６ねん", ""),
+        engine.convert("2026ねん", "")
+    );
+    // 半角濁点結合（`ｶﾞ` 2 文字 → `が` 1 文字）でも Segment の範囲は元読み文字数に揃う。
+    let half_segs = engine.segments("ｶﾞｯｺｳ", "");
+    assert!(!half_segs.is_empty());
+    assert_eq!(half_segs.first().map(|s| s.start), Some(0));
+    assert_eq!(half_segs.last().map(|s| s.end), Some("ｶﾞｯｺｳ".chars().count()));
+    assert!(
+        half_segs[0].candidates.iter().any(|s| s == "学校"),
+        "got {half_segs:?}"
+    );
 }
 
 #[test]

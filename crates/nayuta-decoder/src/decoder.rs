@@ -2041,12 +2041,30 @@ impl NayutaEngine {
                 for entry_idx in entry_start..entry_end {
                     let entry = self.index.entry(entry_idx as usize);
                     let mut word_cost = entry.word_cost;
-                    if params.single_char_cost_floor > 0
-                        && word_cost < params.single_char_cost_floor
-                        && self.index.surface(entry.surface_id).chars().count() == 1
+                    if params.single_char_cost_floor > 0 && word_cost < params.single_char_cost_floor
                     {
                         // `区` (cost 1) must not outbid `矩形` by splitting 矩形状.
-                        word_cost = params.single_char_cost_floor;
+                        //
+                        // 下限は「1 文字の漢字で、かつ自立語」に限る。助詞・機能語や
+                        // ひらがな素通しの表記まで持ち上げると連接コストが壊れ、
+                        // `bench500` の Stage 1 が 77.6% -> 52.8% まで落ちる。
+                        let surf = self.index.surface(entry.surface_id);
+                        let mut chars = surf.chars();
+                        let is_single_kanji = match (chars.next(), chars.next()) {
+                            (Some(ch), None) => {
+                                !('\u{3041}'..='\u{30FF}').contains(&ch) && !is_punct_char(ch)
+                            }
+                            _ => false,
+                        };
+                        let is_func = self
+                            .pos_is_func
+                            .get(entry.left_id as usize)
+                            .copied()
+                            .unwrap_or(0)
+                            != 0;
+                        if is_single_kanji && !is_func {
+                            word_cost = params.single_char_cost_floor;
+                        }
                     }
                     let edge = LatticeEdge {
                         start,
