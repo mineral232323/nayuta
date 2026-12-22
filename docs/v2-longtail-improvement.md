@@ -652,3 +652,30 @@ dev セットの読みと重複する 2,858 行を除外し、読み長 2〜48�
 **結論**: HF ベースからの 30 万文では出荷物に届かない。§5.3 の警告どおり、**Phase C の `.pt` を
 用意するのが前提**で、それが無い限り `NAYUTA_SPAN_REPLACE` の既定化も含めて前に進めない。
 計測手順は `.cache/refiner-corpus/{gen,gate}.sh` に残してあり、`.pt` が手に入れば同じ手順で再測定できる。
+
+### 10.6 出荷 `.pt` の復元（`train/import_refiner_onnx.py`）
+
+§10.5 の「開始点が無い」に対する回避策。出荷物は int8 の `.onnx` だけだが、その ONNX には
+量子化済みの重みが入っているので、**逆算して `.pt` に戻せる**（2026-12-22 に実装・検証）。
+
+```bash
+python -m train.import_refiner_onnx \
+    --onnx <surface_refiner.onnx> --out logs/refiner_v2/refiner_imported.pt
+```
+
+- `torch.onnx.export` はモジュール名をノード名に残す（`/encoder/layers.0/attn/Wqkv/MatMul_quant`）。
+  量子化された層は `onnx::MatMul_<id>_quantized` / `_scale` / `_zero_point` の 3 つ組から
+  `(q - zero_point) * scale` で float に戻す（重みは `(in, out)` なので転置する）。
+  量子化から除外された層（`mlp/Wo`・各 head・`read_proj` / `cand_proj`）は fp32 のまま入っている。
+- `path_w_*` / `gamma_cand` はメタデータに `exp` 後の値が入っているので `log` で戻す。
+- 復元結果は **出荷物とほぼ等価**: 復元 `.pt` を書き出した ONNX と元 ONNX の出力差は
+  `err_logits` 0.14 / `cand_logits` 0.26 / `path_logits` 0.04（int8 → dequant → int8 の二重量子化ぶん）。
+
+> [!IMPORTANT]
+> **語彙 ID を合わせないと評価を誤る。** 出荷 `surface_refiner.onnx` は語彙剪定後（`vocab_size=49257`、
+> ID は剪定後の連番）だが、剪定前の ONNX は `102400` 語彙（元の ID）で動く。剪定前 ONNX に
+> 出荷 `unigram_vocab.tsv`（49257 行）を渡すと ID がずれて bench500 が **380/500** まで落ちる。
+> `train/export_unigram_vocab.py` 相当の**剪定前 TSV（102400 行）**を渡すと **400/500** で出荷（401/500）と一致する。
+> 復元 `.pt` で評価するときは剪定前の TSV を用意すること。
+
+復元した `.pt` を使えば「HF ベースからの再学習」ではなく**出荷物の続きからの FT**になる（§5.3 の本来の形）。
