@@ -738,7 +738,7 @@ dependencies = [
 
 [[package]]
 name = "nayuta-android-jni"
-version = "0.3.15"
+version = "0.3.16"
 dependencies = [
  "jni",
  "nayuta-engine",
@@ -754,7 +754,7 @@ dependencies = [
 
 [[package]]
 name = "nayuta-cli"
-version = "0.3.15"
+version = "0.3.16"
 dependencies = [
  "clap",
  "nayuta-client",
@@ -770,7 +770,7 @@ dependencies = [
 
 [[package]]
 name = "nayuta-client"
-version = "0.3.15"
+version = "0.3.16"
 dependencies = [
  "interprocess",
  "nayuta-proto",
@@ -779,7 +779,7 @@ dependencies = [
 
 [[package]]
 name = "nayuta-client-ffi"
-version = "0.3.15"
+version = "0.3.16"
 dependencies = [
  "cbindgen",
  "nayuta-client",
@@ -790,7 +790,7 @@ dependencies = [
 
 [[package]]
 name = "nayuta-daemon"
-version = "0.3.15"
+version = "0.3.16"
 dependencies = [
  "clap",
  "interprocess",
@@ -810,7 +810,7 @@ dependencies = [
 
 [[package]]
 name = "nayuta-engine"
-version = "0.3.15"
+version = "0.3.16"
 dependencies = [
  "dirs",
  "flate2",
@@ -830,7 +830,7 @@ dependencies = [
 
 [[package]]
 name = "nayuta-ibus"
-version = "0.3.15"
+version = "0.3.16"
 dependencies = [
  "clap",
  "futures-util",
@@ -846,7 +846,7 @@ dependencies = [
 
 [[package]]
 name = "nayuta-proto"
-version = "0.3.15"
+version = "0.3.16"
 dependencies = [
  "interprocess",
  "libc",
@@ -858,7 +858,7 @@ dependencies = [
 
 [[package]]
 name = "nayuta-runtime"
-version = "0.3.15"
+version = "0.3.16"
 dependencies = [
  "nayuta-engine",
  "nayuta-proto",
@@ -871,7 +871,7 @@ dependencies = [
 
 [[package]]
 name = "nayuta-session"
-version = "0.3.15"
+version = "0.3.16"
 dependencies = [
  "nayuta-engine",
  "nayuta-proto",
@@ -879,7 +879,7 @@ dependencies = [
 
 [[package]]
 name = "nayuta-tsf"
-version = "0.3.15"
+version = "0.3.16"
 dependencies = [
  "nayuta-client",
  "nayuta-proto",
@@ -890,7 +890,7 @@ dependencies = [
 
 [[package]]
 name = "nayuta-updater"
-version = "0.3.15"
+version = "0.3.16"
 dependencies = [
  "hex",
  "nayuta-client",
@@ -906,7 +906,7 @@ dependencies = [
 
 [[package]]
 name = "nayuta_decoder"
-version = "0.3.15"
+version = "0.3.16"
 
 [[package]]
 name = "ndarray"
