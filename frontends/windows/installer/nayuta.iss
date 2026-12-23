@@ -11,10 +11,10 @@
 
 #define AppName "Nayuta"
 #ifndef AppVersion
-  #define AppVersion "0.3.17"
+  #define AppVersion "0.3.18"
 #endif
 #ifndef AppNumericVersion
-  #define AppNumericVersion "0.3.17.0"
+  #define AppNumericVersion "0.3.18.0"
 #endif
 #define AppPublisher "Nayuta"
 #define AppExeName "nayuta-settings.exe"
