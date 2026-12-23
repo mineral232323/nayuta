@@ -64,8 +64,8 @@ android {
         applicationId = "com.nayuta.ime"
         minSdk = 26
         targetSdk = 35
-        versionCode = 42
-        versionName = "0.3.16"
+        versionCode = 43
+        versionName = "0.3.17"
 
         // ONNX Runtime のネイティブライブラリを全 ABI 分入れると APK が膨らむため arm64 に絞る
         ndk {
