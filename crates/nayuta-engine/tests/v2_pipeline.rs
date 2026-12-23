@@ -344,7 +344,7 @@ fn user_dictionary_pos_and_prefer_top() {
 }
 
 #[test]
-fn choice_learner_reorders_and_persists() {
+fn semantic_learner_reorders_and_persists() {
     let fixture = fixture();
     let engine = engine(&fixture);
     // 学習は既定で無効。
@@ -362,16 +362,15 @@ fn choice_learner_reorders_and_persists() {
     assert_eq!(engine.online_update_count(), 2);
 
     let after = engine.segments("きょう", "");
-    assert_eq!(after[0].candidates[0], "京", "採用表記は 0 番のまま");
     assert_eq!(
-        after[0].candidates[1], "強",
-        "確定履歴のボーナスで候補順が変わる: {:?}",
+        after[0].candidates[0], "強",
+        "学習したコストが Stage 1 に入り、採用表記も動く: {:?}",
         after[0].candidates
     );
 
     // JSON は往復し、開き直しても学習が残る。
     let exported = engine.export_online_learning_json().unwrap();
-    assert!(exported.contains("nayuta-choice-learner"));
+    assert!(exported.contains("nayuta-semantic-learner"));
     let reopened = NayutaEngine::open(EngineConfig {
         assets_dir: Some(fixture.assets.clone()),
         data_dir: Some(fixture.data.clone()),
@@ -383,7 +382,7 @@ fn choice_learner_reorders_and_persists() {
     reopened.reset_online_learning().unwrap();
     assert_eq!(reopened.online_update_count(), 0);
     assert_eq!(reopened.import_online_learning_json(&exported).unwrap(), 2);
-    // 旧形式は安全に拒否する。
+    // 旧 v1 形式は安全に拒否する。
     assert!(reopened
         .import_online_learning_json(r#"{"type":"nayuta-online-learner","version":1}"#)
         .is_err());
@@ -463,4 +462,145 @@ fn converter_trait_object_is_usable() {
     converter.learn("", "きょう", &["京".to_string(), "今日".to_string()], 1);
     assert_eq!(engine.online_update_count(), 0, "学習は既定で無効");
     assert!(Path::new(engine.assets_dir()).is_dir());
+}
+
+#[test]
+fn a_correction_changes_the_first_candidate() {
+    let fixture = fixture();
+    let engine = engine(&fixture);
+    engine.set_online_learning_enabled(true);
+
+    // 既定は 京(900) が最安。
+    assert_eq!(engine.convert("きょう", "").first().unwrap(), "京");
+
+    // 京 -> 今日 に 3 回訂正する。文脈なし（gamma = 0）なので Δb だけが動く。
+    let candidates = vec!["京".to_string(), "今日".to_string(), "強".to_string()];
+    for _ in 0..3 {
+        engine.learn("", "きょう", &candidates, 1);
+    }
+    assert_eq!(engine.online_update_count(), 3);
+
+    let converted = engine.convert("きょう", "");
+    assert_eq!(
+        converted.first().map(String::as_str),
+        Some("今日"),
+        "learned base-cost bias should reorder the first candidate: {converted:?}"
+    );
+    // 候補一覧も学習後のコスト順になる。
+    assert_eq!(engine.candidates_for("きょう").first().unwrap(), "今日");
+}
+
+#[test]
+fn an_unconfirmed_known_word_is_not_learned() {
+    let fixture = fixture();
+    let engine = engine(&fixture);
+    engine.set_online_learning_enabled(true);
+
+    let candidates = vec!["京".to_string(), "今日".to_string()];
+    for _ in 0..5 {
+        engine.learn("", "きょう", &candidates, 0);
+    }
+    // 1 位のまま確定した既知語は、ベクトルもコストも書き換えない。
+    assert_eq!(engine.online_update_count(), 0);
+    assert!(!fixture.data.join("semantic_learner.json").exists());
+    assert_eq!(engine.convert("きょう", "").first().unwrap(), "京");
+}
+
+#[test]
+fn a_user_dictionary_word_enters_the_stage1_lattice() {
+    let fixture = fixture();
+    let engine = engine(&fixture);
+
+    // 辞書に無い読みは 1 文字ずつ OOV になる。
+    assert_eq!(engine.convert("なゆた", "").first().unwrap(), "なゆた");
+
+    engine.add_user_entry("なゆた", "那由多").unwrap();
+    // ユーザー辞書語が Stage 1 のラティスに載り、既定の変換結果になる。
+    assert_eq!(
+        engine.convert("なゆた", "").first().unwrap(),
+        "那由多",
+        "the user dictionary word should be a Stage 1 edge"
+    );
+
+    // 辞書から消すと元に戻る（オーバーレイも作り直される）。
+    engine.remove_user_entry("なゆた", "那由多").unwrap();
+    assert_eq!(engine.convert("なゆた", "").first().unwrap(), "なゆた");
+}
+
+#[test]
+fn learning_can_be_disabled_without_losing_the_user_dictionary() {
+    let fixture = fixture();
+    let engine = engine(&fixture);
+    engine.add_user_entry("なゆた", "那由多").unwrap();
+    engine.set_online_learning_enabled(true);
+    let candidates = vec!["京".to_string(), "今日".to_string()];
+    engine.learn("", "きょう", &candidates, 1);
+    assert_eq!(engine.online_update_count(), 1);
+
+    // 学習を切ると学習分は反映されないが、辞書語は残る。
+    engine.set_online_learning_enabled(false);
+    assert_eq!(engine.convert("きょう", "").first().unwrap(), "京");
+    assert_eq!(engine.convert("なゆた", "").first().unwrap(), "那由多");
+
+    // 学習データ自体は消えていない。
+    assert_eq!(engine.online_update_count(), 1);
+}
+
+#[test]
+fn learned_dynamic_word_keeps_realistic_base_cost_and_clears_with_user_dict() {
+    let fixture = fixture();
+    let engine = engine(&fixture);
+    engine.set_online_learning_enabled(true);
+    engine.set_user_dict_prefer_top(false);
+    engine
+        .add_user_entry_with_pos("きょう", "協", UserPos::Noun)
+        .unwrap();
+
+    // 1 回訂正しても動的語のコストは `USER_CONTEXTUAL_WORD_COST(4200) - 280 = 3920` であり、
+    // `1` のような極小コストに崩壊して 京(900)/今日(1200)/強(1500) を追い抜かない。
+    engine.learn(
+        "",
+        "きょう",
+        &["京".to_string(), "今日".to_string(), "強".to_string(), "協".to_string()],
+        3,
+    );
+    assert_eq!(
+        engine.convert("きょう", "").first().map(String::as_str),
+        Some("京"),
+        "dynamic contextual word must not collapse to cost 1"
+    );
+    let cands = engine.candidates_for("きょう");
+    assert_eq!(cands[0], "京");
+    assert_eq!(cands[1], "今日");
+    assert_eq!(cands[2], "強");
+    assert_eq!(cands[3], "協");
+
+    // 辞書外語を学習しても `clear_user_dict` で学習側まで連動削除される。
+    engine
+        .add_user_entry_with_pos("なゆた", "那由多", UserPos::ProperNoun)
+        .unwrap();
+    engine.learn(
+        "",
+        "なゆた",
+        &["なゆた".to_string(), "那由多".to_string()],
+        1,
+    );
+    assert_eq!(engine.convert("なゆた", "").first().unwrap(), "那由多");
+    engine.clear_user_dict().unwrap();
+    assert_eq!(engine.convert("なゆた", "").first().unwrap(), "なゆた");
+}
+
+#[test]
+fn unindexed_known_word_at_rank_zero_does_not_warm_up() {
+    let fixture = fixture();
+    let engine = engine(&fixture);
+    engine.set_online_learning_enabled(true);
+
+    // テストバンドルは SEM_VOCAB = 0 のため全既知語が `sem_id == -1` だが、
+    // `.nv2b` に収録済みの語を 1 位のまま確定しても学習しない。
+    for _ in 0..3 {
+        engine.learn("は", "きょう", &["京".to_string(), "今日".to_string()], 0);
+    }
+    assert_eq!(engine.online_update_count(), 0);
+    assert!(!fixture.data.join("semantic_learner.json").exists());
 }

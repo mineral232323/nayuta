@@ -201,6 +201,7 @@ pub extern "system" fn Java_com_nayuta_ime_rust_NayutaRustBridge_nativeProcessAc
     action_json: JString<'local>,
     left_context: JString<'local>,
     right_context: JString<'local>,
+    inhibit_learning: jboolean,
 ) -> jstring {
     let text = guard(
         bridge::error_ui_json("panic in nativeProcessActionJson"),
@@ -214,6 +215,7 @@ pub extern "system" fn Java_com_nayuta_ime_rust_NayutaRustBridge_nativeProcessAc
                 &action_json,
                 left.as_deref(),
                 right.as_deref(),
+                inhibit_learning != 0,
             )
         },
     );

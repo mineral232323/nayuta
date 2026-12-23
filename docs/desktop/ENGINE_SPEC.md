@@ -9,7 +9,7 @@
 - `crates/nayuta-engine/src/brackets.rs` — 括弧の別表記（`（` を変換すると `「` `『` `【` … が候補に出る）
 - `crates/nayuta-engine/src/user_dict.rs` — 品詞付き `UserDictionary`
 - `crates/nayuta-engine/src/english_words.rs` — 英単語予測・スペル補完
-- `crates/nayuta-engine/src/bert/{boundary.rs,refiner.rs,learner.rs}` — 境界モデル・Stage 2 Refiner・`ChoiceLearner`
+- `crates/nayuta-engine/src/bert/{boundary.rs,refiner.rs,learner.rs}` — 境界モデル・Stage 2 Refiner・`SemanticLearner`
 - `crates/nayuta-decoder/src/{bundle.rs,decoder.rs,index.rs,colloc.rs,simd.rs}` — Stage 1 デコーダ
 
 旧 v1（`dict/lexicon.ndict` / `dict/bigram.bin` / `model/scorer.onnx` / `model/vocab.txt` を前提とした `.ndict` + Bigram 誘導ビーム + 1 段目 `BertScorer` + `OnlineLearner`）は**廃止済み**で、`nayuta-engine` はこれらのファイルを読み込まない。`model/vocab.txt` だけは Refiner が `vocab_type = "char"` のときに限り読む。
@@ -73,7 +73,7 @@ pub struct EngineConfig {
 | 状態 | `assets_dir()`, `data_dir()`, `bundle_path()`, `has_scorer()`, `has_boundary_model()`, `has_refiner()`, `supports_online_learning()`, `online_update_count()`, `user_dict_len()`, `english_word_count()` |
 | 実行時トグル | `set_english_enabled()`, `set_surface_refiner_enabled()`, `set_online_learning_enabled()`, `set_user_dict_prefer_top()` と各 `is_*()` |
 | ユーザー辞書 | `add_user_entry()`, `add_user_entry_with_pos()`, `set_user_entry_pos()`, `remove_user_entry()`, `user_dict_entries()`, `user_dict_entries_with_pos()`, `user_dict_all_entries()`, `user_dict_all_entries_with_pos()`, `import_user_dict_tsv()`, `export_user_dict_tsv()`, `clear_user_dict()` |
-| 確定履歴 | `reset_online_learning()`, `export_online_learning_json()`, `import_online_learning_json()`（JSON は `choice_learner.json` と同形式） |
+| 確定履歴 | `reset_online_learning()`, `export_online_learning_json()`, `import_online_learning_json()`（JSON は `semantic_learner.json` と同形式） |
 | 英単語 | `read_user_english_words()`, `write_user_english_words()` |
 
 `has_scorer()` は互換 API で、意味は「境界カタカナモデル **または** Stage 2 Refiner が載っているか」（`has_boundary_model() || has_refiner()`）。
@@ -280,28 +280,42 @@ score = -w_cost * base_cost
 
 ---
 
-## 6. 確定履歴学習（`ChoiceLearner`）
+## 6. 確定履歴学習（`SemanticLearner`）
 
-旧 `OnlineLearner`（`scorer.onnx` の `phi` 依存）を置き換えた、文脈付きの選択回数カウンタ。
+旧 `ChoiceLearner`（選択回数のカウント）を置き換えた、Stage 1 のスコアに直接効く学習器。
+詳細は [../online-learning.md](../online-learning.md)、設計は
+[../stage1-semantic-learning.md](../stage1-semantic-learning.md)。
 
-- 保存先: `<data_dir>/choice_learner.json`。原子的保存（temp file + rename）。
-- 定数: `STATE_KIND = "nayuta-choice-learner"`、`STATE_VERSION = 1`、`MAX_ENTRIES = 4096`（超過時は `updatedAt` が古い順に捨てる LRU）、`BONUS_PER_CHOICE = 0.4`、`BONUS_MAX = 2.0`。
-- 記録は `online_learning` 有効時のみ。`reading` が空・`chosen` が空・`reading == chosen`・候補が 1 件以下・フィールドが 64 文字超のときは記録しない。
-- ボーナスは `(直前語, 読み, 表記)` の一致で引き、`min(count * 0.4, 2.0)`。呼び出し側の文脈が記録時の「直前語」を末尾に含んでいれば同じ文脈とみなす。ボーナスは文節候補の並べ替えキーになる（`build_segment_candidates` の `bonus`）。
-- JSON 形式（`choice_learner.json` と `LearningExport` の応答は同一形式）:
+- 保存先: `<data_dir>/semantic_learner.json`。原子的保存（temp file + sync_all + rename）。
+- 定数: `STATE_KIND = "nayuta-semantic-learner"`、`STATE_VERSION = 1`、`MAX_ENTRIES = 4096`、
+  `ETA_V = 0.35`、`ETA_WARM = 0.25`、`BETA = 0.35`、`LAMBDA_V = 0.01`、`LAMBDA_B = 0.02`、
+  `TAU_V = 0.35`、`M_MAX = 0.60`、`R_KNOWN = 1.2` / `R_UNK = 1.5` / `R_LOSE = 0.8`、
+  `DELTA_B_BASE = 280`、`B_RANGE = [-1200, +800]`、`WARMUP_COUNT = 5`。
+- 語 `(読み, 表記)` ごとに `delta_v: [f32; 128]` と `delta_cost: f32` を持つ。
+  実効ベクトルは既知語 `normalize(v0 + dv)`、未知語 `dv / max(|dv|, 0.35)`。
+- 更新は誤り駆動（`chosen > 0`）。 `gamma` が高いほど `delta_v` 主導、低いほど
+  `delta_cost` 主導になる。 1 位のまま確定した既知語は書き換えない。
+- 反映は `DecodeOverlay`（`UserDictionary` と合わせて `Arc` でキャッシュ）経由。
+  仮想 `sem_id = static_vocab + row` を振るので、静的 Int8 カーネルは無変更。
+  再構築はエンジン初期化・学習更新・辞書変更・`online_learning` / `user_dict_prefer_top`
+  の切り替え時のみ。
+- JSON 形式（`LearningExport` の応答と同一）:
 
 ```json
 {
-  "type": "nayuta-choice-learner",
+  "type": "nayuta-semantic-learner",
   "version": 1,
+  "dim": 128,
   "updateCount": 12,
   "entries": [
-    { "previous": "きょうは", "reading": "いいてんき", "chosen": "いい天気", "count": 3, "updatedAt": 1700000000000 }
+    { "reading": "きしゃ", "surface": "汽車", "deltaCost": -106.4, "dvF16": "00003432...", "posCount": 2, "negCount": 1, "updatedAt": 1700000000000 }
   ]
 }
 ```
 
-- 旧 `nayuta-online-learner` 形式は `import_json` が `false` を返して拒否し、現在の状態は変えない（`import_online_learning_json` はエラーにする）。
+- 旧 `nayuta-choice-learner` は選択回数から初期 `deltaCost` へ片道移行して受理する。
+  旧 `nayuta-online-learner` は `import_json` が `false` を返して拒否し、状態を変えない
+  （`import_online_learning_json` はエラーにする）。
 
 ---
 

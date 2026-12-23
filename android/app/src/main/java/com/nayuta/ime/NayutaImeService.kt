@@ -1871,8 +1871,10 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
             return
         }
         val action = InputActions.suggestEnglish(word, ENGLISH_CANDIDATE_LIMIT)
+        val inhibitLearning = isSensitiveField()
         runOnWorker {
-            val update = NayutaRustBridge.processAction(session, action)
+            val update =
+                NayutaRustBridge.processAction(session, action, inhibitLearning = inhibitLearning)
             val items = update.candidates?.surfaces.orEmpty()
             uiHandler.post {
                 englishCandidates = items
@@ -1985,8 +1987,19 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         // 周辺文脈はメインスレッドでしか読めないので、積む前に控える
         val left = leftContext()
         val right = rightContext()
+        // 機密欄（パスワード・シークレットモード等）では Rust 側でも学習・辞書登録を止める
+        val inhibitLearning = isSensitiveField()
         runOnWorker {
-            val updates = actions.map { NayutaRustBridge.processAction(session, it, left, right) }
+            val updates =
+                actions.map {
+                    NayutaRustBridge.processAction(
+                        session,
+                        it,
+                        left,
+                        right,
+                        inhibitLearning = inhibitLearning,
+                    )
+                }
             val snapshot = NayutaRustBridge.sessionSnapshot(session)
             uiHandler.post {
                 // ライブ変換の結果は、より新しい入力が積まれていたら捨てる
@@ -2017,18 +2030,33 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         if (session == NayutaRustBridge.INVALID_HANDLE) return null
         if (Thread.currentThread() === sessionThread) {
             // ワーカー自身から呼ばれたら積まずに実行する（デッドロック回避）
-            return NayutaRustBridge.processAction(session, action, leftContext(), rightContext())
+            return NayutaRustBridge.processAction(
+                session,
+                action,
+                leftContext(),
+                rightContext(),
+                inhibitLearning = isSensitiveField(),
+            )
         }
         val executor = sessionExecutor ?: return null
         val generation = ++actionGeneration
         val left = leftContext()
         val right = rightContext()
+        val inhibitLearning = isSensitiveField()
         val updateRef = AtomicReference<UiUpdate?>(null)
         val snapshotRef = AtomicReference<SessionSnapshot?>(null)
         val latch = CountDownLatch(1)
         executor.execute {
             try {
-                updateRef.set(NayutaRustBridge.processAction(session, action, left, right))
+                updateRef.set(
+                    NayutaRustBridge.processAction(
+                        session,
+                        action,
+                        left,
+                        right,
+                        inhibitLearning = inhibitLearning,
+                    ),
+                )
                 snapshotRef.set(NayutaRustBridge.sessionSnapshot(session))
             } finally {
                 latch.countDown()

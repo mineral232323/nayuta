@@ -6,4 +6,5 @@ pub mod decoder;
 pub mod ffi;
 pub mod index;
 pub mod jni;
+pub mod overlay;
 pub mod simd;

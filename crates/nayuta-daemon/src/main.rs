@@ -33,7 +33,7 @@ struct Cli {
     /// Assets directory containing `dict/` and `model/`.
     #[arg(long, value_name = "DIR")]
     assets: Option<PathBuf>,
-    /// Data directory for `user_dict.tsv` and `choice_learner.json`.
+    /// Data directory for `user_dict.tsv` and `semantic_learner.json`.
     #[arg(long, value_name = "DIR")]
     data: Option<PathBuf>,
     /// Live-conversion delay in milliseconds (0 disables it).

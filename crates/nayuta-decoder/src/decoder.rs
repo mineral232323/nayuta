@@ -6,6 +6,7 @@ use std::sync::OnceLock;
 use crate::bundle::{param, Bundle, BundleError, Table};
 use crate::colloc::SparseCollocation;
 use crate::index::RustReadingIndex;
+use crate::overlay::DecodeOverlay;
 use crate::simd::{
     active_simd_kind, dot_i8, quantize_row_i8, score_candidates_i8_batch, SimdKind,
 };
@@ -671,6 +672,16 @@ impl SurfaceHash {
     }
 }
 
+/// 文脈品詞 DP（[`Stage1Engine::solve_context_pos`]）の 1 候補。
+#[derive(Clone, Copy)]
+struct PosCand {
+    /// 静的辞書エントリ index（オーバーレイ動的語は `None`）。
+    entry_idx: Option<usize>,
+    left_id: u16,
+    right_id: u16,
+    word_cost: i32,
+}
+
 /// 表層キーの FNV-1a 64bit ハッシュ（[`crate::index::FnvHasher`] と同じ関数）。
 #[inline]
 fn fnv1a64(bytes: &[u8]) -> u64 {
@@ -875,14 +886,9 @@ impl SemanticTables {
         weight: f32,
         right: bool,
         acc: &mut [f32],
+        overlay: Option<&DecodeOverlay>,
     ) {
-        if sem_id < 0 || (sem_id as usize) >= self.vocab {
-            return;
-        }
         let d = self.dim;
-        let row_idx = sem_id as usize;
-        let off = row_idx * d;
-
         let (mats, mat_k) = if right {
             if let Some(ref mr) = self.m_right {
                 (Some(mr.as_slice()), self.m_right_k)
@@ -894,15 +900,25 @@ impl SemanticTables {
         };
 
         let mut tmp = [0.0f32; 512];
-        let vec_slice: &[f32] = if let Some(ref floats) = self.float_rows {
-            &floats[off..off + d]
+        let vec_slice: &[f32] = if let Some(row) = overlay.and_then(|ov| ov.row(sem_id)) {
+            // 学習で得た仮想語彙は正規化済みの行をそのまま射影する。
+            row
         } else {
-            let scale = self.int8_scales[row_idx];
-            let q = &self.int8_rows[off..off + d];
-            for j in 0..d {
-                tmp[j] = (q[j] as f32) * scale;
+            if sem_id < 0 || (sem_id as usize) >= self.vocab {
+                return;
             }
-            &tmp[..d]
+            let row_idx = sem_id as usize;
+            let off = row_idx * d;
+            if let Some(ref floats) = self.float_rows {
+                &floats[off..off + d]
+            } else {
+                let scale = self.int8_scales[row_idx];
+                let q = &self.int8_rows[off..off + d];
+                for j in 0..d {
+                    tmp[j] = (q[j] as f32) * scale;
+                }
+                &tmp[..d]
+            }
         };
 
         if let Some(m) = mats {
@@ -956,6 +972,7 @@ impl SemanticTables {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_one_side(
         &self,
         ids: &[i32],
@@ -964,17 +981,23 @@ impl SemanticTables {
         distance_decay: bool,
         right: bool,
         raw_out: &mut [f32],
+        overlay: Option<&DecodeOverlay>,
     ) -> f32 {
         raw_out.fill(0.0);
         if ids.is_empty() {
             return 0.0;
         }
         let limit = context_k.min(self.max_k);
+        // 静的語彙に無くても、学習で意味ベクトルを得た語は文脈に寄与する。
+        let indexed = |sid: i32| -> bool {
+            (sid >= 0 && (sid as usize) < self.vocab)
+                || overlay.is_some_and(|ov| ov.row(sid).is_some())
+        };
         if right {
             let take = ids.len().min(limit);
             for pos in 0..take {
                 let sid = ids[pos];
-                if sid < 0 || (sid as usize) >= self.vocab {
+                if !indexed(sid) {
                     continue;
                 }
                 let distance = pos + 1;
@@ -986,7 +1009,7 @@ impl SemanticTables {
                 if is_func[pos] {
                     w *= FUNCTIONAL_WEIGHT;
                 }
-                self.add_scaled_projected_row(sid, distance, w, true, raw_out);
+                self.add_scaled_projected_row(sid, distance, w, true, raw_out, overlay);
             }
         } else {
             let start = ids.len().saturating_sub(limit);
@@ -996,7 +1019,7 @@ impl SemanticTables {
             for pos in 0..len {
                 let idx = len - 1 - pos; // nearest first
                 let sid = slice[idx];
-                if sid < 0 || (sid as usize) >= self.vocab {
+                if !indexed(sid) {
                     continue;
                 }
                 let distance = pos + 1;
@@ -1008,7 +1031,7 @@ impl SemanticTables {
                 if f_slice[idx] {
                     w *= FUNCTIONAL_WEIGHT;
                 }
-                self.add_scaled_projected_row(sid, distance, w, false, raw_out);
+                self.add_scaled_projected_row(sid, distance, w, false, raw_out, overlay);
             }
         }
         l2_norm(raw_out)
@@ -1940,12 +1963,17 @@ impl NayutaEngine {
     /// A span with a single indexed surface (or none) is not a homophone choice,
     /// so paying for the MLP there would only perturb Mozc for nothing.
     fn span_has_competing_homophones(span: &[LatticeEdge], end: usize) -> bool {
-        let mut first_sid: Option<i32> = None;
+        let mut first: Option<(i32, &str)> = None;
         for cand in span {
             if cand.end == end && !cand.unknown && cand.sem_id >= 0 {
-                match first_sid {
-                    None => first_sid = Some(cand.surface_id),
-                    Some(prev) if cand.surface_id != prev => return true,
+                // 合成エッジは `surface_id` が共通なので、表記そのもので区別する。
+                let key = (
+                    cand.surface_id,
+                    cand.synth_surface.as_deref().unwrap_or(""),
+                );
+                match first {
+                    None => first = Some(key),
+                    Some(prev) if prev != key => return true,
                     Some(_) => {}
                 }
             }
@@ -2017,12 +2045,17 @@ impl NayutaEngine {
         params: &DecoderParams,
         boundaries: &[f32],
         katakana_probs: &[f32],
+        overlay: Option<&DecodeOverlay>,
     ) -> (Vec<Vec<LatticeEdge>>, Vec<LatticeEdge>, Vec<Vec<u32>>) {
         let len = char_bytes.len() - 1;
+        // 学習で足した語は `.nv2b` の最長読みより長いことがある。
+        let overlay_max = overlay.map_or(0, |ov| ov.max_reading_chars);
         let max_len = if params.max_reading_len > 0 {
-            params.max_reading_len.min(self.index.max_reading_chars)
+            params
+                .max_reading_len
+                .min(self.index.max_reading_chars.max(overlay_max))
         } else {
-            self.index.max_reading_chars
+            self.index.max_reading_chars.max(overlay_max)
         };
         let mut buckets = vec![Vec::new(); len];
         let mut arena = Vec::new();
@@ -2065,6 +2098,57 @@ impl NayutaEngine {
                     arena.push(edge.clone());
                     buckets[start].push(edge);
                     bucket_edge_ids[start].push(idx);
+                }
+
+                // 学習オーバーレイ: 既知語はコストと意味 ID を差し替え、
+                // `.nv2b` に無い登録語は合成エッジとしてラティスへ足す。
+                if let Some(ov) = overlay {
+                    if let Some(words) = ov.by_reading.get(sub) {
+                        for word in words {
+                            let mut found = false;
+                            for k in 0..buckets[start].len() {
+                                let surface_id = buckets[start][k].surface_id;
+                                if buckets[start][k].end != end || surface_id < 0 {
+                                    continue;
+                                }
+                                if self.index.surface(surface_id as u32) != &*word.surface {
+                                    continue;
+                                }
+                                found = true;
+                                if word.dynamic {
+                                    // 同じ表記の静的エッジがあるなら二重に足さない。
+                                    continue;
+                                }
+                                let arena_idx = bucket_edge_ids[start][k] as usize;
+                                for edge in [&mut arena[arena_idx], &mut buckets[start][k]] {
+                                    edge.word_cost =
+                                        (edge.word_cost + word.cost_or_delta).clamp(1, 16000);
+                                    if word.virt_sem_id >= 0 {
+                                        edge.sem_id = word.virt_sem_id;
+                                    }
+                                }
+                            }
+                            if word.dynamic && !found {
+                                let edge = LatticeEdge {
+                                    start,
+                                    end,
+                                    surface_id: SYNTH_SURFACE_ID,
+                                    left_id: word.pos_id,
+                                    right_id: word.pos_id,
+                                    word_cost: word.cost_or_delta.clamp(1, 16000),
+                                    sem_id: word.virt_sem_id,
+                                    ortho_group: -1,
+                                    unknown: false,
+                                    punct: false,
+                                    synth_surface: Some(word.surface.to_string()),
+                                };
+                                let idx = arena.len() as u32;
+                                arena.push(edge.clone());
+                                buckets[start].push(edge);
+                                bucket_edge_ids[start].push(idx);
+                            }
+                        }
+                    }
                 }
             }
             let is_punct = params.punct_hard_boundary
@@ -2181,7 +2265,12 @@ impl NayutaEngine {
             }
             let kata = hira_to_kata(sub);
             let covered = buckets[start].iter().any(|edge| {
-                edge.surface_id >= 0 && self.index.surface(edge.surface_id as u32) == kata
+                edge.end == end
+                    && if edge.surface_id == SYNTH_SURFACE_ID {
+                        edge.synth_surface.as_deref() == Some(kata.as_str())
+                    } else {
+                        edge.surface_id >= 0 && self.index.surface(edge.surface_id as u32) == kata
+                    }
             });
             if covered {
                 continue;
@@ -2295,7 +2384,12 @@ impl NayutaEngine {
         }
         let digits = value.to_string();
         let covered = buckets[start].iter().any(|edge| {
-            edge.surface_id >= 0 && self.index.surface(edge.surface_id as u32) == digits
+            edge.end == end
+                && if edge.surface_id == SYNTH_SURFACE_ID {
+                    edge.synth_surface.as_deref() == Some(digits.as_str())
+                } else {
+                    edge.surface_id >= 0 && self.index.surface(edge.surface_id as u32) == digits
+                }
         });
         if covered {
             return;
@@ -2380,6 +2474,23 @@ impl NayutaEngine {
         false
     }
 
+    /// 静的語彙または学習オーバーレイの仮想語彙に載っているか。
+    fn sem_indexed(
+        tables: &SemanticTables,
+        sem_id: i32,
+        overlay: Option<&DecodeOverlay>,
+    ) -> bool {
+        (sem_id >= 0 && (sem_id as usize) < tables.vocab)
+            || overlay.is_some_and(|ov| ov.row(sem_id).is_some())
+    }
+
+    /// 学習で足した仮想意味ベクトルを持つ候補か。
+    ///
+    /// 表記揺れの意味タイイングから外す対象になる。
+    fn is_virtual(edge: &LatticeEdge, overlay: Option<&DecodeOverlay>) -> bool {
+        overlay.is_some_and(|ov| ov.row(edge.sem_id).is_some())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn score_bucket_similarities(
         &self,
@@ -2390,6 +2501,7 @@ impl NayutaEngine {
         ctx_scale: f32,
         sem_ids: &[i32],
         out_sims: &mut [f32],
+        overlay: Option<&DecodeOverlay>,
     ) {
         let d = tables.dim;
         let vocab = tables.vocab;
@@ -2436,8 +2548,22 @@ impl NayutaEngine {
                 }
             }
         }
+        // 仮想語彙（学習で意味ベクトルを得た語）は静的 Int8 カーネルの外側で
+        // `f32` 内積に差し替える。 静的範囲の計算結果には触れない。
+        if let Some(ov) = overlay {
+            for (&sid, dst) in sem_ids.iter().zip(out_sims.iter_mut()) {
+                if let Some(row) = ov.row(sid) {
+                    let mut dot = 0.0f32;
+                    for j in 0..d {
+                        dot += ctx_f32[j] * row[j];
+                    }
+                    *dst = dot;
+                }
+            }
+        }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn single_similarity(
         &self,
         tables: &SemanticTables,
@@ -2446,7 +2572,15 @@ impl NayutaEngine {
         ctx_i8: &[i8],
         ctx_scale: f32,
         sem_id: i32,
+        overlay: Option<&DecodeOverlay>,
     ) -> f32 {
+        if let Some(row) = overlay.and_then(|ov| ov.row(sem_id)) {
+            let mut dot = 0.0f32;
+            for j in 0..tables.dim {
+                dot += ctx_f32[j] * row[j];
+            }
+            return dot;
+        }
         if sem_id < 0 || (sem_id as usize) >= tables.vocab {
             return 0.0;
         }
@@ -2599,32 +2733,59 @@ impl NayutaEngine {
     /// `word_cost` を残す（バケット自体が `(word_cost, surface)` 昇順なので
     /// 最初の出現が最小になる）。 未知の読みは空ベクタ。
     pub fn candidates_for(&self, reading: &str, max_cands: usize) -> Vec<(String, i32)> {
+        self.candidates_for_with_overlay(reading, max_cands, None)
+    }
+
+    /// [`Self::candidates_for`] plus the learned overlay.
+    ///
+    /// 既知語は学習したコスト差分を足し、学習で覚えた語は候補として加える。
+    /// 並びは実効コストの昇順（同コストは表記順）で、`max_cands` で切る。
+    pub fn candidates_for_with_overlay(
+        &self,
+        reading: &str,
+        max_cands: usize,
+        overlay: Option<&DecodeOverlay>,
+    ) -> Vec<(String, i32)> {
         if max_cands == 0 || reading.is_empty() {
             return Vec::new();
         }
         let (start, end) = self.index.get_range(reading);
-        if end <= start {
-            return Vec::new();
-        }
-        let mut picked: Vec<(i32, u32)> = Vec::with_capacity(end.min(32) as usize);
+        let mut picked: Vec<(i32, String)> = Vec::with_capacity((end - start).min(32) as usize);
         for entry_idx in start..end {
             let entry = self.index.entry(entry_idx as usize);
-            if picked.iter().any(|&(_, sid)| sid == entry.surface_id) {
+            let surface = self.index.surface(entry.surface_id).to_string();
+            if picked.iter().any(|(_, s)| s == &surface) {
                 continue;
             }
-            picked.push((entry.word_cost, entry.surface_id));
+            picked.push((entry.word_cost, surface));
         }
-        picked.sort_by(|left, right| {
-            left.0.cmp(&right.0).then_with(|| {
-                self.index
-                    .surface(left.1)
-                    .cmp(self.index.surface(right.1))
-            })
-        });
+        if let Some(ov) = overlay {
+            if let Some(words) = ov.by_reading.get(reading) {
+                for word in words {
+                    match picked
+                        .iter_mut()
+                        .find(|(_, s)| s.as_str() == &*word.surface)
+                    {
+                        Some(slot) if !word.dynamic => {
+                            slot.0 = (slot.0 + word.cost_or_delta).clamp(1, 16000);
+                        }
+                        Some(_) => {}
+                        None if word.dynamic => {
+                            picked.push((
+                                word.cost_or_delta.clamp(1, 16000),
+                                word.surface.to_string(),
+                            ));
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
+        picked.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
         picked.truncate(max_cands);
         picked
             .into_iter()
-            .map(|(cost, sid)| (self.index.surface(sid).to_string(), cost))
+            .map(|(cost, surface)| (surface, cost))
             .collect()
     }
 
@@ -2641,6 +2802,57 @@ impl NayutaEngine {
             let entry = self.index.entry(entry_idx as usize);
             self.index.surface(entry.surface_id) == surface
         })
+    }
+
+    /// 意味空間の次元（意味テーブルが無ければ `0`）。
+    pub fn semantic_dim(&self) -> usize {
+        self.tables.as_ref().map_or(0, |tables| tables.dim)
+    }
+
+    /// 静的意味語彙数。学習の仮想 ID はこの値から始まる。
+    pub fn semantic_vocab(&self) -> usize {
+        self.tables.as_ref().map_or(0, |tables| tables.vocab)
+    }
+
+    /// `(reading, surface)` の静的意味 ID。
+    ///
+    /// 辞書に無ければ `None`、載っていても全品詞行が意味ベクトルを持たなければ `Some(-1)`。
+    /// 同じ `(reading, surface)` に複数品詞行があるときは、`sem_id >= 0` の行を優先して返す
+    /// （先頭の固有名詞行が `-1` でも後続の一般名詞行の事前学習ベクトルを失わないため）。
+    pub fn sem_id_of(&self, reading: &str, surface: &str) -> Option<i32> {
+        let (start, end) = self.index.get_range(reading);
+        let mut found_unindexed = false;
+        for entry_idx in start..end {
+            let entry = self.index.entry(entry_idx as usize);
+            if self.index.surface(entry.surface_id) == surface {
+                if entry.sem_id >= 0 {
+                    return Some(entry.sem_id);
+                }
+                found_unindexed = true;
+            }
+        }
+        found_unindexed.then_some(-1)
+    }
+
+    /// 静的意味ベクトルの行（正規化前の生値）。
+    pub fn semantic_row(&self, sem_id: i32) -> Option<Vec<f32>> {
+        let tables = self.tables.as_ref()?;
+        if sem_id < 0 || (sem_id as usize) >= tables.vocab {
+            return None;
+        }
+        let d = tables.dim;
+        let off = sem_id as usize * d;
+        let mut out = vec![0.0f32; d];
+        if let Some(ref floats) = tables.float_rows {
+            out.copy_from_slice(&floats[off..off + d]);
+        } else {
+            let scale = tables.int8_scales[sem_id as usize];
+            let row = &tables.int8_rows[off..off + d];
+            for (value, quantized) in out.iter_mut().zip(row.iter()) {
+                *value = *quantized as f32 * scale;
+            }
+        }
+        Some(out)
     }
 
     /// 左文脈の分割に使う表層ハッシュ表（初回だけ構築する）。
@@ -2748,6 +2960,440 @@ impl NayutaEngine {
         encoded
     }
 
+    /// [`Self::encode_left_context_slots`] plus the learned overlay.
+    ///
+    /// 学習で覚えた語（`.nv2b` に無い登録語）も 1 トークンとして切り出し、
+    /// 仮想意味 ID を履歴に載せる。 オーバーレイが空なら
+    /// [`Self::encode_left_context_slots`] と完全に同じ結果になる。
+    pub fn encode_left_context_slots_with_overlay(
+        &self,
+        left_context: &str,
+        max_slots: usize,
+        overlay: Option<&DecodeOverlay>,
+    ) -> LeftContextEncoded {
+        let Some(overlay) = overlay.filter(|ov| !ov.by_surface.is_empty()) else {
+            return self.encode_left_context_slots(left_context, max_slots);
+        };
+        let mut encoded = LeftContextEncoded::default();
+        if left_context.is_empty() || max_slots == 0 {
+            return encoded;
+        }
+        let table = self.surface_hash();
+        let bounds = char_bounds(left_context);
+
+        /// 左文脈の 1 トークン。
+        struct Token {
+            sem_id: i32,
+            entry_idx: Option<usize>,
+            surface: String,
+            pos_id: u16,
+            start: usize,
+            end: usize,
+            is_func: bool,
+        }
+
+        let mut tokens: Vec<Token> = Vec::with_capacity(max_slots + MAX_PARTICLE_CHARS);
+        let mut end = bounds.len() - 1;
+        while tokens.len() < max_slots + MAX_PARTICLE_CHARS && end > 0 {
+            let mut hit = None;
+            for start in end.saturating_sub(MAX_SURFACE_CHARS)..end {
+                let slice = &left_context[bounds[start]..bounds[end]];
+                // 静的辞書にある語は本来の品詞・連接・辞書形を保ち、学習ベクトルだけ差し替える。
+                if let Some(entry_idx) = table.get(&self.index, slice) {
+                    let entry = self.index.entry(entry_idx);
+                    let sem_id = overlay
+                        .surface(slice)
+                        .filter(|ov| ov.virt_sem_id >= 0)
+                        .map_or(entry.sem_id, |ov| ov.virt_sem_id);
+                    hit = Some(Token {
+                        sem_id,
+                        entry_idx: Some(entry_idx),
+                        surface: slice.to_string(),
+                        pos_id: entry.right_id,
+                        start,
+                        end,
+                        is_func: self
+                            .pos_is_func
+                            .get(entry.left_id as usize)
+                            .copied()
+                            .unwrap_or(0)
+                            != 0,
+                    });
+                    break;
+                }
+                if let Some(ov) = overlay.surface(slice).filter(|ov| ov.dynamic) {
+                    hit = Some(Token {
+                        sem_id: ov.virt_sem_id,
+                        entry_idx: None,
+                        surface: slice.to_string(),
+                        pos_id: ov.pos_id,
+                        start,
+                        end,
+                        is_func: false,
+                    });
+                    break;
+                }
+            }
+            match hit {
+                Some(token) => {
+                    end = token.start;
+                    tokens.push(token);
+                }
+                None => end -= 1,
+            }
+        }
+        if tokens.is_empty() {
+            return encoded;
+        }
+        // 静的語に複数品詞行があるとき、オーバーレイが非空でも通常経路と同じ
+        // Mozc 連接コスト最小化 DP で品詞行を選び直す（「の」の終助詞化や
+        // 「で」の助詞剥がし不発を防ぐ）。
+        {
+            let n = tokens.len();
+            let mut cand_lists: Vec<Vec<PosCand>> = Vec::with_capacity(n);
+            let mut has_gap: Vec<bool> = Vec::with_capacity(n);
+            for t in 0..n {
+                let token = &tokens[n - 1 - t];
+                has_gap.push(t > 0 && tokens[n - t].end != token.start);
+                if let Some(idx) = token.entry_idx {
+                    let entries = table.collect_entries(&self.index, &token.surface);
+                    if entries.is_empty() {
+                        let e = self.index.entry(idx);
+                        cand_lists.push(vec![PosCand {
+                            entry_idx: Some(idx),
+                            left_id: e.left_id,
+                            right_id: e.right_id,
+                            word_cost: e.word_cost,
+                        }]);
+                    } else {
+                        cand_lists.push(
+                            entries
+                                .into_iter()
+                                .map(|idx| {
+                                    let e = self.index.entry(idx);
+                                    PosCand {
+                                        entry_idx: Some(idx),
+                                        left_id: e.left_id,
+                                        right_id: e.right_id,
+                                        word_cost: e.word_cost,
+                                    }
+                                })
+                                .collect(),
+                        );
+                    }
+                } else {
+                    cand_lists.push(vec![PosCand {
+                        entry_idx: None,
+                        left_id: token.pos_id,
+                        right_id: token.pos_id,
+                        word_cost: overlay
+                            .surface(&token.surface)
+                            .map_or(0, |ov| ov.effective_cost),
+                    }]);
+                }
+            }
+            let chosen = self.solve_context_pos(&cand_lists, &has_gap);
+            for (t, cand) in chosen.into_iter().enumerate() {
+                let token = &mut tokens[n - 1 - t];
+                if let Some(idx) = cand.entry_idx {
+                    let entry = self.index.entry(idx);
+                    token.entry_idx = Some(idx);
+                    token.pos_id = entry.right_id;
+                    token.is_func = self
+                        .pos_is_func
+                        .get(entry.left_id as usize)
+                        .copied()
+                        .unwrap_or(0)
+                        != 0;
+                    token.sem_id = overlay
+                        .surface(&token.surface)
+                        .filter(|ov| ov.virt_sem_id >= 0)
+                        .map_or(entry.sem_id, |ov| ov.virt_sem_id);
+                }
+            }
+        }
+
+        // 文脈末尾に辞書未登録の助詞文字列が残っている場合だけ切り出す。
+        let mut particle = String::new();
+        let mut trailing_right_id = None;
+        let last_byte_end = bounds[tokens[0].end];
+        if last_byte_end < left_context.len() {
+            let tail = &left_context[last_byte_end..];
+            if tail.chars().count() <= MAX_PARTICLE_CHARS && self.is_particle_surface(tail, table)
+            {
+                particle = tail.to_string();
+            }
+        } else {
+            let mut popped = 0usize;
+            let mut particle_chars = 0usize;
+            while popped + 1 < tokens.len() {
+                let token = &tokens[popped];
+                let chars = token.surface.chars().count();
+                let is_particle = token
+                    .entry_idx
+                    .is_some_and(|idx| self.is_particle_entry(idx, &token.surface));
+                if !is_particle || particle_chars + chars > MAX_PARTICLE_CHARS {
+                    break;
+                }
+                if trailing_right_id.is_none() {
+                    trailing_right_id = token.entry_idx.map(|idx| self.index.entry(idx).right_id);
+                }
+                particle_chars += chars;
+                popped += 1;
+            }
+            if popped > 0 {
+                for token in tokens[..popped].iter().rev() {
+                    particle.push_str(&token.surface);
+                }
+                tokens.drain(..popped);
+            }
+        }
+        if tokens.is_empty() {
+            return encoded;
+        }
+        tokens.truncate(max_slots);
+
+        for token in tokens.iter().rev() {
+            encoded.hist_ids.push(token.sem_id);
+            encoded.hist_func.push(token.is_func);
+        }
+        let nearest = &tokens[0];
+        encoded.seed_right_id = trailing_right_id.unwrap_or(nearest.pos_id);
+        if !nearest.is_func {
+            encoded.seed_surface = nearest.surface.clone();
+            encoded.seed_lemma = match nearest.entry_idx {
+                Some(idx) => self.index.lemma(self.index.entry(idx).surface_id).to_string(),
+                None => nearest.surface.clone(),
+            };
+            encoded.seed_particle = particle;
+        }
+        encoded
+    }
+
+    /// 確定文節の前後文脈から Stage 1 と同一の射影で文脈ベクトルを作る。
+    ///
+    /// 左は [`Self::encode_left_context_slots_with_overlay`] の履歴、右は
+    /// `right_context` の先頭から前方最長一致で拾った語（`content_right_window`
+    /// が有効なら機能語を飛ばして内容語だけ）を使う。 Pass 2 と同じく左右を
+    /// 個別に正規化してから合成し、信頼度だけ生ノルム和から
+    /// `tanh(||raw_left + raw_right|| / conf_tau)` で出す。
+    /// 文脈が両側とも空なら `None`。
+    pub fn build_context_vector(
+        &self,
+        left_context: &str,
+        right_context: &str,
+        params: &DecoderParams,
+        overlay: Option<&DecodeOverlay>,
+    ) -> Option<(Vec<f32>, f32)> {
+        let tables = self.tables.as_ref()?;
+        let dim = tables.dim;
+        if dim == 0 {
+            return None;
+        }
+        let left = self.encode_left_context_slots_with_overlay(
+            left_context,
+            params.context_k,
+            overlay,
+        );
+        let mut raw_left = vec![0.0f32; dim];
+        let norm_l = tables.build_one_side(
+            &left.hist_ids,
+            &left.hist_func,
+            params.context_k,
+            params.distance_decay,
+            false,
+            &mut raw_left,
+            overlay,
+        );
+
+        let mut r_ids: Vec<i32> = Vec::new();
+        let mut r_func: Vec<bool> = Vec::new();
+        if !right_context.is_empty() && params.context_k > 0 {
+            struct RightToken {
+                surface: String,
+                entry_idx: Option<usize>,
+                pos_id: u16,
+                virt_sem_id: i32,
+                effective_cost: i32,
+                start: usize,
+                end: usize,
+            }
+
+            let table = self.surface_hash();
+            let bounds = char_bounds(right_context);
+            // 機能語を飛ばして `content_right_window` を埋めるため少し余裕を持って収集し、
+            // 左文脈と同じ Mozc 連接コスト最小化 DP で品詞行を確定してから間引く。
+            let collect_limit = if params.content_right_window {
+                params.context_k + 8
+            } else {
+                params.context_k
+            };
+            let mut r_tokens: Vec<RightToken> = Vec::with_capacity(collect_limit);
+            let mut start = 0usize;
+            while start + 1 < bounds.len() && r_tokens.len() < collect_limit {
+                let limit = (start + MAX_SURFACE_CHARS).min(bounds.len() - 1);
+                let mut hit = None;
+                // 前方最長一致で切り出し、`新幹線` が `新`+`幹`+`線` に砕けないようにする。
+                for end in ((start + 1)..=limit).rev() {
+                    let slice = &right_context[bounds[start]..bounds[end]];
+                    if let Some(entry_idx) = table.get(&self.index, slice) {
+                        let virt_sem_id = overlay
+                            .and_then(|ov| ov.surface(slice))
+                            .filter(|ov| ov.virt_sem_id >= 0)
+                            .map_or(-1, |ov| ov.virt_sem_id);
+                        hit = Some(RightToken {
+                            surface: slice.to_string(),
+                            entry_idx: Some(entry_idx),
+                            pos_id: 0,
+                            virt_sem_id,
+                            effective_cost: 0,
+                            start,
+                            end,
+                        });
+                        break;
+                    }
+                    if let Some(ov) = overlay
+                        .and_then(|ov| ov.surface(slice))
+                        .filter(|ov| ov.dynamic)
+                    {
+                        hit = Some(RightToken {
+                            surface: slice.to_string(),
+                            entry_idx: None,
+                            pos_id: ov.pos_id,
+                            virt_sem_id: ov.virt_sem_id,
+                            effective_cost: ov.effective_cost,
+                            start,
+                            end,
+                        });
+                        break;
+                    }
+                }
+                match hit {
+                    Some(token) => {
+                        start = token.end;
+                        r_tokens.push(token);
+                    }
+                    None => start += 1,
+                }
+            }
+            if !r_tokens.is_empty() {
+                let mut cand_lists: Vec<Vec<PosCand>> = Vec::with_capacity(r_tokens.len());
+                let mut has_gap: Vec<bool> = Vec::with_capacity(r_tokens.len());
+                for (t, token) in r_tokens.iter().enumerate() {
+                    has_gap.push(t > 0 && r_tokens[t - 1].end != token.start);
+                    if let Some(fallback_idx) = token.entry_idx {
+                        let entries = table.collect_entries(&self.index, &token.surface);
+                        if entries.is_empty() {
+                            let e = self.index.entry(fallback_idx);
+                            cand_lists.push(vec![PosCand {
+                                entry_idx: Some(fallback_idx),
+                                left_id: e.left_id,
+                                right_id: e.right_id,
+                                word_cost: e.word_cost,
+                            }]);
+                        } else {
+                            cand_lists.push(
+                                entries
+                                    .into_iter()
+                                    .map(|idx| {
+                                        let e = self.index.entry(idx);
+                                        PosCand {
+                                            entry_idx: Some(idx),
+                                            left_id: e.left_id,
+                                            right_id: e.right_id,
+                                            word_cost: e.word_cost,
+                                        }
+                                    })
+                                    .collect(),
+                            );
+                        }
+                    } else {
+                        cand_lists.push(vec![PosCand {
+                            entry_idx: None,
+                            left_id: token.pos_id,
+                            right_id: token.pos_id,
+                            word_cost: token.effective_cost,
+                        }]);
+                    }
+                }
+                let chosen = self.solve_context_pos(&cand_lists, &has_gap);
+                for (token, cand) in r_tokens.iter().zip(chosen) {
+                    if r_ids.len() >= params.context_k {
+                        break;
+                    }
+                    let (sid, is_func) = if let Some(idx) = cand.entry_idx {
+                        let entry = self.index.entry(idx);
+                        let func = self
+                            .pos_is_func
+                            .get(entry.left_id as usize)
+                            .copied()
+                            .unwrap_or(0)
+                            != 0;
+                        let sid = if token.virt_sem_id >= 0 {
+                            token.virt_sem_id
+                        } else {
+                            entry.sem_id
+                        };
+                        (sid, func)
+                    } else {
+                        (token.virt_sem_id, false)
+                    };
+                    let indexed = Self::sem_indexed(tables, sid, overlay);
+                    if indexed && !(params.content_right_window && is_func) {
+                        r_ids.push(sid);
+                        r_func.push(is_func);
+                    }
+                }
+            }
+        }
+
+        let mut raw_right = vec![0.0f32; dim];
+        let norm_r = if r_ids.is_empty() {
+            0.0
+        } else {
+            tables.build_one_side(
+                &r_ids,
+                &r_func,
+                params.context_k,
+                params.distance_decay,
+                true,
+                &mut raw_right,
+                overlay,
+            )
+        };
+        if norm_l <= 0.0 && norm_r <= 0.0 {
+            return None;
+        }
+        // Pass 2 と同じ左右個別正規化後に合成し、信頼度だけは生ノルム和から出す。
+        let mut ctx_left_norm = vec![0.0f32; dim];
+        let mut ctx_right_norm = vec![0.0f32; dim];
+        normalize_into(&raw_left, norm_l, &mut ctx_left_norm);
+        normalize_into(&raw_right, norm_r, &mut ctx_right_norm);
+        let mut combined = vec![0.0f32; dim];
+        for j in 0..dim {
+            combined[j] = ctx_left_norm[j] + ctx_right_norm[j];
+        }
+        let both_norm = l2_norm(&combined);
+        if both_norm <= 0.0 {
+            return None;
+        }
+        let inv = 1.0 / both_norm;
+        for value in combined.iter_mut() {
+            *value *= inv;
+        }
+        let confidence = if params.use_confidence_gating {
+            let mut raw_sum_sq = 0.0f32;
+            for j in 0..dim {
+                let dval = raw_left[j] + raw_right[j];
+                raw_sum_sq += dval * dval;
+            }
+            ((raw_sum_sq.sqrt() as f64) / params.conf_tau).tanh()
+        } else {
+            1.0
+        };
+        Some((combined, confidence as f32))
+    }
+
     /// `text` の末尾から最大 `max_slots` 語を後ろ向きに最長一致で拾う。
     ///
     /// 返すのは直近順の `(entry_idx, start_byte, end_byte)` で、先頭が文脈を終える語。
@@ -2794,37 +3440,64 @@ impl NayutaEngine {
             return;
         }
         // 前向き（古い語→新しい語）に並べて各位置の品詞候補を集める。
-        let mut cands: Vec<Vec<usize>> = Vec::with_capacity(n);
-        for &(default_idx, start, end) in words.iter().rev() {
+        let mut cand_lists: Vec<Vec<PosCand>> = Vec::with_capacity(n);
+        let mut has_gap: Vec<bool> = Vec::with_capacity(n);
+        for t in 0..n {
+            // `words` は逆順なので、前向き位置 t に対応する元要素は `n - 1 - t`。
+            let (default_idx, start, end) = words[n - 1 - t];
+            has_gap.push(t > 0 && words[n - t].2 != start);
             let entries = table.collect_entries(&self.index, &text[start..end]);
-            cands.push(if entries.is_empty() {
+            let list = if entries.is_empty() {
                 vec![default_idx]
             } else {
                 entries
-            });
+            };
+            cand_lists.push(
+                list.into_iter()
+                    .map(|idx| {
+                        let e = self.index.entry(idx);
+                        PosCand {
+                            entry_idx: Some(idx),
+                            left_id: e.left_id,
+                            right_id: e.right_id,
+                            word_cost: e.word_cost,
+                        }
+                    })
+                    .collect(),
+            );
+        }
+        let chosen = self.solve_context_pos(&cand_lists, &has_gap);
+        for (t, cand) in chosen.into_iter().enumerate() {
+            if let Some(idx) = cand.entry_idx {
+                words[n - 1 - t].0 = idx;
+            }
+        }
+    }
+
+    /// 前向き（古い語→新しい語）に並んだ品詞候補列に対し、
+    /// `word_cost + connection_cost` 最小の品詞列を Viterbi DP で選ぶ。
+    fn solve_context_pos(&self, cand_lists: &[Vec<PosCand>], has_gap: &[bool]) -> Vec<PosCand> {
+        let n = cand_lists.len();
+        if n == 0 {
+            return Vec::new();
         }
         let mut dp: Vec<Vec<i64>> = Vec::with_capacity(n);
         let mut back: Vec<Vec<usize>> = Vec::with_capacity(n);
         for t in 0..n {
-            // `words` は逆順なので、前向き位置 t に対応する元要素は `n - 1 - t`。
-            let (_, start, _) = words[n - 1 - t];
-            let has_gap = t > 0 && words[n - t].2 != start;
-            let k = cands[t].len();
+            let k = cand_lists[t].len();
             let mut costs = vec![0i64; k];
             let mut prevs = vec![0usize; k];
-            for (c_i, &c_idx) in cands[t].iter().enumerate() {
-                let c_ent = self.index.entry(c_idx);
-                if t == 0 || has_gap {
-                    costs[c_i] = c_ent.word_cost as i64
-                        + self.connection_cost(BOS_RIGHT_ID, c_ent.left_id) as i64;
+            for (c_i, c) in cand_lists[t].iter().enumerate() {
+                if t == 0 || has_gap[t] {
+                    costs[c_i] = c.word_cost as i64
+                        + self.connection_cost(BOS_RIGHT_ID, c.left_id) as i64;
                 } else {
                     let mut best = i64::MAX;
                     let mut best_p = 0usize;
-                    for (p_i, &p_idx) in cands[t - 1].iter().enumerate() {
-                        let p_ent = self.index.entry(p_idx);
+                    for (p_i, p) in cand_lists[t - 1].iter().enumerate() {
                         let score = dp[t - 1][p_i]
-                            + c_ent.word_cost as i64
-                            + self.connection_cost(p_ent.right_id, c_ent.left_id) as i64;
+                            + c.word_cost as i64
+                            + self.connection_cost(p.right_id, c.left_id) as i64;
                         if score < best {
                             best = score;
                             best_p = p_i;
@@ -2843,10 +3516,13 @@ impl NayutaEngine {
             .min_by_key(|&(_, &c)| c)
             .map(|(i, _)| i)
             .unwrap_or(0);
+        let mut out = Vec::with_capacity(n);
         for t in (0..n).rev() {
-            words[n - 1 - t].0 = cands[t][cur];
+            out.push(cand_lists[t][cur]);
             cur = back[t][cur];
         }
+        out.reverse();
+        out
     }
 
     /// 辞書エントリが助詞か（`pos_is_particle` 優先、表が空なら `PARTICLE_CHARS` 互換）。
@@ -2918,7 +3594,34 @@ impl NayutaEngine {
         params: &DecoderParams,
         left: &LeftContextInput<'_>,
     ) -> DecodeOutput {
-        let run = self.decode_finalists(reading, boundaries, katakana_probs, params, left);
+        self.decode_with_katakana_overlay(
+            reading,
+            boundaries,
+            katakana_probs,
+            params,
+            left,
+            None,
+        )
+    }
+
+    /// [`Self::decode_with_katakana`] plus the learned overlay.
+    pub fn decode_with_katakana_overlay(
+        &self,
+        reading: &str,
+        boundaries: &[f32],
+        katakana_probs: &[f32],
+        params: &DecoderParams,
+        left: &LeftContextInput<'_>,
+        overlay: Option<&DecodeOverlay>,
+    ) -> DecodeOutput {
+        let run = self.decode_finalists(
+            reading,
+            boundaries,
+            katakana_probs,
+            params,
+            left,
+            overlay,
+        );
         self.run_output(&run, reading, 0)
     }
 
@@ -2938,7 +3641,37 @@ impl NayutaEngine {
         left: &LeftContextInput<'_>,
         max_paths: usize,
     ) -> Vec<DecodeOutput> {
-        let run = self.decode_finalists(reading, boundaries, katakana_probs, params, left);
+        self.decode_with_katakana_nbest_with_overlay(
+            reading,
+            boundaries,
+            katakana_probs,
+            params,
+            left,
+            max_paths,
+            None,
+        )
+    }
+
+    /// [`Self::decode_with_katakana_nbest`] plus the learned overlay.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_with_katakana_nbest_with_overlay(
+        &self,
+        reading: &str,
+        boundaries: &[f32],
+        katakana_probs: &[f32],
+        params: &DecoderParams,
+        left: &LeftContextInput<'_>,
+        max_paths: usize,
+        overlay: Option<&DecodeOverlay>,
+    ) -> Vec<DecodeOutput> {
+        let run = self.decode_finalists(
+            reading,
+            boundaries,
+            katakana_probs,
+            params,
+            left,
+            overlay,
+        );
         self.rank_paths(&run, reading, max_paths)
             .into_iter()
             .map(|index| self.run_output(&run, reading, index))
@@ -2954,6 +3687,7 @@ impl NayutaEngine {
         katakana_probs: &[f32],
         params: &DecoderParams,
         left: &LeftContextInput<'_>,
+        overlay: Option<&DecodeOverlay>,
     ) -> DecodeRun {
         let started = std::time::Instant::now();
         let char_bytes: Vec<usize> = reading
@@ -2974,8 +3708,14 @@ impl NayutaEngine {
             };
         }
 
-        let (buckets, arena, bucket_edge_ids) =
-            self.build_lattice(reading, &char_bytes, params, boundaries, katakana_probs);
+        let (buckets, arena, bucket_edge_ids) = self.build_lattice(
+            reading,
+            &char_bytes,
+            params,
+            boundaries,
+            katakana_probs,
+            overlay,
+        );
         let n_edges = arena.len();
         // The T3-1 residual reads the semantic rows directly, so it needs the
         // tables even when the semantic term itself is switched off.
@@ -3115,7 +3855,10 @@ impl NayutaEngine {
                     let start = hyp.hist_ids.len().saturating_sub(params.context_k);
                     let w_ids = &hyp.hist_ids[start..];
                     let w_func = &hyp.hist_func[start..];
-                    if w_ids.iter().any(|&sid| sid >= 0 && (sid as usize) < t.vocab) {
+                    if w_ids
+                        .iter()
+                        .any(|&sid| Self::sem_indexed(t, sid, overlay))
+                    {
                         has_ctx = true;
                         let raw_norm = t.build_one_side(
                             w_ids,
@@ -3124,6 +3867,7 @@ impl NayutaEngine {
                             params.distance_decay,
                             false,
                             &mut raw_left,
+                            overlay,
                         );
                         normalize_into(&raw_left, raw_norm, &mut ctx_left_norm);
                         if params.use_confidence_gating {
@@ -3140,6 +3884,7 @@ impl NayutaEngine {
                             ctx_scale,
                             &bucket_sem_ids,
                             &mut bucket_sims,
+                            overlay,
                         );
                     }
                 }
@@ -3294,7 +4039,7 @@ impl NayutaEngine {
                     let mut semantic_delta = 0.0f64;
                     if has_ctx && edge.sem_id >= 0 {
                         if let Some(t) = tables {
-                            if (edge.sem_id as usize) < t.vocab {
+                            if Self::sem_indexed(t, edge.sem_id, overlay) {
                                 let mut sim = bucket_sims[idx] as f64;
                                 if Self::sem_clamps(params, bucket, edge.end) {
                                     sim = sim.max(0.0);
@@ -3342,7 +4087,7 @@ impl NayutaEngine {
                 {
                     for i in 0..bucket.len() {
                         let g = bucket[i].ortho_group;
-                        if g < 0 {
+                        if g < 0 || Self::is_virtual(&bucket[i], overlay) {
                             continue;
                         }
                         let end = bucket[i].end;
@@ -3350,6 +4095,7 @@ impl NayutaEngine {
                         for j in 0..bucket.len() {
                             if bucket[j].end == end
                                 && bucket[j].ortho_group == g
+                                && !Self::is_virtual(&bucket[j], overlay)
                                 && bucket_sem_deltas[j] > best_sem
                             {
                                 best_sem = bucket_sem_deltas[j];
@@ -3489,8 +4235,11 @@ impl NayutaEngine {
             // The T3-1 residual is only evidence at a homophone span, but that
             // evidence still has to be allowed to re-order the span, so an
             // enabled residual runs the probe even without the reselect flags.
-            let want_reselect =
-                params.pass2_reselect_pos0 || params.pass2_reselect_all || residual_on;
+            let has_virtual_overlay = overlay.is_some_and(|ov| ov.virt_vocab() > 0);
+            let want_reselect = params.pass2_reselect_pos0
+                || params.pass2_reselect_all
+                || residual_on
+                || has_virtual_overlay;
             // One sweep per finalist.  `rescore_pass2_hyp` already re-orders a
             // span in place while sweeping and, when it did, keeps whichever of
             // the untouched and the re-ordered path scores higher, so the clean
@@ -3514,6 +4263,7 @@ impl NayutaEngine {
                     colloc,
                     dim,
                     want_reselect,
+                    overlay,
                 );
             }
             finalists[..top_k].sort_by(|a, b| b.score.total_cmp(&a.score));
@@ -3639,6 +4389,7 @@ impl NayutaEngine {
         colloc: Option<&SparseCollocation>,
         dim: usize,
         allow_reselect: bool,
+        overlay: Option<&DecodeOverlay>,
     ) {
         let p0_protect =
             params.protect_unindexed_margin > 0.0 || params.dominant_mozc_margin > 0.0;
@@ -3785,7 +4536,7 @@ impl NayutaEngine {
                 for p_idx in (0..path_len).rev() {
                     let pe = &arena[edges[p_idx] as usize];
                     if pe.sem_id >= 0
-                        && (pe.sem_id as usize) < t.vocab
+                        && Self::sem_indexed(t, pe.sem_id, overlay)
                         && !pe.unknown
                         && !self.is_functional(pe)
                     {
@@ -3804,7 +4555,7 @@ impl NayutaEngine {
                         } else {
                             1.0
                         };
-                        t.add_scaled_projected_row(sid, 1, w, true, &mut raw_tail);
+                        t.add_scaled_projected_row(sid, 1, w, true, &mut raw_tail, overlay);
                     }
                     let tn = l2_norm(&raw_tail);
                     if tn > 0.0 {
@@ -3832,13 +4583,20 @@ impl NayutaEngine {
                 // `pass2_reselect_pos0` only the first one.  A homophone span
                 // with the T3-1 residual enabled is always re-openable, because
                 // that is exactly where the residual carries evidence.
-                let is_homophone_span = params.homophone_residual_scale > 0.0
-                    && self.homophone_residual.is_some()
-                    && !edge.unknown
-                    && !edge.punct
-                    && self.is_content(edge)
-                    && edge.sem_id >= 0
-                    && Self::span_has_competing_homophones(&buckets[edge.start], edge.end);
+                // 学習で意味ベクトルを得た語を含むスパンは、T3-1 residual が
+                // 無くても Pass 2 で開き直して右文脈込みで選び直す。
+                let learned_span = buckets.get(edge.start).is_some_and(|span| {
+                    span.iter()
+                        .any(|cand| cand.end == edge.end && Self::is_virtual(cand, overlay))
+                });
+                let is_homophone_span = learned_span
+                    || (params.homophone_residual_scale > 0.0
+                        && self.homophone_residual.is_some()
+                        && !edge.unknown
+                        && !edge.punct
+                        && self.is_content(edge)
+                        && edge.sem_id >= 0
+                        && Self::span_has_competing_homophones(&buckets[edge.start], edge.end));
                 let allow_here = allow_reselect
                     && (params.pass2_reselect_all || is_first || is_homophone_span)
                     && !edge.unknown
@@ -3847,7 +4605,7 @@ impl NayutaEngine {
                     && edge.ortho_group >= 0
                     && self.index.has_ortho_groups();
                 if !tie_group
-                    && (edge.sem_id < 0 || (edge.sem_id as usize) >= t.vocab)
+                    && !Self::sem_indexed(t, edge.sem_id, overlay)
                     && !allow_here
                 {
                     continue;
@@ -3865,7 +4623,7 @@ impl NayutaEngine {
                     for next_i in (pos_i + 1)..path_len {
                         let ne = &arena[edges[next_i] as usize];
                         let is_f = ne.unknown || self.is_functional(ne);
-                        if !is_f && ne.sem_id >= 0 && (ne.sem_id as usize) < t.vocab {
+                        if !is_f && Self::sem_indexed(t, ne.sem_id, overlay) {
                             r_ids.push(ne.sem_id);
                             r_func.push(false);
                             r_consumed_end = next_i + 1;
@@ -3886,8 +4644,12 @@ impl NayutaEngine {
 
                 let use_tail = has_tail_vec && pos_i < tail_min_pos;
                 let has_far = params.far_right_weight > 0.0 && r_consumed_end < path_len;
-                let has_any = l_ids.iter().any(|&x| x >= 0 && (x as usize) < t.vocab)
-                    || r_ids.iter().any(|&x| x >= 0 && (x as usize) < t.vocab)
+                let has_any = l_ids
+                    .iter()
+                    .any(|&x| Self::sem_indexed(t, x, overlay))
+                    || r_ids
+                        .iter()
+                        .any(|&x| Self::sem_indexed(t, x, overlay))
                     || use_tail
                     || has_far;
                 if !has_any {
@@ -3927,6 +4689,7 @@ impl NayutaEngine {
                     params.distance_decay,
                     false,
                     &mut raw_left,
+                    overlay,
                 );
                 let mut norm_r = t.build_one_side(
                     &r_ids,
@@ -3935,6 +4698,7 @@ impl NayutaEngine {
                     params.distance_decay,
                     true,
                     &mut raw_right,
+                    overlay,
                 );
                 if params.far_right_weight > 0.0 && r_consumed_end < path_len {
                     let fw = params.far_right_weight as f32;
@@ -3942,8 +4706,7 @@ impl NayutaEngine {
                         let ne = &arena[edges[next_i] as usize];
                         if !ne.unknown
                             && !self.is_functional(ne)
-                            && ne.sem_id >= 0
-                            && (ne.sem_id as usize) < t.vocab
+                            && Self::sem_indexed(t, ne.sem_id, overlay)
                         {
                             let dist = next_i - pos_i;
                             let w = if params.distance_decay {
@@ -3957,6 +4720,7 @@ impl NayutaEngine {
                                 w,
                                 true,
                                 &mut raw_right,
+                                overlay,
                             );
                         }
                     }
@@ -4047,7 +4811,7 @@ impl NayutaEngine {
                     1.0
                 };
                 let compute_cand_delta = |cand: &LatticeEdge, c_colloc: f64| -> f64 {
-                    if cand.sem_id < 0 || (cand.sem_id as usize) >= t.vocab {
+                    if !Self::sem_indexed(t, cand.sem_id, overlay) {
                         return 0.0;
                     }
                     let mut sim = self.single_similarity(
@@ -4057,6 +4821,7 @@ impl NayutaEngine {
                         &ctx_i8,
                         q_scale,
                         cand.sem_id,
+                        overlay,
                     ) as f64;
                     let clamp_sim = match params.sem_nonneg_mode {
                         1 => true,
@@ -4347,6 +5112,12 @@ impl NayutaEngine {
                         let cand_delta = compute_cand_delta(cand, cand_colloc_total);
                         let cand_res = cand_residual(cand, cand_colloc_total);
                         if has_ortho_groups && cand.ortho_group >= 0 {
+                            // 仮想ベクトルは意味スコアの共有元・共有先の両方から外し、共起だけ共有する。
+                            let sem_share = if Self::is_virtual(cand, overlay) {
+                                f64::NEG_INFINITY
+                            } else {
+                                cand_delta
+                            };
                             // A group is a handful of kana variants at most, so
                             // probing it linearly beats hashing and never
                             // allocates.
@@ -4358,14 +5129,14 @@ impl NayutaEngine {
                                     if cand_colloc_total > slot.1 {
                                         slot.1 = cand_colloc_total;
                                     }
-                                    if cand_delta > slot.2 {
-                                        slot.2 = cand_delta;
+                                    if sem_share > slot.2 {
+                                        slot.2 = sem_share;
                                     }
                                 }
                                 None => group_max.push((
                                     cand.ortho_group,
                                     cand_colloc_total,
-                                    cand_delta,
+                                    sem_share,
                                 )),
                             }
                         }
@@ -4405,15 +5176,16 @@ impl NayutaEngine {
                                     .iter()
                                     .find(|(group, ..)| *group == entry.group)
                                 {
+                                    let cand = &arena[entry.cand_idx as usize];
+                                    let cand_is_virt = Self::is_virtual(cand, overlay);
                                     if group_colloc != cand_colloc_total {
                                         // `span_protects` reads the collocation
                                         // total, so the delta has to be asked
                                         // again with the group's total.
                                         cand_colloc_total = group_colloc;
-                                        let cand = &arena[entry.cand_idx as usize];
                                         cand_sem = compute_cand_delta(cand, group_colloc);
                                     }
-                                    if group_delta > cand_sem {
+                                    if !cand_is_virt && group_delta > cand_sem {
                                         cand_sem = group_delta;
                                     }
                                 }
@@ -4442,9 +5214,12 @@ impl NayutaEngine {
                 // delta, so `hyp.score = base + semantic + colloc` still holds
                 // and a fresh rescore never inherits a stale contribution.
                 let mut edge_sem_delta = compute_cand_delta(edge, exemption_colloc);
-                if tie_group {
+                if tie_group && !Self::is_virtual(edge, overlay) {
                     for cand in &buckets[edge.start] {
-                        if cand.end == edge.end && cand.ortho_group == edge.ortho_group {
+                        if cand.end == edge.end
+                            && cand.ortho_group == edge.ortho_group
+                            && !Self::is_virtual(cand, overlay)
+                        {
                             let cand_delta = compute_cand_delta(cand, exemption_colloc);
                             if cand_delta > edge_sem_delta {
                                 edge_sem_delta = cand_delta;
@@ -4481,6 +5256,7 @@ impl NayutaEngine {
                     colloc,
                     dim,
                     false,
+                    overlay,
                 );
                 let mut alt = hyp.clone();
                 alt.edge_indices = edges;
@@ -4509,6 +5285,7 @@ impl NayutaEngine {
                     colloc,
                     dim,
                     false,
+                    overlay,
                 );
                 if alt.score > orig.score {
                     *hyp = alt;
@@ -5282,5 +6059,268 @@ mod left_context_tests {
         // 途中で切れた（`f64` 48 個に満たない）プロファイルも既定値に落ちる。
         let truncated = Bundle::from_bytes(bundle_bytes(Some(vec![0u8; 8]))).expect("bundle");
         assert_eq!(decoder_params_from_bundle(&truncated).beam_size, default_beam);
+    }
+
+    #[test]
+    fn overlay_preserves_static_left_context_metadata_and_uses_longest_right_match() {
+        use crate::overlay::DecodeOverlay;
+
+        // `新` (1 文字) と `新幹線` (3 文字) の両方を持ち、右文脈は最長一致を検証する。
+        let surfaces = ["新", "新幹線", "鉄道", "走った", "あ"];
+        let lemmas = ["新", "新幹線", "鉄道", "走る", "あ"];
+        let entries: [(&str, u32, u16, u16, i32, i32); 5] = [
+            ("あ", 4, 0, 10, 100, 0),
+            ("しん", 0, 0, 20, 100, 0),          // vec [1, 0]
+            ("しんかんせん", 1, 0, 30, 100, 1),  // vec [0, 1]
+            ("てつどう", 2, 0, 40, 100, 0),      // vec [1, 0]
+            ("はしった", 3, 0, 50, 100, 0),      // vec [1, 0]
+        ];
+        let mut buckets: Vec<Bucket> = entries
+            .iter()
+            .map(|&(r, sid, lid, rid, cost, sem)| (r, (sid, lid, rid, cost, sem)))
+            .collect();
+        buckets.sort_by(|l, r| l.0.as_bytes().cmp(r.0.as_bytes()));
+
+        let mut r_bytes = Vec::new();
+        let mut r_offs = vec![0u32];
+        let mut bucket_offs = Vec::new();
+        let mut entry_bytes = Vec::new();
+        for (reading, (sid, lid, rid, cost, sem)) in &buckets {
+            bucket_offs.push((entry_bytes.len() / 16) as u32);
+            r_bytes.extend_from_slice(reading.as_bytes());
+            r_offs.push(r_bytes.len() as u32);
+            entry_bytes.extend_from_slice(&sid.to_le_bytes());
+            entry_bytes.extend_from_slice(&lid.to_le_bytes());
+            entry_bytes.extend_from_slice(&rid.to_le_bytes());
+            entry_bytes.extend_from_slice(&cost.to_le_bytes());
+            entry_bytes.extend_from_slice(&sem.to_le_bytes());
+        }
+        bucket_offs.push(buckets.len() as u32);
+
+        let mut s_bytes = Vec::new();
+        let mut s_offs = vec![0u32];
+        let mut l_bytes = Vec::new();
+        let mut l_offs = vec![0u32];
+        for (surface, lemma) in surfaces.iter().zip(lemmas.iter()) {
+            s_bytes.extend_from_slice(surface.as_bytes());
+            s_offs.push(s_bytes.len() as u32);
+            l_bytes.extend_from_slice(lemma.as_bytes());
+            l_offs.push(l_bytes.len() as u32);
+        }
+
+        let mut params = vec![0u64; BUNDLE_PARAM_COUNT];
+        params[param::N_READINGS] = buckets.len() as u64;
+        params[param::N_ENTRIES] = entries.len() as u64;
+        params[param::N_SURFACES] = surfaces.len() as u64;
+        params[param::MAX_READING_CHARS] = 16;
+        params[param::CONN_STRIDE] = 64;
+        params[param::N_POS] = 3;
+        params[param::SEM_VOCAB] = 2;
+        params[param::SEM_DIM] = 2;
+        params[param::SEM_MAX_K] = 4;
+
+        let float_rows: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
+        let int8_rows: [i8; 4] = [127, 0, 0, 127];
+        let int8_scales: [f32; 2] = [1.0 / 127.0, 1.0 / 127.0];
+
+        let sections: Vec<(&str, Vec<u8>, u32)> = vec![
+            ("params", u64_bytes(&params), 8),
+            ("r_bytes", r_bytes, 1),
+            ("r_offs", u32_bytes(&r_offs), 4),
+            ("bucket_offs", u32_bytes(&bucket_offs), 4),
+            ("entries", entry_bytes, 16),
+            ("s_bytes", s_bytes, 1),
+            ("s_offs", u32_bytes(&s_offs), 4),
+            ("l_bytes", l_bytes, 1),
+            ("l_offs", u32_bytes(&l_offs), 4),
+            ("mozc_conn", i16_bytes(&vec![0i16; 64 * 64]), 2),
+            ("pos_weights", f32_bytes(&[1.0, 0.2, 1.0]), 4),
+            ("pos_is_func", vec![0, 1, 0], 1),
+            ("pos_is_particle", vec![0, 1, 0], 1),
+            ("pos_is_pred", vec![0, 0, 1], 1),
+            ("sem_int8_rows", int8_rows.iter().map(|&v| v as u8).collect(), 1),
+            ("sem_int8_scales", f32_bytes(&int8_scales), 4),
+            ("sem_float_rows", f32_bytes(&float_rows), 4),
+        ];
+        let bundle = Bundle::from_bytes(pack_sections(&sections)).expect("bundle");
+        let engine = NayutaEngine::from_bundle(&bundle).expect("engine");
+
+        let mut overlay = DecodeOverlay::new(2, 2);
+        let virt = overlay.insert_prescaled("はしった", "走った", -100, false, 99, Some(&[0.0, 1.0]));
+        let left = engine.encode_left_context_slots_with_overlay("走った", 4, Some(&overlay));
+        // 既知語の `right_id`(50) と `lemma`("走る") は保持し、`sem_id` だけ仮想 ID に差し替える。
+        assert_eq!(left.seed_right_id, 50);
+        assert_eq!(left.seed_lemma, "走る");
+        assert_eq!(left.hist_ids, vec![virt]);
+
+        // 右文脈は `新`(vec [1,0]) ではなく最長一致の `新幹線`(vec [0,1]) を拾い、
+        // 左 2 語（`鉄道鉄道`, raw_left=[1.5, 0]）と右 1 語（`新幹線`, raw_right=[0, 1]）は
+        // 個別に正規化してから足すため、(0.7071, 0.7071) になる。
+        let dparams = super::DecoderParams {
+            table_mode: super::TableMode::Float,
+            ..super::DecoderParams::default()
+        };
+        let (ctx, _gamma) = engine
+            .build_context_vector("鉄道鉄道", "新幹線", &dparams, None)
+            .expect("context vector");
+        let expected = std::f32::consts::FRAC_1_SQRT_2;
+        assert!(
+            (ctx[0] - expected).abs() < 1e-4 && (ctx[1] - expected).abs() < 1e-4,
+            "expected balanced normalized blend ({expected}, {expected}), got {ctx:?}"
+        );
+    }
+
+    #[test]
+    fn overlay_preserves_pos_dp_sem_id_priority_and_t13n_dedup() {
+        use crate::overlay::DecodeOverlay;
+
+        // `の` は終助詞(lid=0, cost=0, is_particle=0, sem=-1)と連体助詞(lid=1, cost=0, is_particle=1, sem=0)の2行。
+        // 名詞(lid=2, rid=2) -> 終助詞(0) に強いペナルティ(+5000)、連体助詞(1) に 0 を設定する。
+        // `相生` は先頭行 sem=-1、2行目 sem=1 で `sem_id_of` が 1 を優先するか検証する。
+        let surfaces = ["汽車", "の", "鉄道", "相生"];
+        let lemmas = ["汽車", "の", "鉄道", "相生"];
+        let entries: [(&str, u32, u16, u16, i32, i32); 6] = [
+            ("あいおい", 3, 2, 2, 100, -1),
+            ("あいおい", 3, 2, 2, 200, 1),
+            ("きしゃ", 0, 2, 2, 100, 0),
+            ("てつどう", 2, 2, 2, 100, 1),
+            ("の", 1, 0, 0, 0, -1), // 終助詞相当（is_particle=0, cost が同値で先頭に来る）
+            ("の", 1, 1, 1, 0, 0),  // 連体助詞相当（is_particle=1）
+        ];
+        type EntryRow = (u32, u16, u16, i32, i32);
+        let mut buckets: Vec<(&str, Vec<EntryRow>)> = Vec::new();
+        for &(r, sid, lid, rid, cost, sem) in &entries {
+            if let Some(last) = buckets.last_mut().filter(|b| b.0 == r) {
+                last.1.push((sid, lid, rid, cost, sem));
+            } else {
+                buckets.push((r, vec![(sid, lid, rid, cost, sem)]));
+            }
+        }
+        buckets.sort_by(|l, r| l.0.as_bytes().cmp(r.0.as_bytes()));
+
+        let mut r_bytes = Vec::new();
+        let mut r_offs = vec![0u32];
+        let mut bucket_offs = Vec::new();
+        let mut entry_bytes = Vec::new();
+        for (reading, rows) in &buckets {
+            bucket_offs.push((entry_bytes.len() / 16) as u32);
+            r_bytes.extend_from_slice(reading.as_bytes());
+            r_offs.push(r_bytes.len() as u32);
+            for &(sid, lid, rid, cost, sem) in rows {
+                entry_bytes.extend_from_slice(&sid.to_le_bytes());
+                entry_bytes.extend_from_slice(&lid.to_le_bytes());
+                entry_bytes.extend_from_slice(&rid.to_le_bytes());
+                entry_bytes.extend_from_slice(&cost.to_le_bytes());
+                entry_bytes.extend_from_slice(&sem.to_le_bytes());
+            }
+        }
+        bucket_offs.push((entry_bytes.len() / 16) as u32);
+
+        let mut s_bytes = Vec::new();
+        let mut s_offs = vec![0u32];
+        let mut l_bytes = Vec::new();
+        let mut l_offs = vec![0u32];
+        for (surface, lemma) in surfaces.iter().zip(lemmas.iter()) {
+            s_bytes.extend_from_slice(surface.as_bytes());
+            s_offs.push(s_bytes.len() as u32);
+            l_bytes.extend_from_slice(lemma.as_bytes());
+            l_offs.push(l_bytes.len() as u32);
+        }
+
+        let stride = 64usize;
+        let mut conn = vec![0i16; stride * stride];
+        conn[2 * stride] = 5000; // 名詞(2) -> 終助詞(0)
+        conn[stride + 2] = 0; // 連体助詞(1) -> 名詞(2)
+        conn[2] = 5000; // BOS(0) -> 終助詞(0)
+
+        let mut params = vec![0u64; BUNDLE_PARAM_COUNT];
+        params[param::N_READINGS] = buckets.len() as u64;
+        params[param::N_ENTRIES] = entries.len() as u64;
+        params[param::N_SURFACES] = surfaces.len() as u64;
+        params[param::MAX_READING_CHARS] = 16;
+        params[param::CONN_STRIDE] = stride as u64;
+        params[param::N_POS] = 3;
+        params[param::SEM_VOCAB] = 2;
+        params[param::SEM_DIM] = 2;
+        params[param::SEM_MAX_K] = 4;
+
+        let float_rows: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
+        let int8_rows: [i8; 4] = [127, 0, 0, 127];
+        let int8_scales: [f32; 2] = [1.0 / 127.0, 1.0 / 127.0];
+
+        let sections: Vec<(&str, Vec<u8>, u32)> = vec![
+            ("params", u64_bytes(&params), 8),
+            ("r_bytes", r_bytes, 1),
+            ("r_offs", u32_bytes(&r_offs), 4),
+            ("bucket_offs", u32_bytes(&bucket_offs), 4),
+            ("entries", entry_bytes, 16),
+            ("s_bytes", s_bytes, 1),
+            ("s_offs", u32_bytes(&s_offs), 4),
+            ("l_bytes", l_bytes, 1),
+            ("l_offs", u32_bytes(&l_offs), 4),
+            ("mozc_conn", i16_bytes(&conn), 2),
+            ("pos_weights", f32_bytes(&[0.2, 0.2, 1.0]), 4),
+            ("pos_is_func", vec![1, 1, 0], 1),
+            ("pos_is_particle", vec![0, 1, 0], 1),
+            ("pos_is_pred", vec![0, 0, 0], 1),
+            ("sem_int8_rows", int8_rows.iter().map(|&v| v as u8).collect(), 1),
+            ("sem_int8_scales", f32_bytes(&int8_scales), 4),
+            ("sem_float_rows", f32_bytes(&float_rows), 4),
+        ];
+        let bundle = Bundle::from_bytes(pack_sections(&sections)).expect("bundle");
+        let engine = NayutaEngine::from_bundle(&bundle).expect("engine");
+
+        // 1. sem_id_of は先頭の -1 より後続の >= 0 を優先する。
+        assert_eq!(engine.sem_id_of("あいおい", "相生"), Some(1));
+        assert_eq!(engine.sem_id_of("の", "の"), Some(0));
+        assert_eq!(engine.sem_id_of("なし", "無し"), None);
+
+        // 2. by_surface が非空でも左文脈 DP が動き、`の` は連体助詞(right_id=1, particle="の")になる。
+        let mut overlay = DecodeOverlay::new(2, 2);
+        overlay.insert_prescaled("まくねーあ", "マクネーア", 2200, true, 2, None);
+        overlay.insert_prescaled("さんじゅう", "30", 2200, true, 2, None);
+        let left = engine.encode_left_context_slots_with_overlay("汽車の", 4, Some(&overlay));
+        assert_eq!(left.seed_right_id, 1);
+        assert_eq!(left.seed_surface, "汽車");
+        assert_eq!(left.seed_particle, "の");
+
+        // 3. 右文脈でも DP が `の` を機能語(is_func=1)と判定し、content_right_window で飛ばす。
+        let dparams = super::DecoderParams {
+            table_mode: super::TableMode::Float,
+            content_right_window: true,
+            katakana_t13n_cost: 3000,
+            numeral_t13n_cost: 3000,
+            katakana_noun_id: 2,
+            numeral_noun_id: 2,
+            ..super::DecoderParams::default()
+        };
+        let (ctx, _) = engine
+            .build_context_vector("", "の鉄道", &dparams, Some(&overlay))
+            .expect("right context vector");
+        assert!(
+            ctx[1] > 0.99 && ctx[0].abs() < 1e-4,
+            "expected right context to skip particle `の` and keep `鉄道` [0,1], got {ctx:?}"
+        );
+
+        // 4. T13N 合成エッジがオーバーレイ動的エッジと重複しない。
+        let kata_reading = "まくねーあ";
+        let kata_bounds = super::char_bounds(kata_reading);
+        let (kata_buckets, _, _) =
+            engine.build_lattice(kata_reading, &kata_bounds, &dparams, &[], &[], Some(&overlay));
+        let kata_count = kata_buckets[0]
+            .iter()
+            .filter(|e| e.end == 5 && e.synth_surface.as_deref() == Some("マクネーア"))
+            .count();
+        assert_eq!(kata_count, 1, "expected 1 katakana edge, got {kata_count}");
+
+        let num_reading = "さんじゅう";
+        let num_bounds = super::char_bounds(num_reading);
+        let (num_buckets, _, _) =
+            engine.build_lattice(num_reading, &num_bounds, &dparams, &[], &[], Some(&overlay));
+        let num_count = num_buckets[0]
+            .iter()
+            .filter(|e| e.end == 5 && e.synth_surface.as_deref() == Some("30"))
+            .count();
+        assert_eq!(num_count, 1, "expected 1 numeral edge, got {num_count}");
     }
 }

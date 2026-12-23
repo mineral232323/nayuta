@@ -155,14 +155,14 @@ share/applications/nayuta-settings.desktop
 
 | パス | 内容 |
 | --- | --- |
-| `~/.local/share/nayuta/` | ユーザー辞書 (`user_dict.tsv`、3 列目に品詞を任意で持つ)、確定履歴 (`choice_learner.json`)、ユーザー英単語 (`en_words.txt`) |
+| `~/.local/share/nayuta/` | ユーザー辞書 (`user_dict.tsv`、3 列目に品詞を任意で持つ)、学習データ (`semantic_learner.json`)、ユーザー英単語 (`en_words.txt`) |
 | `~/.config/nayuta/config.toml` | 設定ファイル |
 | `$XDG_RUNTIME_DIR/nayuta/daemon.sock` | デーモンの UNIX ソケット |
 | `~/.config/autostart/nayuta-daemon.desktop` | ログイン時のデーモン自動起動（`--system` は `/etc/xdg/autostart/`） |
 
-`choice_learner.json` は v2 の確定履歴学習（`ChoiceLearner`）の保存先で、旧 v1 の `online_learner.json`
-（`scorer.onnx` の特徴ベクトルに依存）とは形式が異なります。旧ファイルが残っていても読み込まず、
-空の状態から学習し直します（旧ファイルは削除して構いません）。
+`semantic_learner.json` は Stage 1 意味ベクトル学習（`SemanticLearner`）の保存先です。旧 `choice_learner.json`
+は初回起動時やインポート時に自動で片道移行されます。旧 v1 の `online_learner.json`
+（`scorer.onnx` の特徴ベクトルに依存）とは互換性が無く、読み込まずに空の状態から学習し直します。
 
 ## トラブルシューティング
 

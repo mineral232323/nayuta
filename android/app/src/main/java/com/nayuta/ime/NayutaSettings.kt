@@ -357,7 +357,7 @@ object NayutaSettings {
         set(value) = update(KEY_INCLUDE_PRERELEASES) { it.setTop("include_prereleases", value) }
 
     /**
-     * 確定結果からの学習（`choice_learner.json`）を有効にするか（既定はオフ）。
+     * 確定結果からの学習（`semantic_learner.json`）を有効にするか（既定はオフ）。
      * 旧バージョンで精度歪みの原因になりやすかったため明示オンにする。
      */
     var onlineLearningEnabled: Boolean

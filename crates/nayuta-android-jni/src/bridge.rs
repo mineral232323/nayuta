@@ -110,7 +110,7 @@ fn engine(handle: u64) -> Option<Arc<NayutaEngine>> {
 /// JNI は 15 個の引数を取るので、コア側ではこの構造体に詰め替えて受け取る。
 #[derive(Clone, Debug, Default)]
 pub struct CreateRuntimeParams {
-    /// `filesDir` 相当（`user_dict.tsv` / `choice_learner.json` / `en_words.txt`）。
+    /// `filesDir` 相当（`user_dict.tsv` / `semantic_learner.json` / `en_words.txt`）。
     pub data_dir: Option<PathBuf>,
     /// `filesDir/config.toml`。
     pub config_path: Option<PathBuf>,
@@ -382,6 +382,7 @@ pub fn process_action_json(
     action_json: &str,
     left_context: Option<&str>,
     right_context: Option<&str>,
+    inhibit_learning: bool,
 ) -> String {
     let Some(runtime) = runtime(handle) else {
         return error_ui_json("unknown runtime handle");
@@ -390,10 +391,12 @@ pub fn process_action_json(
         Ok(action) => action,
         Err(e) => return error_ui_json(&format!("invalid InputAction JSON: {e}")),
     };
-    let action = SessionAction::new(session, action).with_context(
-        left_context.map(str::to_string),
-        right_context.map(str::to_string),
-    );
+    let action = SessionAction::new(session, action)
+        .with_context(
+            left_context.map(str::to_string),
+            right_context.map(str::to_string),
+        )
+        .with_learning_inhibited(inhibit_learning);
     match runtime.process_action(&action) {
         Ok(update) => to_json(&update),
         Err(e) => error_ui_json(&e.to_string()),
@@ -829,7 +832,7 @@ pub fn set_english_words(handle: u64, content: &str) -> bool {
         assert!(await_engine_ready(handle, 5_000));
 
         // 壊れた JSON でもパニックせず、キーを消費する UiUpdate を返す。
-        let update = process_action_json(handle, 1, "{not json", None, None);
+        let update = process_action_json(handle, 1, "{not json", None, None, false);
         assert!(update.contains("\"handled\":true"), "{update}");
         assert!(update.contains("\"aux_text\""), "{update}");
 
@@ -849,7 +852,7 @@ pub fn set_english_words(handle: u64, content: &str) -> bool {
         assert_ne!(session, INVALID_HANDLE);
         assert_eq!(session_count(handle), 1);
         // エンジンが無くてもセッションは作れる（NullConverter で縮退運転）。
-        let update = process_action_json(handle, session, "\"Convert\"", Some("きょうは"), None);
+        let update = process_action_json(handle, session, "\"Convert\"", Some("きょうは"), None, false);
         assert!(update.contains("\"handled\""), "{update}");
         let reset = set_input_mode_json(handle, session, "\"alphanumeric\"");
         assert!(reset.contains("\"handled\""), "{reset}");
@@ -949,7 +952,7 @@ pub fn set_english_words(handle: u64, content: &str) -> bool {
         });
         let session = create_session(handle);
         assert_ne!(session, INVALID_HANDLE);
-        process_action_json(handle, session, r#"{"InsertKana":"つ"}"#, None, None);
+        process_action_json(handle, session, r#"{"InsertKana":"つ"}"#, None, None, false);
         let snap: serde_json::Value =
             serde_json::from_str(&session_snapshot_json(handle, session)).unwrap();
         assert_eq!(snap["state"], "Composing");

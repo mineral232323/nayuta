@@ -19,15 +19,16 @@
 
 ### Protocol Version
 ```rust
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 ```
-クライアントは初回接続時に `Request::Hello { protocol_version: PROTOCOL_VERSION, client_name: String }` を送り、デーモンが `Response::Hello { protocol_version, engine_status, daemon_pid }` を返す。バージョン不一致時は `Response::Error` に `protocol version mismatch: daemon 5, client 4` のようなメッセージを載せて返す（デーモン・クライアントの双方が同じ検査を行う）。
+クライアントは初回接続時に `Request::Hello { protocol_version: PROTOCOL_VERSION, client_name: String }` を送り、デーモンが `Response::Hello { protocol_version, engine_status, daemon_pid }` を返す。バージョン不一致時は `Response::Error` に `protocol version mismatch: daemon 6, client 5` のようなメッセージを載せて返す（デーモン・クライアントの双方が同じ検査を行う）。
 
 バージョン履歴:
 
 | 版 | 追加内容 |
 |---|---|
-| **5**（現行） | 0.3.5（全フロント共有の入力モード）と 0.3.6 系（品詞付きユーザー辞書・論理入力アクション）の統合。`Request` 末尾は `GetInputMode` / `SetGlobalInputMode` → `UserDictAddWithPos` / `UserDictListWithPos` / `SessionAction` / `UserDictSetPos` の順、`Response` 末尾は `InputMode` → `UserDictEntriesWithPos` の順 |
+| **6**（現行） | `SessionAction::inhibit_learning`（機密入力欄での学習・辞書登録抑止）の追加 |
+| 5 | 0.3.5（全フロント共有の入力モード）と 0.3.6 系（品詞付きユーザー辞書・論理入力アクション）の統合。`Request` 末尾は `GetInputMode` / `SetGlobalInputMode` → `UserDictAddWithPos` / `UserDictListWithPos` / `SessionAction` / `UserDictSetPos` の順、`Response` 末尾は `InputMode` → `UserDictEntriesWithPos` の順 |
 | 4 | 品詞付きユーザー辞書（`UserDictAddWithPos` / `UserDictListWithPos` / `UserDictSetPos`、`UserPos`、`UserDictEntry`、`Response::UserDictEntriesWithPos`）、論理入力アクション（`InputAction` / `SessionAction`）、`UiUpdate::preedit_cursor` ／ 全フロント共有の入力モード（`GetInputMode` / `SetGlobalInputMode` / `Response::InputMode`） |
 
 v4 への引き上げは commit `40420af`（`feat(proto): PROTOCOL_VERSION を 4 へ上げ UserDictSetPos を追加`）、v5 への引き上げは `feat/56-rust-unification` への `origin/master` 統合（両系統が同じ 4 を別々に使っていたため）。
@@ -259,7 +260,7 @@ pub enum Request {
     GetConfig,
     SetConfig(NayutaConfig),
     ResetLearning,
-    /// 確定履歴（`choice_learner.json`）を JSON で書き出す。
+    /// 学習データ（`semantic_learner.json`）を JSON で書き出す。
     LearningExport,
     /// 確定履歴 JSON を取り込む。旧 `nayuta-online-learner` 形式は拒否する。
     LearningImport {
@@ -363,7 +364,7 @@ pub enum Response {
         /// 境界カタカナモデルか 2 段目 Refiner のどちらかが載っているか。
         has_scorer: bool,
         has_refiner: bool,
-        /// `ChoiceLearner` の累計確定回数（`choice_learner.json` の `updateCount`）。
+        /// `SemanticLearner` の累計更新回数（`semantic_learner.json` の `updateCount`）。
         online_updates: u64,
         user_dict_entries: usize,
     },
@@ -376,7 +377,7 @@ pub enum Response {
     UserDictTsv(String),
     /// `Request::UserDictImport` への応答（取り込んだ件数）。
     ImportedCount(usize),
-    /// `Request::LearningExport` への応答（`choice_learner.json` と同じ形式）。
+    /// `Request::LearningExport` への応答（`semantic_learner.json` と同じ形式）。
     LearningJson(String),
     /// `Request::LearningImport` への応答（取り込み後の累計確定回数）。
     LearningUpdates(u64),
@@ -638,7 +639,7 @@ pub enum SessionState {
 3. **`LiveConverted`（ライブ変換済み）**:
    - 変換結果を `PreeditSpan`（文節ごと。`ambiguous == true` の文節は `PreeditStyle::Ambiguous`、それ以外は `Underline`）で表示し、通常は候補ウィンドウを出さない。`live_ambiguous_candidates` が有効で曖昧な文節がある場合は、最初の曖昧文節を `PreeditStyle::Selected` としてその候補ウィンドウを自動で開く。
    - **続けて文字キーを打った場合**: 確定せずに `Composing` へ戻し、入力文字を `reading` へ追加して再変換タイマーをセットする（Android / `nayuta-linux` と同じ直感的なライブ変換体験）。
-   - `Enter`: 現在の変換結果を確定し、`Converter::learn()`（＝`ChoiceLearner` への確定履歴記録。`online_learning` 有効時のみ）を呼んで `Idle` へ。
+   - `Enter`: 現在の変換結果を確定し、`Converter::learn()`（＝`SemanticLearner` への学習記録。`online_learning` 有効時のみ）を呼んで `Idle` へ。
    - `Space` / `Down` / `Tab`: **`SegmentConverting`**（文節ごとの候補選択モード）へ移行（候補ウィンドウが既に開いている場合は `Space` / `Down` で次候補へ進み、`1`..`9`・クリック・`Right`/`Left`・`Tab` もそのまま文節操作として機能する）。
      - `ambiguous_focus` が有効（既定）の場合、`Space` / `Down` でも最初の曖昧語（曖昧語が無ければ曖昧さスコア最大の文節）へフォーカスする。`Tab` は常に最初の曖昧語へフォーカス移動する。
    - `Escape` / `Backspace`: 変換解除して `Composing`（読み）へ戻る。
@@ -654,7 +655,7 @@ pub enum SessionState {
      - `Right` / `Left`（修飾なし）: フォーカス文節を右/左へ移動
      - `Shift + Right` / `Shift + Left`: フォーカス文節の区切りを 1 文字伸ばす / 縮める（該当文節を `candidates_for` で引き直し、残りの末尾は確定済み前半を文脈として `segments()` で再分割する）
      - `Tab` / `Shift+Tab`: 次の/前の曖昧語（`ambiguous == true`）へジャンプ（無ければ次/前の文節）
-     - `Enter`: 全文節を結合して確定し、各文節（または確定語）に対して `Converter::learn()` を呼ぶ（`online_learning` 有効時のみ。`ChoiceLearner` に `(直前語, 読み, 表記)` を記録し、次回の候補順へ有界ボーナスとして効く）とともに、`auto_user_dict` 有効時は手動変更した文節をユーザー辞書へ記憶して `Idle` へ。ただしシステム辞書・数詞・英語辞書に既にある語は `should_auto_learn_user_word` が偽を返すため記憶しない（同音異義語の固定化防止）
+     - `Enter`: 全文節を結合して確定し、各文節（または確定語）に対して `Converter::learn()` を呼ぶ（`online_learning` 有効時のみ。`SemanticLearner` が意味ベクトル差分と基礎コストを更新し、`DecodeOverlay` 経由で Stage 1 に反映する）とともに、`auto_user_dict` 有効時は手動変更した文節をユーザー辞書へ記憶して `Idle` へ。ただしシステム辞書・数詞・英語辞書に既にある語は `should_auto_learn_user_word` が偽を返すため記憶しない（同音異義語の固定化防止）
      - `Escape` / `Backspace`: `Composing`（読み）へ戻る
      - 文字キー（小文字ローマ字等）: 現在の変換結果を確定して `learn()` し、新しい文字から `Composing` を開始
 5. **`FocusOut` / `Reset`**:

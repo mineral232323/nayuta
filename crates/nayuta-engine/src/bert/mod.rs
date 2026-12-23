@@ -12,7 +12,7 @@ pub use boundary::{
     DEFAULT_PAD_ID, DEFAULT_UNK_ID,
 };
 pub use learner::{
-    ChoiceEntry, ChoiceLearner, ChoiceLearnerState, BONUS_MAX, BONUS_PER_CHOICE, MAX_ENTRIES,
+    Correction, LearnedWord, SemanticEntry, SemanticLearner, SemanticLearnerState, MAX_ENTRIES,
     STATE_KIND, STATE_VERSION,
 };
 pub use refiner::{

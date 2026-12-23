@@ -78,6 +78,9 @@ internal class FakeRustBridge(
     /** 直近の `processActionJson` に渡されたカーソル前文脈。 */
     var lastLeftContext: String? = null
 
+    /** 直近の `processActionJson` に渡された機密欄フラグ。 */
+    var lastInhibitLearning: Boolean = false
+
     /** 直近の `processActionJson` に渡されたカーソル後文脈。 */
     var lastRightContext: String? = null
 
@@ -304,11 +307,13 @@ internal class FakeRustBridge(
         actionJson: String,
         leftContext: String?,
         rightContext: String?,
+        inhibitLearning: Boolean,
     ): String {
         val session = sessions[sessionId] ?: return PASSTHROUGH
         actions.add(actionJson)
         lastLeftContext = leftContext
         lastRightContext = rightContext
+        lastInhibitLearning = inhibitLearning
         val action = MiniJson.parse(actionJson)
         // 英数モードでは物理キーと英単語予測だけが通る（Rust と同じ）
         if (session.mode == "alphanumeric" && !isPassThroughInAlphanumeric(action)) {

@@ -11,6 +11,9 @@ use nayuta_session::{AutoEnglishMode, RomajiState, Session, SessionState};
 
 /// (context, reading, candidates, chosen) recorded by every `learn` call.
 type Learned = (String, String, Vec<String>, usize);
+/// (left context, right context, reading, candidates, chosen, touched) recorded by every
+/// `learn_with_right_context` call.
+type LearnedWithRight = (String, String, String, Vec<String>, usize, bool);
 /// (character length, candidate surfaces, ambiguous, ambiguity_score) for a scripted segment.
 type ScoredSegmentSpec = (usize, Vec<String>, bool, f32);
 
@@ -32,6 +35,8 @@ struct MockConverter {
     right_contexts: Mutex<Vec<String>>,
     /// Left contexts (cursor-before text plus the fixed prefix surfaces) in call order.
     left_contexts: Mutex<Vec<String>>,
+    /// 前後文脈つきの学習呼び出し（`learn_with_right_context`）。
+    learned_with_right: Mutex<Vec<LearnedWithRight>>,
 }
 
 impl MockConverter {
@@ -64,6 +69,10 @@ impl MockConverter {
 
     fn left_contexts(&self) -> Vec<String> {
         self.left_contexts.lock().unwrap().clone()
+    }
+
+    fn learned_with_right(&self) -> Vec<LearnedWithRight> {
+        self.learned_with_right.lock().unwrap().clone()
     }
 }
 
@@ -152,6 +161,26 @@ impl Converter for MockConverter {
             .unwrap_or_else(|| vec![reading.to_string()])
     }
 
+    fn learn_with_right_context(
+        &self,
+        context: &str,
+        right_context: &str,
+        reading: &str,
+        candidates: &[String],
+        chosen: usize,
+        touched: bool,
+    ) {
+        self.learned_with_right.lock().unwrap().push((
+            context.to_string(),
+            right_context.to_string(),
+            reading.to_string(),
+            candidates.to_vec(),
+            chosen,
+            touched,
+        ));
+        self.learn(context, reading, candidates, chosen);
+    }
+
     fn learn(&self, context: &str, reading: &str, candidates: &[String], chosen: usize) {
         self.learned.lock().unwrap().push((
             context.to_string(),
@@ -204,7 +233,10 @@ impl Converter for MockConverter {
 const READY: EngineStatus = EngineStatus::Ready;
 
 fn session() -> Session {
-    Session::with_live_delay_ms(500)
+    // 既定の `online_learning` は設定側でオフなので、状態機械のテストでは明示的に有効化する。
+    let mut session = Session::with_live_delay_ms(500);
+    session.set_online_learning(true);
+    session
 }
 
 fn send(
@@ -895,7 +927,7 @@ fn wide_candidates() -> Vec<String> {
 }
 
 #[test]
-fn learning_is_skipped_for_selections_beyond_the_model_window() {
+fn selections_beyond_the_old_model_window_are_learned() {
     let converter = MockConverter::with_segments(
         "きょう",
         vec![(3, wide_candidates(), false)],
@@ -904,29 +936,31 @@ fn learning_is_skipped_for_selections_beyond_the_model_window() {
     type_text(&mut session, "kyou", &converter, READY);
     send(&mut session, KeyEvent::plain(KeyCode::Space), &converter, READY);
 
-    // "9" selects index 8: it must be committed without training the learner on index 7.
+    // "9" selects index 8. 旧 v1 の 8 件窓は廃止したので、そのまま 8 番として学習する。
     let update = send(&mut session, KeyEvent::ch('9'), &converter, READY);
     assert_eq!(update.commit_text.as_deref(), Some("候補8"));
-    assert!(
-        converter.learned().is_empty(),
-        "chosen = 8 must not be clamped to 7 for learning: {:?}",
-        converter.learned()
+    let learned = converter.learned();
+    assert_eq!(learned.len(), 1);
+    assert_eq!(learned[0].3, 8, "the chosen index is not clamped");
+    assert_eq!(
+        learned[0].2.len(),
+        wide_candidates().len(),
+        "the whole candidate list is passed to the learner"
     );
 
-    // Index 7 is inside the window and must still be learned correctly.
+    // Index 7 も同じく学習される。
     let mut session = self::session();
     type_text(&mut session, "kyou", &converter, READY);
     send(&mut session, KeyEvent::plain(KeyCode::Space), &converter, READY);
     let update = send(&mut session, KeyEvent::ch('8'), &converter, READY);
     assert_eq!(update.commit_text.as_deref(), Some("候補7"));
     let learned = converter.learned();
-    assert_eq!(learned.len(), 1);
-    assert_eq!(learned[0].2.len(), 8, "the list is truncated to the model window");
-    assert_eq!(learned[0].3, 7);
+    assert_eq!(learned.len(), 2);
+    assert_eq!(learned[1].3, 7);
 }
 
 #[test]
-fn direct_selection_beyond_the_model_window_does_not_learn() {
+fn direct_selection_beyond_the_old_model_window_learns() {
     let mut converter = MockConverter::with_segments(
         "きょう",
         vec![(3, wide_candidates(), false)],
@@ -940,15 +974,17 @@ fn direct_selection_beyond_the_model_window_does_not_learn() {
     let update = session.select_candidate(8, Some(""), None, &converter);
     assert_eq!(update.commit_text.as_deref(), Some("候補8"));
     assert_eq!(session.state(), SessionState::Idle);
-    assert!(converter.learned().is_empty());
+    let learned = converter.learned();
+    assert_eq!(learned.len(), 1);
+    assert_eq!(learned[0].3, 8);
 
     let mut session = self::session();
     type_text(&mut session, "kyou", &converter, READY);
     let update = session.select_candidate(2, Some(""), None, &converter);
     assert_eq!(update.commit_text.as_deref(), Some("候補2"));
     let learned = converter.learned();
-    assert_eq!(learned.len(), 1);
-    assert_eq!(learned[0].3, 2);
+    assert_eq!(learned.len(), 2);
+    assert_eq!(learned[1].3, 2);
 }
 
 #[test]
@@ -2246,4 +2282,131 @@ fn long_vowel_key_inserts_chokon_without_going_through_romaji() {
     assert_eq!(span_texts(&update), vec!["こー"]);
     assert_eq!(update.commit_text, None);
     assert_eq!(session.pending_romaji(), "");
+}
+
+#[test]
+fn segment_learning_sends_the_following_segments_as_right_context() {
+    let converter = MockConverter::with_segments(
+        "きしゃにのる",
+        vec![
+            (3, vec!["記者".to_string(), "汽車".to_string()], true),
+            (1, vec!["に".to_string()], false),
+            (2, vec!["乗る".to_string()], false),
+        ],
+    );
+    let mut session = session();
+    type_text(&mut session, "kishaninoru", &converter, READY);
+    send(&mut session, KeyEvent::plain(KeyCode::Space), &converter, READY);
+    // 先頭文節（きしゃ）を「記者」から「汽車」へ選び直す。
+    send(&mut session, KeyEvent::plain(KeyCode::Space), &converter, READY);
+    send(&mut session, KeyEvent::plain(KeyCode::Right), &converter, READY);
+    send(&mut session, KeyEvent::plain(KeyCode::Right), &converter, READY);
+    let update = send(&mut session, KeyEvent::plain(KeyCode::Enter), &converter, READY);
+    assert_eq!(update.commit_text.as_deref(), Some("汽車に乗る"));
+
+    let learned = converter.learned_with_right();
+    assert_eq!(learned.len(), 3);
+    // 先頭文節は後続の「に乗る」を右文脈として受け取る（SOV の手がかりは後ろ）。
+    assert_eq!(learned[0].0, "", "文頭は左文脈なし");
+    assert_eq!(learned[0].1, "に乗る");
+    assert_eq!(learned[0].2, "きしゃ");
+    assert_eq!(learned[0].4, 1);
+    assert!(learned[0].5, "選び直した文節は touched");
+    // 末尾文節の右文脈は空（カーソル後ろも空）。
+    assert_eq!(learned[2].1, "");
+}
+
+#[test]
+fn inhibited_learning_skips_both_the_learner_and_the_user_dictionary() {
+    let converter = MockConverter::with_segments(
+        "きょう",
+        vec![(3, vec!["今日".to_string(), "京".to_string()], false)],
+    );
+    let mut session = session();
+    assert!(session.online_learning());
+    session.set_learning_inhibited(true);
+    assert!(session.is_learning_inhibited());
+    type_text(&mut session, "kyou", &converter, READY);
+    send(&mut session, KeyEvent::plain(KeyCode::Space), &converter, READY);
+    send(&mut session, KeyEvent::plain(KeyCode::Space), &converter, READY);
+    let update = send(&mut session, KeyEvent::plain(KeyCode::Enter), &converter, READY);
+    assert_eq!(update.commit_text.as_deref(), Some("京"));
+    assert!(converter.learned().is_empty(), "機密欄では学習しない");
+    assert!(
+        converter.remembered().is_empty(),
+        "機密欄では辞書登録もしない"
+    );
+
+    // フラグを外せば通常どおり学習する。
+    let mut session = self::session();
+    type_text(&mut session, "kyou", &converter, READY);
+    send(&mut session, KeyEvent::plain(KeyCode::Space), &converter, READY);
+    send(&mut session, KeyEvent::plain(KeyCode::Space), &converter, READY);
+    let _ = send(&mut session, KeyEvent::plain(KeyCode::Enter), &converter, READY);
+    assert!(!converter.learned().is_empty());
+}
+
+#[test]
+fn focus_out_and_reset_clear_learning_inhibited() {
+    let converter = MockConverter::with_segments(
+        "きょう",
+        vec![(3, vec!["今日".to_string()], false)],
+    );
+    let mut session = session();
+    session.set_learning_inhibited(true);
+    session.focus_out();
+    assert!(!session.is_learning_inhibited());
+
+    session.set_learning_inhibited(true);
+    session.reset();
+    assert!(!session.is_learning_inhibited());
+    let _ = converter;
+}
+
+#[test]
+fn direct_selection_on_multi_segment_sentence_does_not_learn_whole_sentence() {
+    let mut converter = MockConverter::with_segments(
+        "きょうは",
+        vec![
+            (3, vec!["今日".to_string(), "京".to_string()], false),
+            (1, vec!["は".to_string()], false),
+        ],
+    );
+    converter.sentences.insert(
+        "きょうは".to_string(),
+        vec![
+            "今日は".to_string(),
+            "京は".to_string(),
+            "別文全体".to_string(),
+        ],
+    );
+
+    // 1 文節だけ差がある場合はその文節（きょう）と右文脈（は）だけを学習する。
+    let mut session = session();
+    type_text(&mut session, "kyouha", &converter, READY);
+    let update = session.select_candidate(1, Some(""), None, &converter);
+    assert_eq!(update.commit_text.as_deref(), Some("京は"));
+    let learned = converter.learned_with_right();
+    assert_eq!(learned.len(), 1);
+    assert_eq!(learned[0].1, "は");
+    assert_eq!(learned[0].2, "きょう");
+    assert_eq!(learned[0].4, 1);
+
+    // どの単一文節差分にも一致しない全文候補は学習しない。
+    let mut session = self::session();
+    type_text(&mut session, "kyouha", &converter, READY);
+    let update = session.select_candidate(2, Some(""), None, &converter);
+    assert_eq!(update.commit_text.as_deref(), Some("別文全体"));
+    assert_eq!(converter.learned().len(), 1);
+
+    // 全文候補 1 位を選んだ場合は、各文節を chosen=0, touched=false で学習呼び出しし、
+    // エンジン側の未知語ウォームアップ（record_usage）だけを通す。
+    let mut session = self::session();
+    type_text(&mut session, "kyouha", &converter, READY);
+    let update = session.select_candidate(0, Some(""), None, &converter);
+    assert_eq!(update.commit_text.as_deref(), Some("今日は"));
+    let learned = converter.learned_with_right();
+    assert_eq!(learned.len(), 3);
+    assert_eq!((learned[1].0.as_str(), learned[1].1.as_str(), learned[1].2.as_str(), learned[1].4, learned[1].5), ("", "は", "きょう", 0, false));
+    assert_eq!((learned[2].0.as_str(), learned[2].1.as_str(), learned[2].2.as_str(), learned[2].4, learned[2].5), ("今日", "", "は", 0, false));
 }

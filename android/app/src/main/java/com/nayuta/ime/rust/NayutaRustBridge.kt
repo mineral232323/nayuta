@@ -91,6 +91,7 @@ object NayutaRustBridge {
             actionJson: String,
             leftContext: String?,
             rightContext: String?,
+            inhibitLearning: Boolean = false,
         ): String
 
         fun triggerLiveConvertJson(
@@ -224,6 +225,7 @@ object NayutaRustBridge {
         actionJson: String,
         leftContext: String?,
         rightContext: String?,
+        inhibitLearning: Boolean,
     ): String
 
     @JvmStatic
@@ -782,8 +784,16 @@ object NayutaRustBridge {
         leftContext: String? = null,
         rightContext: String? = null,
         handle: Long = runtimeHandle,
+        inhibitLearning: Boolean = false,
     ): UiUpdate = parseUiUpdate(
-        backend().processActionJson(handle, sessionId, actionJson, leftContext, rightContext),
+        backend().processActionJson(
+            handle,
+            sessionId,
+            actionJson,
+            leftContext,
+            rightContext,
+            inhibitLearning,
+        ),
     )
 
     /** ライブ変換タイマー発火時の更新。 */
@@ -1203,7 +1213,15 @@ object NayutaRustBridge {
             actionJson: String,
             leftContext: String?,
             rightContext: String?,
-        ): String = nativeProcessActionJson(handle, sessionId, actionJson, leftContext, rightContext)
+            inhibitLearning: Boolean,
+        ): String = nativeProcessActionJson(
+            handle,
+            sessionId,
+            actionJson,
+            leftContext,
+            rightContext,
+            inhibitLearning,
+        )
 
         override fun triggerLiveConvertJson(
             handle: Long,

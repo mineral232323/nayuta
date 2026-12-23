@@ -1141,7 +1141,7 @@ class SettingsActivity : AppCompatActivity() {
         }
         column.addView(
             ui.caption(
-                "確定した選択を端末内の ChoiceLearner（Rust）が学習します。" +
+                "確定した選択を端末内の SemanticLearner（Rust）が学習します。" +
                     "学習内容は外部へ送信しません。",
             ),
         )

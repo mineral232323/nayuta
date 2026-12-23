@@ -49,6 +49,15 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
+ONNX を使うテスト（`engine_assets` の Refiner 系、`daemon_client`）は ORT の共有ライブラリを
+要する。ホストに無い場合は `ORT_DYLIB_PATH` で指定すれば全件通る:
+
+```bash
+ORT_DYLIB_PATH=/path/to/libonnxruntime.so cargo test --workspace
+```
+
+未指定だと `OrtUnavailable` で 4 件落ちる（コードの不具合ではない）。
+
 `apps/nayuta-settings` は workspace から `exclude` してあるので、単体で触る場合は
 `--manifest-path apps/nayuta-settings/Cargo.toml` を付ける。
 

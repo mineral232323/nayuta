@@ -11,8 +11,8 @@
 //!    [`SurfaceRefiner`] の Phase C 経路比較を走らせる。
 //! 4. 文節候補は [品詞付きユーザー辞書](UserDictionary) → 英語 → Stage 1 候補 → 括弧の別表記 →
 //!    カタカナ → 複合数詞 → ひらがな読み、の順に組み立て、末尾の予約枠を必ず確保する。
-//! 5. 手動選択は [`ChoiceLearner`]（`choice_learner.json`）へ記録し、次回の候補順へ
-//!    有界ボーナスとして反映する。
+//! 5. 確定時の訂正・未知語採用は [`SemanticLearner`]（`semantic_learner.json`）へ記録し、
+//!    [`DecodeOverlay`] 経由で Stage 1 の意味ベクトルと基礎コストへ直接反映する。
 //!
 //! 旧 v1 の `lexicon.ndict` / `bigram.bin` / `scorer.onnx` は読み込まない。 ONNX 依存は
 //! すべて任意で、モデルが無ければ Stage 1 単体で動く。
@@ -40,11 +40,11 @@ pub use assets::{
 pub use bert::{
     collate_refiner_batch, encode_chars, encode_refiner_input, encode_refiner_input_full,
     encode_refiner_input_with_vocab, onnx_runtime_library_path, parse_vocab,
-    set_ort_dylib_path_override, BoundaryKatakanaModel, BoundaryPrediction, ChoiceEntry,
-    ChoiceLearner, ChoiceLearnerState, CollatedRefinerBatch, EncodedRefinerInput,
-    RefinerInputOptions, RefinerOutput, RefinerPathRequest, RefinerVocab, SurfaceRefiner,
-    BONUS_MAX, BONUS_PER_CHOICE, BOUNDARY_ASSET, DEFAULT_INTRA_THREADS, DEFAULT_PAD_ID,
-    DEFAULT_UNK_ID, MAX_ENTRIES, STATE_KIND, STATE_VERSION, VOCAB_TYPE_CHAR, VOCAB_TYPE_SUBWORD,
+    set_ort_dylib_path_override, BoundaryKatakanaModel, BoundaryPrediction, Correction,
+    LearnedWord, SemanticEntry, SemanticLearner, SemanticLearnerState, CollatedRefinerBatch,
+    EncodedRefinerInput, RefinerInputOptions, RefinerOutput, RefinerPathRequest, RefinerVocab,
+    SurfaceRefiner, BOUNDARY_ASSET, DEFAULT_INTRA_THREADS, DEFAULT_PAD_ID, DEFAULT_UNK_ID,
+    MAX_ENTRIES, STATE_KIND, STATE_VERSION, VOCAB_TYPE_CHAR, VOCAB_TYPE_SUBWORD,
 };
 pub use engine::{open_engine, Converter, EngineConfig, NayutaEngine, Segment};
 pub use english::EnglishLexicon;

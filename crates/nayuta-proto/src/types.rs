@@ -10,12 +10,10 @@ use crate::config::NayutaConfig;
 
 /// Version of the wire protocol. Sent in [`Request::Hello`].
 ///
-/// `postcard` は列挙体を宣言順の添字で符号化するため、末尾にバリアントを足しただけでも
-/// 双方のバージョンが揃っていないと意味がずれる。5 は 0.3.5（`GetInputMode` /
-/// `SetGlobalInputMode` / `Response::InputMode`）と 0.3.6 系（`UserDictAddWithPos` /
-/// `UserDictListWithPos` / `SessionAction` / `UserDictSetPos` /
-/// `UserDictEntriesWithPos`）の統一で、両方の追加を 1 つの定義にまとめたもの。
-pub const PROTOCOL_VERSION: u32 = 5;
+/// `postcard` は列挙体・構造体をフィールド順で符号化するため、バリアントやフィールドを
+/// 足したときはバージョンを上げて双方の不一致を `Hello` で検知する。6 は
+/// `SessionAction::inhibit_learning` の追加（5 は 0.3.5 / 0.3.6 系の統一）。
+pub const PROTOCOL_VERSION: u32 = 6;
 
 /// Largest accepted `postcard` payload, in bytes. Larger frames are rejected and the connection
 /// dropped.
@@ -333,6 +331,9 @@ pub struct SessionAction {
     /// カーソル後の確定済みテキスト（~32 文字）。安全な入力欄では `None`。
     #[serde(default)]
     pub surrounding_context_after: Option<String>,
+    /// 機密入力欄（パスワード・シークレットモード等）で学習・辞書登録を止める。
+    #[serde(default)]
+    pub inhibit_learning: bool,
 }
 
 impl SessionAction {
@@ -343,6 +344,7 @@ impl SessionAction {
             action,
             surrounding_context: None,
             surrounding_context_after: None,
+            inhibit_learning: false,
         }
     }
 
@@ -350,6 +352,12 @@ impl SessionAction {
     pub fn with_context(mut self, before: Option<String>, after: Option<String>) -> Self {
         self.surrounding_context = before;
         self.surrounding_context_after = after;
+        self
+    }
+
+    /// 機密入力欄フラグを付ける（学習・辞書登録を止める）。
+    pub fn with_learning_inhibited(mut self, inhibited: bool) -> Self {
+        self.inhibit_learning = inhibited;
         self
     }
 }

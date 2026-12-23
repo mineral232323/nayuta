@@ -212,11 +212,15 @@ flowchart TD
 
 #### パーソナライズ学習の v2 対応（旧 `OnlineLearner` の扱い）
 
-旧 v1 の `OnlineLearner` は `scorer.onnx` が出力する中間特徴ベクトル `phi` に依存していたため、`scorer.onnx` 廃止に伴い以下の **v2 確定履歴ブースト器（`ChoiceLearner`）** へ置き換える。
+旧 v1 の `OnlineLearner` は `scorer.onnx` が出力する中間特徴ベクトル `phi` に依存していたため、`scorer.onnx` 廃止に伴い置き換えた。 経緯として、まず **選択回数カウンタ（`ChoiceLearner`）** に縮退させ、その後 **Stage 1 の意味ベクトル・基礎コスト学習（`SemanticLearner`）** へ発展させている。
 
-- 保存先: `<data_dir>/choice_learner.json`（上限 4,096 エントリ、LRU + 時間減衰）
-- 仕組み: ユーザーが文節変換で第 1 候補以外を手動選択して確定した際、`(直前語 surface_hash, reading, chosen_surface)` の選択カウントを更新し、次回変換時に該当候補の順序・Stage 1 同音スコアへ有界ボーナス（最大コスト補正上限あり・暴走防止付き）を加算する。
-- 設定の `online_learning`（既定オフ）・リセット・JSON エクスポート/インポート UI はそのままこの `ChoiceLearner` に接続する。
+- 現行実装: `SemanticLearner` + `DecodeOverlay`（`<data_dir>/semantic_learner.json`）。
+  文脈ベクトルを教師信号に `delta_v`（128 次元）と `delta_cost` を更新し、Stage 1 の
+  ラティスコストと意味スコアへ直接反映する。 設計と数理は
+  [stage1-semantic-learning.md](stage1-semantic-learning.md)、仕様は
+  [online-learning.md](online-learning.md) を参照。
+- 設定の `online_learning`（既定オフ）・リセット・JSON エクスポート/インポート UI は
+  この学習器に接続する。 旧 `choice_learner.json` は初回起動時に片道移行する。
 
 ---
 

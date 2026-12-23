@@ -40,7 +40,7 @@ enum Command {
         /// Assets directory (`dict/`, `model/`).
         #[arg(long)]
         assets: Option<PathBuf>,
-        /// Data directory (`user_dict.tsv`, `choice_learner.json`).
+        /// Data directory (`user_dict.tsv`, `semantic_learner.json`).
         #[arg(long)]
         data: Option<PathBuf>,
         /// Emit JSON instead of human-readable text.
@@ -111,7 +111,7 @@ enum Command {
         #[arg(long)]
         socket: Option<PathBuf>,
     },
-    /// Export or import online-learning weights (`choice_learner.json`).
+    /// Export or import online-learning state (`semantic_learner.json`).
     Learning {
         #[command(subcommand)]
         action: LearningAction,
@@ -203,13 +203,13 @@ enum UserDictAction {
 
 #[derive(Debug, Subcommand)]
 enum LearningAction {
-    /// Export `choice_learner.json`.
+    /// Export `semantic_learner.json`.
     Export {
         /// Write to a file instead of stdout.
         #[arg(long)]
         output: Option<PathBuf>,
     },
-    /// Import `choice_learner.json` from a file.
+    /// Import `semantic_learner.json` from a file (legacy `choice_learner.json` is migrated).
     Import {
         /// Path to the JSON file.
         file: PathBuf,

@@ -185,19 +185,33 @@ fn real_conversion_live_converts_and_commits_over_the_socket() {
     assert_ne!(converted, "きょうは", "live conversion should change the text");
     assert!(live.candidates.is_none());
 
-    // Space enters segment conversion, Enter commits and learns.
+    // Space enters segment conversion. このまま 1 位で確定しても、学習は誤り駆動なので
+    // 何も記録されない。 2 位へ選び直してから確定する。
     let update = client
         .process_key(session, &KeyEvent::plain(KeyCode::Space), None, None)
         .unwrap();
-    assert!(update.candidates.is_some(), "candidate window in segment mode");
+    let candidates = update.candidates.expect("candidate window in segment mode");
+    assert!(
+        candidates.items.len() >= 2,
+        "segment 0 of `きょうは` needs a homophone to correct"
+    );
+    let update = client
+        .process_key(session, &KeyEvent::plain(KeyCode::Space), None, None)
+        .unwrap();
+    assert_eq!(
+        update.candidates.as_ref().map(|window| window.cursor),
+        Some(1),
+        "the second candidate should be selected"
+    );
+    let corrected: String = update.preedit.iter().map(|span| span.text.as_str()).collect();
     let update = client
         .process_key(session, &KeyEvent::plain(KeyCode::Enter), None, None)
         .unwrap();
-    assert_eq!(update.commit_text.as_deref(), Some(converted.as_str()));
+    assert_eq!(update.commit_text.as_deref(), Some(corrected.as_str()));
     assert!(update.preedit.is_empty());
 
-    // v2 の確定履歴学習（`ChoiceLearner`）は常に利用可能で、上の `online_learning = true`
-    // により確定が学習される（旧 v1 の `scorer.onnx` / `phi` は使わない）。
+    // v2 の意味ベクトル学習（`SemanticLearner`）は常に利用可能で、上の `online_learning = true`
+    // と 2 位への訂正により確定が学習される（旧 v1 の `scorer.onnx` / `phi` は使わない）。
     let status = client.status().unwrap();
     assert!(
         status.has_scorer,

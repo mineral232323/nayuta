@@ -178,6 +178,15 @@ impl UserDictionary {
             .unwrap_or_default()
     }
 
+    /// `(reading, surface)` の品詞（未登録なら `None`）。
+    pub fn pos_of(&self, reading: &str, surface: &str) -> Option<UserPos> {
+        self.entries
+            .get(reading)?
+            .iter()
+            .find(|e| e.surface == surface)
+            .map(|e| e.pos)
+    }
+
     /// `reading` の登録内容（品詞込み、登録順）。
     pub fn entries_with_pos(&self, reading: &str) -> Vec<UserDictEntry> {
         self.entries

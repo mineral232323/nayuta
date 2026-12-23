@@ -41,7 +41,7 @@
 //! nativeStatusJson(handle: Long): String
 //! nativeCreateSession(handle: Long): Long
 //! nativeDestroySession(handle: Long, sessionId: Long)
-//! nativeProcessActionJson(handle, sessionId, actionJson, leftContext?, rightContext?): String
+//! nativeProcessActionJson(handle, sessionId, actionJson, leftContext?, rightContext?, inhibitLearning: Boolean): String
 //! nativeTriggerLiveConvertJson(handle, sessionId, leftContext?, rightContext?): String
 //! nativeFocusOutJson(handle, sessionId): String
 //! nativeResetSessionJson(handle, sessionId): String

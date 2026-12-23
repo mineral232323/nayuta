@@ -24,7 +24,7 @@ use crate::config_store::{load_config_file, save_config_file};
 pub struct RuntimeConfig {
     /// アセットディレクトリ（`dict/` と `model/`）。`None` なら自動探索。
     pub assets: Option<PathBuf>,
-    /// データディレクトリ（`user_dict.tsv` / `choice_learner.json` / `en_words.txt`）。
+    /// データディレクトリ（`user_dict.tsv` / `semantic_learner.json` / `en_words.txt`）。
     pub data: Option<PathBuf>,
     /// `config.toml` のパス。`None` なら [`RuntimeConfig::default_config_path`]。
     pub config_path: Option<PathBuf>,
@@ -512,6 +512,8 @@ impl NayutaRuntime {
     pub fn process_action(&self, action: &SessionAction) -> Result<UiUpdate, RuntimeError> {
         self.with_session(action.session_id, |session, converter, status| {
             let synced = self.sync_input_mode(session);
+            // 機密入力欄（パスワード・シークレットモード等）では学習も辞書登録もしない。
+            session.set_learning_inhibited(action.inhibit_learning);
             let mut update = session.process_action(
                 &action.action,
                 action.surrounding_context.as_deref(),
@@ -736,7 +738,7 @@ impl NayutaRuntime {
         Ok(self.engine_or_err()?.reset_online_learning()?)
     }
 
-    /// 確定履歴学習の JSON（`choice_learner.json` と同じ形式）。
+    /// 意味ベクトル学習の JSON（`semantic_learner.json` と同じ形式）。
     pub fn learning_export_json(&self) -> Result<String, RuntimeError> {
         Ok(self.engine_or_err()?.export_online_learning_json()?)
     }

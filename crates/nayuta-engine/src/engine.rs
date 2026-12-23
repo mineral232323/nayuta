@@ -16,17 +16,18 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard, RwLock};
+use std::sync::{Arc as SyncArc, Mutex, MutexGuard, RwLock};
 
 use nayuta_decoder::bundle::Bundle;
 use nayuta_decoder::decoder::{DecodeOutput, DecoderParams, NayutaEngine as Stage1Engine};
+use nayuta_decoder::overlay::DecodeOverlay;
 use nayuta_proto::{UserDictEntry, UserPos};
 
 use crate::asset_fd::{map_asset, EngineAssetFd, EngineAssetOverrides};
 use crate::assets::{find_bundle, resolve_assets_dir, resolve_data_dir, BUNDLE_NAMES};
 use crate::bert::{
-    set_ort_dylib_path_override, BoundaryKatakanaModel, ChoiceLearner, RefinerPathRequest,
-    SurfaceRefiner, DEFAULT_INTRA_THREADS,
+    set_ort_dylib_path_override, BoundaryKatakanaModel, Correction, RefinerPathRequest,
+    SemanticLearner, SurfaceRefiner, DEFAULT_INTRA_THREADS,
 };
 use crate::english::EnglishLexicon;
 use crate::english_words::EnglishWordList;
@@ -68,6 +69,23 @@ pub trait Converter: Send + Sync {
     fn candidates_for(&self, reading: &str) -> Vec<String>;
     /// 確定結果を学習する。
     fn learn(&self, context: &str, reading: &str, candidates: &[String], chosen: usize);
+
+    /// 確定結果を前後文脈つきで学習する。
+    ///
+    /// `right_context` は確定文の後続文節とカーソル後ろのテキスト、`touched` は
+    /// その文節をユーザーが選び直したか（訂正か）を表す。 右文脈を使わない実装は
+    /// [`Converter::learn`] へ委譲する。
+    fn learn_with_right_context(
+        &self,
+        context: &str,
+        _right_context: &str,
+        reading: &str,
+        candidates: &[String],
+        chosen: usize,
+        _touched: bool,
+    ) {
+        self.learn(context, reading, candidates, chosen);
+    }
 
     /// カーソル後ろの確定済みテキストも見る変換（Phase B/C 右文脈）。
     ///
@@ -127,7 +145,7 @@ pub trait Converter: Send + Sync {
 pub struct EngineConfig {
     /// アセットディレクトリ（`dict/`, `model/`）の明示指定。
     pub assets_dir: Option<PathBuf>,
-    /// データディレクトリ（`user_dict.tsv`, `choice_learner.json`）の明示指定。
+    /// データディレクトリ（`user_dict.tsv`, `semantic_learner.json`）の明示指定。
     pub data_dir: Option<PathBuf>,
     /// `dict/english.tsv` を読むか（既定は有効）。
     pub english_enabled: Option<bool>,
@@ -234,7 +252,12 @@ pub struct NayutaEngine {
     english_words: RwLock<EnglishWordList>,
     user_dict: Mutex<UserDictionary>,
     user_dict_prefer_top: AtomicBool,
-    learner: Mutex<ChoiceLearner>,
+    learner: Mutex<SemanticLearner>,
+    /// `UserDictionary` と `SemanticLearner` から組んだ Stage 1 オーバーレイ。
+    ///
+    /// 変換時は `Arc` を clone するだけでロックを取らない。 学習・辞書・
+    /// 設定の切り替え時にだけ [`NayutaEngine::rebuild_overlay`] で作り直す。
+    overlay: RwLock<SyncArc<DecodeOverlay>>,
     online_learning_runtime_enabled: AtomicBool,
     assets_dir: PathBuf,
     data_dir: PathBuf,
@@ -389,7 +412,10 @@ impl NayutaEngine {
         let online_learning = config
             .online_learning_enabled
             .unwrap_or_else(|| env_flag("NAYUTA_ONLINE_LEARNING", false));
-        let learner = ChoiceLearner::load(data_dir.join("choice_learner.json"));
+        let learner = SemanticLearner::load(
+            data_dir.join("semantic_learner.json"),
+            stage1.semantic_dim(),
+        );
 
         let mut user_dict = UserDictionary::open(data_dir.join("user_dict.tsv"))?;
         // 旧版が自動学習した同音異義語を 1 回だけ掃除する。 ユーザーが本当に登録した
@@ -411,6 +437,17 @@ impl NayutaEngine {
         let english_words = EnglishWordList::build(english.as_ref(), Some(&user_en_words));
         tracing::info!("english word list loaded: {} words", english_words.len());
 
+        // 学習とユーザー辞書を Stage 1 へ差し込む。 ここで 1 回だけ組み、
+        // 以降は辞書・学習・設定が変わったときに作り直す。
+        let overlay = SyncArc::new(build_overlay(
+            &stage1,
+            &user_dict,
+            &learner,
+            true,
+            online_learning,
+            decoder_params.katakana_noun_id,
+        ));
+
         Ok(NayutaEngine {
             stage1,
             decoder_params,
@@ -423,6 +460,7 @@ impl NayutaEngine {
             user_dict: Mutex::new(user_dict),
             user_dict_prefer_top: AtomicBool::new(true),
             learner: Mutex::new(learner),
+            overlay: RwLock::new(overlay),
             online_learning_runtime_enabled: AtomicBool::new(online_learning),
             assets_dir,
             data_dir,
@@ -483,9 +521,12 @@ impl NayutaEngine {
     }
 
     /// 確定履歴学習を切り替える。
+    ///
+    /// オフのときは学習もオーバーレイへの反映もしない（既存の学習データは残す）。
     pub fn set_online_learning_enabled(&self, enabled: bool) {
         self.online_learning_runtime_enabled
             .store(enabled, Ordering::Relaxed);
+        self.rebuild_overlay();
     }
 
     /// 確定履歴学習が有効か。
@@ -493,7 +534,7 @@ impl NayutaEngine {
         self.online_learning_runtime_enabled.load(Ordering::Relaxed)
     }
 
-    /// 確定履歴学習が使えるか（[`ChoiceLearner`] は常に用意する）。
+    /// 確定履歴学習が使えるか（[`SemanticLearner`] は常に用意する）。
     pub fn supports_online_learning(&self) -> bool {
         true
     }
@@ -525,6 +566,7 @@ impl NayutaEngine {
     pub fn set_user_dict_prefer_top(&self, prefer_top: bool) {
         self.user_dict_prefer_top
             .store(prefer_top, Ordering::Relaxed);
+        self.rebuild_overlay();
     }
 
     /// 「全語先頭優先」が有効か。
@@ -545,30 +587,56 @@ impl NayutaEngine {
         pos: UserPos,
     ) -> Result<bool> {
         // 変更と永続化を 1 つのロックで行い、デーモンの並行要求が割り込まないようにする。
-        let mut dict = self.lock_user_dict();
-        let changed = dict.add_with_pos(reading, surface, pos);
+        let changed = {
+            let mut dict = self.lock_user_dict();
+            let changed = dict.add_with_pos(reading, surface, pos);
+            if changed {
+                dict.save()?;
+            }
+            changed
+        };
         if changed {
-            dict.save()?;
+            self.rebuild_overlay();
         }
         Ok(changed)
     }
 
     /// 登録済みの語の品詞を変え、永続化する。
     pub fn set_user_entry_pos(&self, reading: &str, surface: &str, pos: UserPos) -> Result<bool> {
-        let mut dict = self.lock_user_dict();
-        let changed = dict.set_pos(reading, surface, pos);
+        let changed = {
+            let mut dict = self.lock_user_dict();
+            let changed = dict.set_pos(reading, surface, pos);
+            if changed {
+                dict.save()?;
+            }
+            changed
+        };
         if changed {
-            dict.save()?;
+            self.rebuild_overlay();
         }
         Ok(changed)
     }
 
     /// ユーザー辞書から削除し、永続化する。
+    ///
+    /// 同じ語の学習状態も一緒に消す（辞書から消した語が学習で復活しないように）。
     pub fn remove_user_entry(&self, reading: &str, surface: &str) -> Result<bool> {
-        let mut dict = self.lock_user_dict();
-        let changed = dict.remove(reading, surface);
+        let changed = {
+            let mut dict = self.lock_user_dict();
+            let changed = dict.remove(reading, surface);
+            if changed {
+                dict.save()?;
+            }
+            changed
+        };
         if changed {
-            dict.save()?;
+            {
+                let mut learner = self.lock_learner();
+                if learner.forget(reading, surface) {
+                    learner.save()?;
+                }
+            }
+            self.rebuild_overlay();
         }
         Ok(changed)
     }
@@ -585,19 +653,45 @@ impl NayutaEngine {
 
     /// `読み\t表記[\t品詞]` 行を取り込む。
     pub fn import_user_dict_tsv(&self, tsv: &str) -> Result<usize> {
-        let mut dict = self.lock_user_dict();
-        let added = dict.import_tsv(tsv);
+        let added = {
+            let mut dict = self.lock_user_dict();
+            let added = dict.import_tsv(tsv);
+            if added > 0 {
+                dict.save()?;
+            }
+            added
+        };
         if added > 0 {
-            dict.save()?;
+            self.rebuild_overlay();
         }
         Ok(added)
     }
 
     /// ユーザー辞書を空にする。
+    ///
+    /// 登録語に紐づく学習状態もあわせて消す（消した語が動的エッジとして残らないように）。
     pub fn clear_user_dict(&self) -> Result<()> {
-        let mut dict = self.lock_user_dict();
-        dict.clear();
-        dict.save()
+        let removed: Vec<(String, String)> = {
+            let mut dict = self.lock_user_dict();
+            let removed = dict.all_entries();
+            dict.clear();
+            dict.save()?;
+            removed
+        };
+        if !removed.is_empty() {
+            let mut learner = self.lock_learner();
+            let mut forgot = false;
+            for (reading, surface) in &removed {
+                if learner.forget(reading, surface) {
+                    forgot = true;
+                }
+            }
+            if forgot {
+                learner.save()?;
+            }
+        }
+        self.rebuild_overlay();
+        Ok(())
     }
 
     /// `読み\t表記[\t品詞]\n` の TSV を書き出す。
@@ -607,27 +701,34 @@ impl NayutaEngine {
 
     /// 確定履歴学習をリセットし、空の状態を永続化する。
     pub fn reset_online_learning(&self) -> Result<()> {
-        self.lock_learner().reset()
+        let result = self.lock_learner().reset();
+        self.rebuild_overlay();
+        result
     }
 
-    /// 確定履歴学習の JSON（`choice_learner.json` と同じ形式）。
+    /// 確定履歴学習の JSON（`semantic_learner.json` と同じ形式）。
     pub fn export_online_learning_json(&self) -> Result<String> {
         Ok(self.lock_learner().export_json())
     }
 
     /// 確定履歴学習の JSON を取り込み、永続化して新しい確定回数を返す。
     ///
-    /// 旧 `nayuta-online-learner` 形式（`scorer.onnx` の `phi` 依存）は取り込めないため、
-    /// その場合はエラーを返す（現在の状態は変わらない）。
+    /// 旧 `nayuta-choice-learner` は選択回数から初期コストへ移行して受理し、
+    /// 旧 v1 `nayuta-online-learner`（`scorer.onnx` の `phi` 依存）は取り込めない
+    /// ためエラーを返す（現在の状態は変わらない）。
     pub fn import_online_learning_json(&self, json: &str) -> Result<u64> {
-        let mut learner = self.lock_learner();
-        if !learner.import_json(json) {
-            return Err(EngineError::other(
-                "invalid choice learner JSON (expected type `nayuta-choice-learner`)",
-            ));
-        }
-        let count = learner.update_count();
-        learner.save()?;
+        let count = {
+            let mut learner = self.lock_learner();
+            if !learner.import_json(json) {
+                return Err(EngineError::other(
+                    "invalid semantic learner JSON (expected type `nayuta-semantic-learner`)",
+                ));
+            }
+            let count = learner.update_count();
+            learner.save()?;
+            count
+        };
+        self.rebuild_overlay();
         Ok(count)
     }
 
@@ -680,10 +781,41 @@ impl NayutaEngine {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn lock_learner(&self) -> MutexGuard<'_, ChoiceLearner> {
+    fn lock_learner(&self) -> MutexGuard<'_, SemanticLearner> {
         self.learner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// 変換時に使うオーバーレイのスナップショット。
+    fn overlay_snapshot(&self) -> SyncArc<DecodeOverlay> {
+        self.overlay
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// ユーザー辞書と学習状態からオーバーレイを作り直す。
+    ///
+    /// `learner` → `user_dict` の順でロックするので、呼び出し側はどちらも
+    /// 掴んだまま呼ばないこと（`Mutex` は再入不可）。
+    fn rebuild_overlay(&self) {
+        let overlay = {
+            let learner = self.lock_learner();
+            let user_dict = self.lock_user_dict();
+            build_overlay(
+                &self.stage1,
+                &user_dict,
+                &learner,
+                self.user_dict_prefer_top.load(Ordering::Relaxed),
+                self.online_learning_runtime_enabled.load(Ordering::Relaxed),
+                self.decoder_params.katakana_noun_id,
+            )
+        };
+        *self
+            .overlay
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = SyncArc::new(overlay);
     }
 
     fn read_english_words(&self) -> std::sync::RwLockReadGuard<'_, EnglishWordList> {
@@ -697,8 +829,9 @@ impl NayutaEngine {
         if span.is_empty() || limit == 0 {
             return Vec::new();
         }
+        let overlay = self.overlay_snapshot();
         self.stage1
-            .candidates_for(span, limit)
+            .candidates_for_with_overlay(span, limit, Some(overlay.as_ref()))
             .into_iter()
             .map(|(surface, cost)| ArcCandidate::new(surface, cost))
             .collect()
@@ -739,7 +872,12 @@ impl NayutaEngine {
         if reading.is_empty() {
             return HybridResult::empty();
         }
-        let left = self.stage1.encode_left_context(context);
+        let overlay = self.overlay_snapshot();
+        let left = self.stage1.encode_left_context_slots_with_overlay(
+            context,
+            nayuta_decoder::decoder::LEFT_CONTEXT_SLOTS,
+            Some(overlay.as_ref()),
+        );
         let prediction = self.boundary.as_ref().and_then(|model| {
             match model.predict(reading) {
                 Ok(prediction) => Some(prediction),
@@ -756,13 +894,14 @@ impl NayutaEngine {
             ),
             None => (Vec::new(), Vec::new()),
         };
-        let paths = self.stage1.decode_with_katakana_nbest(
+        let paths = self.stage1.decode_with_katakana_nbest_with_overlay(
             reading,
             &boundaries,
             &katakana,
             &self.decoder_params,
             &left.as_input(),
             MAX_PATHS,
+            Some(overlay.as_ref()),
         );
         if paths.is_empty() {
             return HybridResult::empty();
@@ -937,28 +1076,82 @@ impl NayutaEngine {
         }
     }
 
-    /// 確定履歴のボーナスを引く（学習が無効なら `0.0`）。
-    fn choice_bonus(&self, context: &str, reading: &str, surface: &str) -> f32 {
-        if !self.online_learning_runtime_enabled.load(Ordering::Relaxed) {
-            return 0.0;
-        }
-        self.lock_learner().bonus(context, reading, surface)
-    }
-
     /// 確定済みの選択を学習する。
-    fn learn_choice(&self, context: &str, reading: &str, candidates: &[String], chosen: usize) {
+    ///
+    /// `chosen > 0` は訂正として意味ベクトルと基礎コストを動かし、
+    /// `chosen == 0` は静的ベクトルを持たない未知語だけをウォームアップする
+    /// （既知語をそのまま確定しただけでは何も書かない）。
+    fn learn_choice(
+        &self,
+        context: &str,
+        right_context: &str,
+        reading: &str,
+        candidates: &[String],
+        chosen: usize,
+    ) {
         if !self.online_learning_runtime_enabled.load(Ordering::Relaxed) {
             return;
         }
-        // 候補が 1 件だけでは好みの信号にならない（Android も同じ扱い）。
-        if reading.is_empty() || candidates.len() < 2 || chosen >= candidates.len() {
+        if reading.is_empty() || candidates.is_empty() || chosen >= candidates.len() {
             return;
         }
-        if let Err(e) = self
-            .lock_learner()
-            .record(context, reading, &candidates[chosen])
-        {
-            tracing::warn!("failed to persist the choice learner update: {e}");
+        let winner = candidates[chosen].as_str();
+        let winner_sem = self.stage1.sem_id_of(reading, winner);
+        let winner_in_dict = winner_sem.is_some();
+        // 1 位のまま確定した既知語（`.nv2b` 収録語）は学習しない（エコーチェンバー・
+        // 助詞や未インデックス語の不要なウォームアップ / fsync を防ぐ）。
+        if chosen == 0 && winner_in_dict {
+            return;
+        }
+        let winner_base = winner_sem
+            .filter(|sid| *sid >= 0)
+            .and_then(|sid| self.stage1.semantic_row(sid));
+
+        let context_vector = {
+            let overlay = self.overlay_snapshot();
+            self.stage1.build_context_vector(
+                context,
+                right_context,
+                &self.decoder_params,
+                Some(overlay.as_ref()),
+            )
+        };
+        let context_ref = context_vector
+            .as_ref()
+            .map(|(vector, gamma)| (vector.as_slice(), *gamma));
+
+        let loser = (chosen > 0).then(|| candidates[0].as_str());
+        let loser_base = loser
+            .and_then(|surface| self.stage1.sem_id_of(reading, surface))
+            .filter(|sid| *sid >= 0)
+            .and_then(|sid| self.stage1.semantic_row(sid));
+
+        let result = {
+            let mut learner = self.lock_learner();
+            match loser {
+                Some(loser) => learner.record_correction(
+                    reading,
+                    Correction {
+                        winner,
+                        winner_base: winner_base.as_deref(),
+                        loser: Some(loser),
+                        loser_base: loser_base.as_deref(),
+                        loser_is_reading: loser == reading,
+                        context: context_ref,
+                    },
+                ),
+                None => learner.record_usage(reading, winner, context_ref, winner_in_dict),
+            }
+        };
+        let updated = match result {
+            Ok(updated) => updated,
+            Err(e) => {
+                tracing::warn!("failed to persist the semantic learner update: {e}");
+                return;
+            }
+        };
+        if updated {
+            self.rebuild_overlay();
         }
     }
 }
@@ -1012,6 +1205,103 @@ fn is_known_system_word(
         return true;
     }
     stage1.contains_pair(reading, surface)
+}
+
+/// `.nv2b` に載らないユーザー辞書語の先頭固定コスト。
+pub const USER_PINNED_WORD_COST: i32 = 2200;
+/// `.nv2b` に載らないユーザー辞書語の文脈優先コスト。
+pub const USER_CONTEXTUAL_WORD_COST: i32 = 4200;
+
+/// ユーザー辞書と学習状態から Stage 1 のオーバーレイを組む。
+///
+/// 同じ `(読み, 表記)` が両方にあるときは学習側を優先する。 辞書語でも
+/// `.nv2b` に載っていなければ動的エッジとしてラティスへ入れ、文中の未知語
+/// （`なゆたをつかう` の `なゆた`）が Stage 1 で 1 語として分割されるようにする。
+fn build_overlay(
+    stage1: &Stage1Engine,
+    user_dict: &UserDictionary,
+    learner: &SemanticLearner,
+    prefer_top: bool,
+    learning_enabled: bool,
+    pos_id: u16,
+) -> DecodeOverlay {
+    let mut overlay = DecodeOverlay::new(stage1.semantic_dim(), stage1.semantic_vocab());
+    let mut seen: std::collections::BTreeSet<(String, String)> = std::collections::BTreeSet::new();
+
+    if learning_enabled {
+        // 別読み・同表記が `by_surface` で衝突したときに、採用回数が多く
+        // 新しい語が後勝ちで残るように昇順で並べる。
+        let mut ordered: Vec<_> = learner.words().iter().collect();
+        ordered.sort_by(|a, b| {
+            (a.pos_count, a.updated_at, a.reading.as_str(), a.surface.as_str())
+                .cmp(&(b.pos_count, b.updated_at, b.reading.as_str(), b.surface.as_str()))
+        });
+        for word in ordered {
+            let base = stage1
+                .sem_id_of(&word.reading, &word.surface)
+                .filter(|sid| *sid >= 0)
+                .and_then(|sid| stage1.semantic_row(sid));
+            // 意味ベクトル差分が全ゼロの語は仮想 sem_id を消費せず、
+            // 既存 Int8 SIMD カーネルと `.nv2b` 左文脈情報をそのまま使う。
+            let vector = if word.has_delta_v() {
+                word.effective_vector(base.as_deref())
+            } else {
+                None
+            };
+            let delta = word.delta_cost_i32();
+            if vector.is_none() && delta == 0 {
+                continue;
+            }
+            // 辞書に載っていない語だけを動的エッジにする。 一度も選ばれず敗者として
+            // 記録されただけの辞書外候補（合成数詞/カタカナ/英単語等）は注入しない。
+            let in_dict = stage1.contains_pair(&word.reading, &word.surface);
+            let dynamic = if in_dict {
+                false
+            } else if word.pos_count > 0 || user_dict.pos_of(&word.reading, &word.surface).is_some()
+            {
+                true
+            } else {
+                continue;
+            };
+            if !seen.insert((word.reading.clone(), word.surface.clone())) {
+                continue;
+            }
+            // 動的エッジの値は差分ではなく実効 `word_cost` なので、基礎コストへ `delta` を足す。
+            let cost_or_delta = if dynamic {
+                let base_cost = match user_dict.pos_of(&word.reading, &word.surface) {
+                    Some(pos) if prefer_top || pos.is_proper() => USER_PINNED_WORD_COST,
+                    _ => USER_CONTEXTUAL_WORD_COST,
+                };
+                (base_cost + delta).clamp(1, 16000)
+            } else {
+                delta
+            };
+            overlay.insert_prescaled(
+                &word.reading,
+                &word.surface,
+                cost_or_delta,
+                dynamic,
+                pos_id,
+                vector.as_deref(),
+            );
+        }
+    }
+
+    for entry in user_dict.all_entries_with_pos() {
+        let key = (entry.reading.clone(), entry.surface.clone());
+        if seen.contains(&key) || stage1.contains_pair(&entry.reading, &entry.surface) {
+            continue;
+        }
+        seen.insert(key);
+        let pinned = prefer_top || entry.pos.is_proper();
+        let cost = if pinned {
+            USER_PINNED_WORD_COST
+        } else {
+            USER_CONTEXTUAL_WORD_COST
+        };
+        overlay.insert_prescaled(&entry.reading, &entry.surface, cost, true, pos_id, None);
+    }
+    overlay
 }
 
 impl Converter for NayutaEngine {
@@ -1128,7 +1418,8 @@ impl Converter for NayutaEngine {
             } else {
                 None
             };
-            let bonus = |surface: &str| self.choice_bonus(context, &span, surface);
+            // 学習は Stage 1 のコストと意味ベクトルに直接入っているので、
+            // 候補の並びは `stage1_candidates` の実効コスト順をそのまま使う。
             let candidates = build_segment_candidates(&SegmentCandidateInput {
                 chosen: &chosen,
                 reading: &span,
@@ -1136,7 +1427,7 @@ impl Converter for NayutaEngine {
                 user_contextual: &contextual,
                 english,
                 span_candidates: &span_candidates,
-                bonus: Some(&bonus),
+                bonus: None,
                 limit: SEGMENT_MENU_CANDIDATES,
             });
 
@@ -1202,7 +1493,19 @@ impl Converter for NayutaEngine {
     }
 
     fn learn(&self, context: &str, reading: &str, candidates: &[String], chosen: usize) {
-        self.learn_choice(context, reading, candidates, chosen);
+        self.learn_choice(context, "", reading, candidates, chosen);
+    }
+
+    fn learn_with_right_context(
+        &self,
+        context: &str,
+        right_context: &str,
+        reading: &str,
+        candidates: &[String],
+        chosen: usize,
+        _touched: bool,
+    ) {
+        self.learn_choice(context, right_context, reading, candidates, chosen);
     }
 
     fn english_word(&self, word: &str) -> Option<String> {
@@ -1221,11 +1524,18 @@ impl Converter for NayutaEngine {
     }
 
     fn remember_user_entry(&self, reading: &str, surface: &str) {
-        let mut dict = self.lock_user_dict();
-        if dict.promote(reading, surface) {
-            if let Err(e) = dict.save() {
-                tracing::warn!("failed to persist remembered user entry: {e}");
+        let promoted = {
+            let mut dict = self.lock_user_dict();
+            let promoted = dict.promote(reading, surface);
+            if promoted {
+                if let Err(e) = dict.save() {
+                    tracing::warn!("failed to persist remembered user entry: {e}");
+                }
             }
+            promoted
+        };
+        if promoted {
+            self.rebuild_overlay();
         }
     }
 

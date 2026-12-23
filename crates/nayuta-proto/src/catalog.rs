@@ -282,7 +282,7 @@ impl SettingsCatalog {
                     toggle(
                         "online_learning",
                         "自動パーソナライズ学習",
-                        "確定した選択を学習して候補順に反映します。",
+                        "選び直した候補から、文脈の意味ベクトルと単語コストを学習します。",
                         Common,
                         Some("online_learning"),
                     ),

@@ -575,7 +575,7 @@ impl NayutaClient {
         expect_ok(self.send(&Request::ResetLearning)?)
     }
 
-    /// `LearningExport`: exports `choice_learner.json`.
+    /// `LearningExport`: exports `semantic_learner.json`.
     pub fn learning_export(&mut self) -> Result<String, ClientError> {
         match self.send(&Request::LearningExport)? {
             Response::LearningJson(json) => Ok(json),
@@ -586,7 +586,7 @@ impl NayutaClient {
         }
     }
 
-    /// `LearningImport`: imports `choice_learner.json` and returns the new update count.
+    /// `LearningImport`: imports `semantic_learner.json` (or legacy `choice_learner.json`) and returns the new update count.
     pub fn learning_import(&mut self, json: &str) -> Result<u64, ClientError> {
         match self.send(&Request::LearningImport {
             json: json.to_string(),

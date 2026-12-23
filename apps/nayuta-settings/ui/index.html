@@ -222,7 +222,7 @@
             <div class="setting-copy">
               <label for="opt-online-learning" class="setting-title" data-catalog-title="online_learning">変換結果の自動パーソナライズ</label>
               <p class="setting-help">
-                「どの文脈で・どの読みに・どの表記を選んだか」だけを <code class="mono">choice_learner.json</code> に数え、
+                「どの文脈で・どの読みに・どの表記を選び直したか」だけを端末内で学び、文脈の意味ベクトルと単語コストを <code class="mono">semantic_learner.json</code> に保存します。
                 次回の変換でその候補に小幅なボーナスを与えます（外部には送信されません）。
                 旧 v1 の <code class="mono">scorer.onnx</code> を書き換える方式ではないため、AI の判断を丸ごと上書きすることはありません。既定はオフです。
               </p>
@@ -236,7 +236,7 @@
           <div class="setting-row">
             <div class="setting-copy">
               <span class="setting-title">学習データのバックアップ・リセット</span>
-              <p class="setting-help">現在の学習回数: <strong id="learning-count" class="mono">0</strong> 回。書き出すのは <code class="mono">choice_learner.json</code> そのもので、Android 版の学習 JSON とも相互インポートできます。</p>
+              <p class="setting-help">現在の学習回数: <strong id="learning-count" class="mono">0</strong> 回。書き出すのは <code class="mono">semantic_learner.json</code> そのもので、Android 版の学習 JSON とも相互インポートできます（旧 <code class="mono">choice_learner.json</code> も取り込めます）。</p>
             </div>
             <div class="inline-actions" id="reset-learning-controls">
               <button type="button" class="btn btn-secondary" id="btn-export-learning">エクスポート</button>

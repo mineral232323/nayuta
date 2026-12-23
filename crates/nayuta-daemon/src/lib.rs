@@ -58,7 +58,7 @@ pub struct DaemonConfig {
     pub socket: String,
     /// Assets directory (`dict/`, `model/`); `None` auto-discovers.
     pub assets: Option<PathBuf>,
-    /// Data directory (`user_dict.tsv`, `choice_learner.json`); `None` auto-discovers.
+    /// Data directory (`user_dict.tsv`, `semantic_learner.json`); `None` auto-discovers.
     pub data: Option<PathBuf>,
     /// Live-conversion delay advertised to frontends (`0` disables the timer).
     pub live_ms: u32,

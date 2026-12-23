@@ -27,7 +27,7 @@ Android IME **Nayuta** と Desktop IME が共有する **v2 Hybrid 変換エン�
 │ frontends/macos   (Swift) │─────────────────────┘                                          │      ├─ refiner.onnx?  │
 └───────────────────────────┘                                                                │      ├─ english.tsv    │
                                                                                              │      ├─ user_dict.tsv  │
-                                                                                             │      ├─ choice_learner │
+                                                                                             │      ├─ semantic_lear. │
                                                                                              │      └─ en_words.txt   │
                                                                                              └────────────────────────┘
 ```
@@ -138,7 +138,7 @@ ONNX Runtime が見つからない・ロード失敗した場合はクラッシ�
 ### ユーザーデータ保存先（ユーザー辞書・確定履歴・英単語リスト）
 - Linux: `$XDG_DATA_HOME/nayuta/`（既定 `~/.local/share/nayuta/`）
   - `user_dict.tsv` — `読み\t表記[\t品詞ID]`。3 列目は `UserPos`（`proper` / `person` / `place` / `noun` / `other`）で、既定の `noun` は省略するため既存の 2 列 TSV と前方・後方互換（`crates/nayuta-engine/src/user_dict.rs`）
-  - `choice_learner.json` — 確定履歴学習 `ChoiceLearner` の保存形式（`type = "nayuta-choice-learner"`、`version = 1`、`updateCount`、`entries[]` に `previous` / `reading` / `chosen` / `count` / `updatedAt`）。上限 `MAX_ENTRIES = 4096`（LRU）。旧 v1 の `online_learner.json`（`nayuta-online-learner`、`scorer.onnx` の `phi` 依存）は取り込まず、互換性が無い旨をログに残して空の状態から始める
+  - `semantic_learner.json` — Stage 1 意味ベクトル＋基礎コスト学習 `SemanticLearner` の保存形式（`type = "nayuta-semantic-learner"`、`version = 1`、`dim`、`updateCount`、`entries[]`）。上限 `MAX_ENTRIES = 4096`（LRU）。旧 `choice_learner.json`（`nayuta-choice-learner`）は初回読み込み時・インポート時に片道移行し、旧 v1 の `online_learner.json`（`nayuta-online-learner`、`scorer.onnx` の `phi` 依存）は拒否する
   - `en_words.txt` — ユーザー追加の英単語（1 行 1 語）。設定 GUI の複数行テキストから書き換える
   - `user_dict.tsv.flags` — `prune_once` の実行済みフラグ（旧版が自動登録した同音異義語の 1 回限りの掃除）
 - Windows: `%APPDATA%\nayuta\`、macOS: `~/Library/Application Support/nayuta/`（いずれも `dirs::data_dir()` 基準）

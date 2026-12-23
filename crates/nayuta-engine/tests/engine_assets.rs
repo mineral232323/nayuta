@@ -267,7 +267,7 @@ fn user_dictionary_pos_and_prefer_top() {
 }
 
 #[test]
-fn choice_learner_round_trip() {
+fn semantic_learner_round_trip() {
     let Some((engine, data)) = engine() else {
         eprintln!("skipping: assets not available");
         return;
@@ -277,14 +277,18 @@ fn choice_learner_round_trip() {
     engine.learn("", "きょう", &candidates, 1);
     assert_eq!(engine.online_update_count(), 1);
 
-    let state = data.path().join("choice_learner.json");
-    assert!(state.is_file(), "choice learner state should be persisted");
+    let state = data.path().join("semantic_learner.json");
+    assert!(state.is_file(), "semantic learner state should be persisted");
     let json: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&state).unwrap()).unwrap();
-    assert_eq!(json["type"], "nayuta-choice-learner");
+    assert_eq!(json["type"], "nayuta-semantic-learner");
     assert_eq!(json["version"], 1);
     assert_eq!(json["updateCount"], 1);
-    assert_eq!(json["entries"][0]["chosen"], "京");
+    assert_eq!(json["dim"], 128);
+    let entries = json["entries"].as_array().unwrap();
+    assert!(entries
+        .iter()
+        .any(|entry| entry["surface"] == "京" && entry["deltaCost"].as_f64().unwrap() < 0.0));
 
     // エクスポート／インポートは自分の形式を受け付ける。
     let exported = engine.export_online_learning_json().unwrap();
@@ -298,6 +302,12 @@ fn choice_learner_round_trip() {
     assert!(engine.import_online_learning_json(legacy).is_err());
     assert_eq!(engine.online_update_count(), 1);
 
+    // 旧 choice_learner 形式は選択回数からコストへ片道移行する。
+    let choice = r#"{"type":"nayuta-choice-learner","version":1,"updateCount":2,"entries":[
+        {"reading":"きょう","chosen":"京","count":2,"updatedAt":1}
+    ]}"#;
+    assert_eq!(engine.import_online_learning_json(choice).unwrap(), 2);
+
     // 開き直しても学習は残る。
     let reopened = NayutaEngine::open(EngineConfig {
         assets_dir: Some(engine.assets_dir().to_path_buf()),
@@ -306,7 +316,23 @@ fn choice_learner_round_trip() {
         ..EngineConfig::default()
     })
     .unwrap();
-    assert_eq!(reopened.online_update_count(), 1);
+    assert_eq!(reopened.online_update_count(), 2);
+
+    // 敗者として拒否されただけの .nv2b 外候補は動的エッジとして注入されない。
+    let rejected_loser = "仮設敗者テスト候補";
+    reopened.learn(
+        "",
+        "きょう",
+        &[rejected_loser.to_string(), "今日".to_string()],
+        1,
+    );
+    assert!(
+        !reopened
+            .candidates_for("きょう")
+            .iter()
+            .any(|cand| cand == rejected_loser),
+        "rejected non-dict loser should not be synthesized into overlay"
+    );
 }
 
 #[test]

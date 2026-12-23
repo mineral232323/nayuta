@@ -40,7 +40,7 @@ internal class InMemoryBackend : NayutaRustBridge.RustBridgeBackend {
     /** ユーザー辞書（読み → 表記と品詞の並び、登録順は新しいものが先頭）。 */
     private val userDict = LinkedHashMap<String, MutableList<Pair<String, String>>>()
 
-    /** 学習 JSON（`choice_learner.json` 相当）。 */
+    /** 学習 JSON（`semantic_learner.json` 相当）。 */
     @Volatile
     private var learningJson: String = "{}"
 
@@ -92,6 +92,7 @@ internal class InMemoryBackend : NayutaRustBridge.RustBridgeBackend {
         actionJson: String,
         leftContext: String?,
         rightContext: String?,
+        inhibitLearning: Boolean,
     ): String = PASSTHROUGH
 
     override fun triggerLiveConvertJson(

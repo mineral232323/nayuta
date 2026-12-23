@@ -6,7 +6,7 @@
 
 use std::fmt;
 
-use nayuta_engine::{initial_segment_index, next_segment_index, Converter, BERT_MAX_CANDIDATES};
+use nayuta_engine::{initial_segment_index, next_segment_index, Converter};
 use nayuta_proto::{
     AutoEnglishConfig, CandidateList, EngineStatus, InputAction, InputMode, KeyCode, KeyEvent,
     NayutaConfig, PreeditSpan, PreeditStyle, UiUpdate,
@@ -177,6 +177,8 @@ pub struct Session {
     mode: InputMode,
     /// Confirmed text after the cursor, refreshed on every request (empty for secure fields).
     right_context: String,
+    /// 機密入力欄（パスワード・シークレットモード等）で学習と辞書登録を止める。
+    learning_inhibited: bool,
 }
 
 impl fmt::Debug for Session {
@@ -196,6 +198,7 @@ impl fmt::Debug for Session {
             .field("online_learning", &self.online_learning)
             .field("auto_user_dict", &self.auto_user_dict)
             .field("right_context", &self.right_context)
+            .field("learning_inhibited", &self.learning_inhibited)
             .field("ambiguous_focus", &self.ambiguous_focus)
             .field("live_ambiguous_candidates", &self.live_ambiguous_candidates)
             .field("english_prediction", &self.english_prediction)
@@ -271,9 +274,10 @@ impl Session {
             shift_latin: true,
             auto_english,
             auto_return_to_japanese: true,
-            online_learning: true,
+            online_learning: false,
             auto_user_dict: true,
             right_context: String::new(),
+            learning_inhibited: false,
             ambiguous_focus: true,
             live_ambiguous_candidates: false,
             english_prediction: true,
@@ -363,6 +367,29 @@ impl Session {
     /// Updates automatic user-dictionary registration for manually chosen candidates.
     pub fn set_auto_user_dict(&mut self, enabled: bool) {
         self.auto_user_dict = enabled;
+    }
+
+    /// 確定結果からの学習を切り替える（設定の `online_learning` に対応）。
+    pub fn set_online_learning(&mut self, enabled: bool) {
+        self.online_learning = enabled;
+    }
+
+    /// 確定結果からの学習が有効か。
+    pub fn online_learning(&self) -> bool {
+        self.online_learning
+    }
+
+    /// 機密入力欄かどうかを設定する。
+    ///
+    /// `true` の間は、自動ユーザー辞書登録も確定履歴学習も一切行わない
+    /// （パスワード欄・シークレットモード・`IME_FLAG_NO_PERSONALIZED_LEARNING`）。
+    pub fn set_learning_inhibited(&mut self, inhibited: bool) {
+        self.learning_inhibited = inhibited;
+    }
+
+    /// 学習を止めているか。
+    pub fn is_learning_inhibited(&self) -> bool {
+        self.learning_inhibited
     }
 
     /// Character cursor position inside [`reading`](Self::reading) while composing.
@@ -877,6 +904,7 @@ impl Session {
     pub fn focus_out(&mut self) -> UiUpdate {
         let handled = self.state != SessionState::Idle;
         self.reset_state();
+        self.learning_inhibited = false;
         self.empty_ui(handled)
     }
 
@@ -884,6 +912,7 @@ impl Session {
     pub fn reset(&mut self) -> UiUpdate {
         let handled = self.state != SessionState::Idle;
         self.reset_state();
+        self.learning_inhibited = false;
         self.empty_ui(handled)
     }
 
@@ -2072,30 +2101,42 @@ impl Session {
     }
 
     /// Joins the selected surfaces, learns every segment and returns to `Idle`.
+    ///
+    /// 日本語は SOV なので、先頭文節の表記を決める手がかりは後ろの文節にある。
+    /// 各文節 `i` は「周辺文脈 + 前方文節」を左文脈、「後続文節 + カーソル後」を
+    /// 右文脈として学習する。
     fn commit_segments(&mut self, surrounding_context: &str, converter: &dyn Converter) -> String {
         let chars = self.reading_chars();
+        // 右文脈を組むために、全文節の表記を先に確定させる。
+        let readings: Vec<String> = self
+            .segments
+            .iter()
+            .map(|segment| span_string(&chars, segment.start, segment.end))
+            .collect();
+        let surfaces: Vec<String> = self
+            .segments
+            .iter()
+            .enumerate()
+            .map(|(index, segment)| {
+                if segment.candidates.is_empty() {
+                    readings[index].clone()
+                } else {
+                    segment.surface(self.selected_candidate(index)).to_string()
+                }
+            })
+            .collect();
+
         let mut sentence = String::new();
-        for (index, segment) in self.segments.iter().enumerate() {
+        for index in 0..self.segments.len() {
             let chosen = self.selected_candidate(index);
-            let reading = span_string(&chars, segment.start, segment.end);
-            let surface = if segment.candidates.is_empty() {
-                reading.clone()
-            } else {
-                segment.surface(chosen).to_string()
-            };
-
-            // Segment i > 0 is learned with the confirmed prefix of this sentence as its context,
-            // which is what the scorer saw when it produced that hypothesis.
-            let context = if index == 0 {
-                surrounding_context.to_string()
-            } else {
-                format!("{surrounding_context}{sentence}")
-            };
-
+            let reading = readings[index].clone();
+            let surface = surfaces[index].clone();
+            let touched = self.touched.get(index).copied().unwrap_or(false);
             sentence.push_str(&surface);
 
             if self.auto_user_dict
-                && self.touched.get(index).copied().unwrap_or(false)
+                && !self.learning_inhibited
+                && touched
                 && !reading.is_empty()
                 && !surface.is_empty()
                 && converter.should_auto_learn_user_word(&reading, &surface)
@@ -2103,23 +2144,40 @@ impl Session {
                 converter.remember_user_entry(&reading, &surface);
             }
 
-            let candidates: Vec<String> = segment
-                .candidates
-                .iter()
-                .take(BERT_MAX_CANDIDATES)
-                .cloned()
-                .collect();
-            // Only learn from the list as the model sees it: clamping `chosen` would train the
-            // online learner on a different candidate than the one the user committed.
-            if self.online_learning && !candidates.is_empty() && chosen < candidates.len() {
-                converter.learn(&context, &reading, &candidates, chosen);
+            if !self.online_learning || self.learning_inhibited {
+                continue;
             }
+            let candidates = self.segments[index].candidates.clone();
+            if candidates.is_empty() || chosen >= candidates.len() {
+                continue;
+            }
+            // 左文脈 = 周辺文脈 + 確定済みの前方文節。
+            let left = if index == 0 {
+                surrounding_context.to_string()
+            } else {
+                format!("{surrounding_context}{}", surfaces[..index].concat())
+            };
+            // 右文脈 = 後続文節 + カーソル後ろの確定済みテキスト。
+            let mut right: String = surfaces[index + 1..].concat();
+            right.push_str(&self.right_context);
+            converter.learn_with_right_context(
+                &left,
+                &right,
+                &reading,
+                &candidates,
+                chosen,
+                touched,
+            );
         }
         self.reset_state();
         sentence
     }
 
     /// Learns a whole-sentence selection (used by `select_candidate` outside segment mode).
+    ///
+    /// 文全体をそのまま 1 語として学習するとラティスに長大な合成エッジが入るため、
+    /// 単一文節のとき、または 1 位経路との差分が単一文節に特定できたときだけ
+    /// その文節単位で学習する。
     fn learn_sentence(
         &self,
         surrounding_context: &str,
@@ -2128,17 +2186,94 @@ impl Session {
         chosen: usize,
         converter: &dyn Converter,
     ) {
-        let trimmed: Vec<String> = candidates
-            .iter()
-            .take(BERT_MAX_CANDIDATES)
-            .cloned()
-            .collect();
-        // `chosen >= trimmed.len()` covers both an empty list and a selection beyond the model's
-        // candidate window (>= BERT_MAX_CANDIDATES): never substitute a different candidate.
-        if !self.online_learning || chosen >= trimmed.len() {
+        if !self.online_learning || self.learning_inhibited || chosen >= candidates.len() {
             return;
         }
-        converter.learn(surrounding_context, reading, &trimmed, chosen);
+        let segs =
+            converter.segments_with_right_context(reading, surrounding_context, &self.right_context);
+        if segs.len() == 1 {
+            converter.learn_with_right_context(
+                surrounding_context,
+                &self.right_context,
+                reading,
+                candidates,
+                chosen,
+                true,
+            );
+            return;
+        }
+        if segs.len() > 1 {
+            let chars: Vec<char> = reading.chars().collect();
+            let chosen_text = &candidates[chosen];
+            let top_surfaces: Vec<&str> = segs
+                .iter()
+                .map(|s| s.candidates.first().map(String::as_str).unwrap_or(""))
+                .collect();
+            if *chosen_text == top_surfaces.concat() {
+                // 全文候補 1 位をそのまま確定したときは、各文節について
+                // 未知語のウォームアップ（`record_usage`）だけを許す。
+                // 既知語はエンジン側で `chosen == 0` 時に即スキップされる。
+                for (index, seg) in segs.iter().enumerate() {
+                    if seg.candidates.is_empty() {
+                        continue;
+                    }
+                    let seg_reading = span_string(&chars, seg.start, seg.end);
+                    let left = if index == 0 {
+                        surrounding_context.to_string()
+                    } else {
+                        format!("{surrounding_context}{}", top_surfaces[..index].concat())
+                    };
+                    let mut right: String = top_surfaces[index + 1..].concat();
+                    right.push_str(&self.right_context);
+                    converter.learn_with_right_context(
+                        &left,
+                        &right,
+                        &seg_reading,
+                        &seg.candidates,
+                        0,
+                        false,
+                    );
+                }
+                return;
+            }
+            let mut matched: Option<(usize, usize)> = None;
+            for (index, seg) in segs.iter().enumerate() {
+                let prefix: String = top_surfaces[..index].concat();
+                let suffix: String = top_surfaces[index + 1..].concat();
+                for (cand_idx, cand) in seg.candidates.iter().enumerate() {
+                    if chosen_text.len() == prefix.len() + cand.len() + suffix.len()
+                        && chosen_text.starts_with(&prefix)
+                        && chosen_text.ends_with(&suffix)
+                        && &chosen_text[prefix.len()..chosen_text.len() - suffix.len()] == cand
+                    {
+                        if matched.is_some() {
+                            return;
+                        }
+                        matched = Some((index, cand_idx));
+                    }
+                }
+            }
+            if let Some((index, cand_idx)) = matched {
+                let seg = &segs[index];
+                let seg_reading = span_string(&chars, seg.start, seg.end);
+                let left = if index == 0 {
+                    surrounding_context.to_string()
+                } else {
+                    format!("{surrounding_context}{}", top_surfaces[..index].concat())
+                };
+                let mut right: String = top_surfaces[index + 1..].concat();
+                right.push_str(&self.right_context);
+                converter.learn_with_right_context(
+                    &left,
+                    &right,
+                    &seg_reading,
+                    &seg.candidates,
+                    cand_idx,
+                    true,
+                );
+            }
+        }
+        // `segments` が空のときは単一語かどうか判定できないため学習しない。
     }
 
     fn commit_reading_as_hiragana(&mut self) -> UiUpdate {
