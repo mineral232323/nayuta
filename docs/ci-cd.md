@@ -98,22 +98,36 @@ Nayuta は Android / Linux / Windows が同居するモノレポだが、**配�
 
 ## 承認制（Environment）
 
-`release.yml` の `release` ジョブは `environment: release` を指定している。この Environment には
-Required reviewers が設定済みで、**承認されるまでジョブは開始しない**。ビルドも鍵の復号も承認後
-なので、署名鍵が人の確認なしに使われることはない。
+`release.yml` の `release` ジョブは `environment: release` を指定している。 現在この Environment に
+**Required reviewers は設定していない**ので、`v*` タグを push すると Android も承認なしで
+そのままビルド・署名・アップロードまで走る（Desktop の 3 ワークフローと同じ挙動に揃えてある）。
 
 | 設定 | 値 | 理由 |
 |---|---|---|
-| Required reviewers | `mineral232323` | 実行前に人の確認を挟む |
-| `can_admins_bypass` | `false` | 管理者でも承認を飛ばせない |
-| `prevent_self_review` | `false` | 自分の push を自分で承認できる（1人運用のため） |
-| Deployment branches | 未設定 | 任意のブランチ/タグから実行可能。master と `v*` に絞ることも可能 |
+| Required reviewers | なし | Android だけ毎回止まるのを避けるため |
+| `can_admins_bypass` | `false` | 承認を戻したときに管理者でも飛ばせない |
+| `prevent_self_review` | `false` | 承認を戻したときに自分の push を自分で承認できる |
+| Deployment branches | 未設定 | 任意のブランチ/タグから実行可能 |
 
-承認待ちの間は Actions の実行一覧に「Waiting for review」と表示され、Review deployments から
-承認すると開始する。設定画面: `Settings → Environments → release`。
+承認を戻したいときは `Settings → Environments → release` で Required reviewers に自分を足す
+（API でも可）。
 
-`ci.yml` / `desktop-*.yml` は Environment を使わないので、承認なしで従来どおり走る
-（Desktop のリリース添付は `GITHUB_TOKEN` だけで完結し、署名鍵を必要としないため）。
+```bash
+# 承認者を追加（id は `gh api users/<login> --jq .id` で取れる）
+echo '{"reviewers":[{"type":"User","id":193243102}]}' \
+  | gh api -X PUT repos/mineral232323/nayuta/environments/release --input -
+
+# 承認者を外す
+echo '{"reviewers":[]}' \
+  | gh api -X PUT repos/mineral232323/nayuta/environments/release --input -
+```
+
+Required reviewers を外すと、**`v*` タグを push できる人は誰でも署名済み APK を作れる**。
+Secrets はブランチ保護された `master` 上のワークフローからしか読めないが、タグを切れる権限は
+そのままなので、リポジトリの権限管理は別途締めておくこと。
+
+`ci.yml` / `desktop-*.yml` は Environment を使わない（Desktop のリリース添付は `GITHUB_TOKEN`
+だけで完結し、署名鍵を必要としない）。
 
 ## バージョンの上げ方
 
