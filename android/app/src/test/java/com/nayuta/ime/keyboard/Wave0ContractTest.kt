@@ -194,6 +194,38 @@ class Wave0ContractTest {
     }
 
     @Test
+    fun `複数行の欄は送信アクションより改行を優先する`() {
+        // Discord 等のメッセージ欄。アプリが送信を宣言していても Enter は改行にする（#72）。
+        val info = EditorInfo().apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            imeOptions = EditorInfo.IME_ACTION_SEND
+        }
+        val context = EditorContext.from(info)
+        assertTrue(context.multiline)
+        assertEquals(EnterActionType.NEWLINE, context.enterAction)
+
+        // 単一行なら送信のまま
+        val singleLine = EditorContext.from(
+            EditorInfo().apply {
+                inputType = InputType.TYPE_CLASS_TEXT
+                imeOptions = EditorInfo.IME_ACTION_SEND
+            },
+        )
+        assertFalse(singleLine.multiline)
+        assertEquals(EnterActionType.SEND, singleLine.enterAction)
+
+        // NO_ENTER_ACTION だけでも複数行として扱う
+        val flagged = EditorContext.from(
+            EditorInfo().apply {
+                inputType = InputType.TYPE_CLASS_TEXT
+                imeOptions = EditorInfo.IME_FLAG_NO_ENTER_ACTION
+            },
+        )
+        assertTrue(flagged.multiline)
+        assertEquals(EnterActionType.NEWLINE, flagged.enterAction)
+    }
+
+    @Test
     fun `シークレットモードのフラグで学習を止める`() {
         // Chrome のシークレットモード等はパスワード variation ではなく
         // IME_FLAG_NO_PERSONALIZED_LEARNING で「学習するな」を伝えてくる。

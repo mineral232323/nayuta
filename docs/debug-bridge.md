@@ -169,6 +169,19 @@ LP のヒーローなど、入力中の文字とキーボードを 1 枚に収�
 - 画面を開き直すと `onNewIntent` → `recreate()` でレイアウトを作り直す。
 - この画面は開いたときに自分でキーボードを出す（フォーカスだけでは出ないことがある）。
 
+### 送信アクションを持つ入力欄（`open --ime-action`）
+
+Discord のように「複数行の入力欄へ送信アクションを宣言する」アプリを再現する:
+
+```bash
+./scripts/nayuta/nayuta open --ime-action send
+```
+
+- 入力欄は複数行のまま `imeOptions` に `IME_ACTION_SEND` を立てる。この欄では
+  Enter（↵）が**改行**になり、送信は実行されない（#72 の回帰確認）。
+- 値は `send` / `search` / `done` / 指定なし（`IME_ACTION_NONE`）。
+- 生の intent: `adb shell am start -n com.nayuta.ime/.TestInputActivity --es ime_action send`
+
 ## 5. HTTP API
 
 ベース: `http://127.0.0.1:8765`

@@ -10,6 +10,7 @@ import android.os.Process
 import android.text.InputType
 import android.util.Log
 import android.view.Gravity
+import android.view.inputmethod.EditorInfo
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -85,6 +86,14 @@ class TestInputActivity : AppCompatActivity() {
             gravity = Gravity.TOP or Gravity.START
             inputType = InputType.TYPE_CLASS_TEXT or
                 InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            // `--es ime_action send` で、送信アクションを宣言した入力欄（Discord 等）を再現する。
+            // 複数行でも Enter が改行になり、送信にならないことを実機で確かめるためのもの。
+            imeOptions = when (intent.getStringExtra("ime_action")) {
+                "send" -> EditorInfo.IME_ACTION_SEND
+                "search" -> EditorInfo.IME_ACTION_SEARCH
+                "done" -> EditorInfo.IME_ACTION_DONE
+                else -> EditorInfo.IME_ACTION_NONE
+            }
             minLines = fieldLines
             maxLines = fieldLines + 2
             setPadding(pad, pad, pad, pad)

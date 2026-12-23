@@ -21,6 +21,14 @@ enum class EditorFieldKind {
 data class EditorContext(
     val fieldKind: EditorFieldKind = EditorFieldKind.TEXT,
     val enterAction: EnterActionType = EnterActionType.DONE,
+    /**
+     * 複数行の入力欄か（Enter を改行として扱う欄か）。
+     *
+     * `TYPE_TEXT_FLAG_MULTI_LINE` か `IME_FLAG_NO_ENTER_ACTION` のどちらかで判定する。
+     * チャットアプリ（Discord 等）は複数行の入力欄に `IME_ACTION_SEND` を宣言するので、
+     * エディタアクションの有無だけで送信か改行かを決めると改行できなくなる（#72）。
+     */
+    val multiline: Boolean = false,
     /** 入力欄が要求する自動大文字化モード（`InputType.TYPE_TEXT_FLAG_CAP_*` のビットマスク）。 */
     val capFlags: Int = 0,
     /** 予測・補完や学習を禁止すべき欄か（パスワード・NO_SUGGESTIONS 等）。 */
@@ -70,8 +78,11 @@ data class EditorContext(
 
             val imeOptions = info.imeOptions
             val noEnterAction = (imeOptions and EditorInfo.IME_FLAG_NO_ENTER_ACTION) != 0
+            val multiline = noEnterAction ||
+                (inputType and InputType.TYPE_TEXT_FLAG_MULTI_LINE) != 0
+            // 複数行の欄はアプリが送信・検索などを宣言していても Enter は改行にする
             val action = imeOptions and EditorInfo.IME_MASK_ACTION
-            val enterAction = if (noEnterAction) {
+            val enterAction = if (multiline) {
                 EnterActionType.NEWLINE
             } else {
                 when (action) {
@@ -112,6 +123,7 @@ data class EditorContext(
             return EditorContext(
                 fieldKind = fieldKind,
                 enterAction = enterAction,
+                multiline = multiline,
                 capFlags = capFlags,
                 privateOrNoSuggestions = noSuggestions,
                 noPersonalizedLearning = noPersonalizedLearning,

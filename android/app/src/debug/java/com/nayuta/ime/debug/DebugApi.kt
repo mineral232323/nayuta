@@ -613,10 +613,14 @@ class DebugApi(private val context: Context) {
      *
      * `hero` を付けると、入力欄をキーボードの直前へ寄せた撮影用のレイアウトになる
      * （LP の画面録画で、入力中の文字とキーボードを 1 枚に収めるため）。
+     * `ime_action` に `send` などを渡すと、その送信アクションを宣言した入力欄になる
+     * （Discord 等の「Enter = 送信」な欄を再現するため）。
      */
     private fun openEditor(args: Json.Obj): Json.Obj {
         // すでに開いているときは新しいレイアウトを反映できないので、作り直す
-        val layoutChanged = args.fields.containsKey("hero") || args.fields.containsKey("field_lines")
+        val layoutChanged = args.fields.containsKey("hero") ||
+            args.fields.containsKey("field_lines") ||
+            args.fields.containsKey("ime_action")
         val intent = Intent(context, TestInputActivity::class.java).addFlags(
             Intent.FLAG_ACTIVITY_NEW_TASK or
                 Intent.FLAG_ACTIVITY_SINGLE_TOP or
@@ -626,6 +630,7 @@ class DebugApi(private val context: Context) {
             intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
             args.bool("hero")?.let { intent.putExtra("hero", it) }
             args.int("field_lines")?.let { intent.putExtra("field_lines", it) }
+            args.string("ime_action")?.let { intent.putExtra("ime_action", it) }
         }
         context.startActivity(intent)
         val ready = try {

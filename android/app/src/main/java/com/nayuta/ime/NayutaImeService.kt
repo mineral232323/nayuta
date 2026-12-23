@@ -25,6 +25,7 @@ import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.ExtractedTextRequest
+import android.view.inputmethod.InputConnection
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -1021,7 +1022,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
      *
      * - 日本語の未確定があれば **確定だけ** 行う（`InputAction::Commit`）。
      *   Rust が `handled == false` を返したときだけ、通常の Enter として振る舞う。
-     * - 直接入力なら通常どおり Enter（単一行の入力欄はエディタアクション）。
+     * - 直接入力なら通常どおり Enter（単一行の入力欄はエディタアクション、複数行は改行）。
      */
     override fun onEnter() {
         if (directInputMode) {
@@ -1031,15 +1032,18 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         submitSessionAction(InputActions.commit, onUnhandled = { enterAction() })
     }
 
-    /** アプリ側の Enter（エディタアクション or 改行）。 */
+    /**
+     * アプリ側の Enter（改行 or エディタアクション）。
+     *
+     * 複数行の入力欄は、アプリが `IME_ACTION_SEND` 等を宣言していても改行を入れる。
+     * Discord のように複数行の入力欄へ送信アクションを宣言するアプリは、
+     * アクションを実行すると「改行しようとすると送信になる」（#72）。
+     */
     private fun enterAction() {
         val ic = currentInputConnection ?: return
-        val imeOptions = currentInputEditorInfo?.imeOptions ?: 0
-        // 複数行の入力欄は IME_FLAG_NO_ENTER_ACTION が立っていて、
-        // Enter は「送信」ではなく「改行」として扱う必要がある。
-        val newlineField = (imeOptions and EditorInfo.IME_FLAG_NO_ENTER_ACTION) != 0
-        val action = imeOptions and EditorInfo.IME_MASK_ACTION
-        if (!newlineField &&
+        val editorContext = EditorContext.from(currentInputEditorInfo)
+        val action = currentInputEditorInfo?.imeOptions?.and(EditorInfo.IME_MASK_ACTION) ?: 0
+        if (!editorContext.multiline &&
             action != EditorInfo.IME_ACTION_NONE &&
             action != EditorInfo.IME_ACTION_UNSPECIFIED
         ) {
@@ -1047,8 +1051,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
             if (directInputMode) updateEnglishPredictions()
             return
         }
-        ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
-        ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER))
+        insertNewline(ic, editorContext.multiline)
         // 改行後は新しい行の文頭なので、英字の自動大文字化を評価し直す。
         // sendKeyEvent はエディタ側で非同期に処理されるため、次フレームでも再評価する。
         if (directInputMode) {
@@ -1064,6 +1067,19 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
                 updateEnglishPredictions()
             }
         }
+    }
+
+    /**
+     * 本文へ改行を入れる。
+     *
+     * 複数行の入力欄は改行を「文字」として差し込む。`KEYCODE_ENTER` のキーイベントを
+     * 送ると、Discord 等のアプリ側の Enter ハンドラに拾われて送信になってしまう（#72）。
+     * 単一行の欄と、文字の差し込みを拒否された場合は従来どおりキーイベントで送る。
+     */
+    private fun insertNewline(ic: InputConnection, multiline: Boolean) {
+        if (multiline && ic.commitText("\n", 1)) return
+        ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
+        ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER))
     }
 
     /** Shift 単押し（1 文字だけ大文字 → もう一度で解除）。 */

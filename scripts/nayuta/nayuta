@@ -413,6 +413,8 @@ def cmd_open(args) -> int:
         payload["hero"] = True
     if args.field_lines is not None:
         payload["field_lines"] = args.field_lines
+    if args.ime_action:
+        payload["ime_action"] = args.ime_action
     return _action(args, "open_editor", payload)
 
 
@@ -765,6 +767,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="入力欄をキーボードの直前へ寄せる（撮影用・説明文なし）",
     )
     p.add_argument("--field-lines", type=int, default=None, help="入力欄の行数（既定 6・--hero で 2）")
+    p.add_argument(
+        "--ime-action",
+        default=None,
+        choices=["send", "search", "done"],
+        help="入力欄に宣言させるエディタアクション（Discord のような送信欄を再現する）",
+    )
 
     p = add("convert", cmd_convert, "変換エンジン単体を実行する")
     p.add_argument("reading")

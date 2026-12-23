@@ -39,6 +39,9 @@ internal class NayutaImeTestHarness {
     /** `commitText` に渡された文字列の記録。 */
     val committed = StringBuilder()
 
+    /** `performEditorAction` に渡されたアクション ID の記録（送信・検索など）。 */
+    val editorActions = mutableListOf<Int>()
+
     lateinit var service: NayutaImeService
         private set
 
@@ -64,6 +67,11 @@ internal class NayutaImeTestHarness {
                 committed.append(text)
                 return super.commitText(text, newCursorPosition)
             }
+
+            override fun performEditorAction(actionCode: Int): Boolean {
+                editorActions.add(actionCode)
+                return true
+            }
         }
         android.inputmethodservice.InputMethodService::class.java
             .getDeclaredField("mInputConnection")
@@ -80,13 +88,16 @@ internal class NayutaImeTestHarness {
         inputType: Int = TYPE_TEXT,
         imeOptions: Int = 0,
     ) {
-        service.onStartInputView(
-            EditorInfo().apply {
-                this.inputType = inputType
-                this.imeOptions = imeOptions
-            },
-            false,
-        )
+        val info = EditorInfo().apply {
+            this.inputType = inputType
+            this.imeOptions = imeOptions
+        }
+        // 実機では `InputMethodService` が入力欄の情報を保持している。
+        // サービスは Enter の意味（改行 / エディタアクション）をここから決める。
+        android.inputmethodservice.InputMethodService::class.java
+            .getDeclaredField("mInputEditorInfo")
+            .apply { isAccessible = true; set(service, info) }
+        service.onStartInputView(info, false)
         drain()
     }
 
@@ -120,6 +131,9 @@ internal class NayutaImeTestHarness {
     companion object {
         /** `InputType.TYPE_CLASS_TEXT`。 */
         const val TYPE_TEXT = 0x00000001
+
+        /** `TYPE_CLASS_TEXT | TYPE_TEXT_FLAG_MULTI_LINE`（Discord 等のメッセージ欄）。 */
+        const val TYPE_TEXT_MULTILINE = 0x00020001
 
         /** `InputType.TYPE_TEXT_VARIATION_PASSWORD`。 */
         const val TYPE_TEXT_PASSWORD = 0x00000080
