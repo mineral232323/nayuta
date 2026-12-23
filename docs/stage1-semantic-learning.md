@@ -85,6 +85,12 @@
    $$\Delta v_{\text{lose}} \leftarrow \mathrm{clip\_norm}\Big((1 - \lambda_v)\Delta v_{\text{lose}} - \beta \eta_v \gamma g \, c,\; R_{\text{lose}}\Big)$$
    （ただし $w_{\text{lose}}$ が読みそのままのひらがなフォールバックである場合は負例更新を行わない。）
 
+   $w_{\text{win}}$ が読みそのままのひらがな（`星街すいせい` の `すいせい`）でも、訂正なら
+   ひらがな表記を $\Delta b$ の対象にする。 この表記は `.nv2b` のエッジではなく t13n 合成で
+   候補に出るため、`DecodeOverlay` では**動的エッジ**として自分のコストで立てる
+   （`stage1.contains_pair` が偽で、かつ選ばれたことのある語）。 1 位のまま確定しただけの
+   ひらがなは変換していないだけなので、ウォームアップにも負例にも回さない。
+
 2. **基礎コストバイアス更新**（すべての訂正で実行）:
    $$\eta_b(\gamma) = \Delta b_{\text{base}} \cdot (1.0 - 0.65 \, \gamma)$$
    $$\Delta b_{\text{win}} \leftarrow \mathrm{clamp}\big((1 - \lambda_b)\Delta b_{\text{win}} - \eta_b(\gamma),\; B_{\min},\; B_{\max}\big)$$

@@ -335,6 +335,10 @@ impl SemanticLearner {
     ///
     /// 実際に更新・保存したら `true`。 文脈が濃い（`gamma` が大きい）ときは
     /// 意味ベクトルを主に動かし、文脈が薄いときは基礎コストを主に動かす。
+    ///
+    /// 読みそのままのひらがな（`星街すいせい` の `すいせい` のような人名表記）も、
+    /// 選び直された訂正なら表記として学習する。 1 位のまま確定しただけのひらがなは
+    /// 変換していないだけなので、[`Self::record_usage`] 側で除外する。
     pub fn record_correction(&mut self, reading: &str, update: Correction<'_>) -> Result<bool> {
         let reading = reading.trim();
         let winner = update.winner.trim();
@@ -371,7 +375,7 @@ impl SemanticLearner {
                     entry.updated_at = now;
                 }
                 if let Some(loser) = update.loser.filter(|_| !update.loser_is_reading) {
-                    if acceptable(reading, loser) {
+                    if acceptable_choice(reading, loser) {
                         let entry = self.ensure(reading, loser, now);
                         axpy(&mut entry.delta_v, 1.0 - LAMBDA_V, context, -BETA * step);
                         clip_norm(&mut entry.delta_v, R_LOSE);
@@ -391,7 +395,7 @@ impl SemanticLearner {
             entry.updated_at = now;
         }
         if let Some(loser) = update.loser.filter(|_| !update.loser_is_reading) {
-            if acceptable(reading, loser) {
+            if acceptable_choice(reading, loser) {
                 let entry = self.ensure(reading, loser, now);
                 entry.delta_cost = (entry.delta_cost * (1.0 - LAMBDA_B) + BETA * eta_b)
                     .clamp(B_MIN, B_MAX);
@@ -420,7 +424,8 @@ impl SemanticLearner {
         }
         let reading = reading.trim();
         let surface = surface.trim();
-        if !acceptable(reading, surface) {
+        // 1 位のまま確定したひらがなは、変換しなかっただけなので育てない。
+        if !acceptable_choice(reading, surface) {
             return Ok(false);
         }
         let Some((vector, gamma)) = context else {
@@ -665,7 +670,7 @@ fn parse_legacy_words(value: &serde_json::Value, dim: usize) -> Option<(Vec<Lear
         let Some(surface) = entry.get("chosen").and_then(|v| v.as_str()) else {
             continue;
         };
-        if !acceptable(reading, surface) {
+        if !acceptable_choice(reading, surface) {
             continue;
         }
         let count = entry.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -704,13 +709,22 @@ fn parse_legacy_words(value: &serde_json::Value, dim: usize) -> Option<(Vec<Lear
 
 /// 学習対象として妥当な `(読み, 表記)` か。
 ///
-/// 空・読みそのまま（未変換）・長すぎる入力は学習しない。
+/// 空・長すぎる入力は学習しない。 読みそのままのひらがなも、選び直された
+/// 訂正なら表記として学習できるので、ここでは弾かない。
 fn acceptable(reading: &str, surface: &str) -> bool {
     !reading.is_empty()
         && !surface.is_empty()
-        && reading != surface
         && reading.chars().count() <= MAX_FIELD_CHARS
         && surface.chars().count() <= MAX_FIELD_CHARS
+}
+
+/// 変換結果として妥当な `(読み, 表記)` か。
+///
+/// 読みそのままのひらがな（未変換）は「変換しなかった」選択なので、
+/// 負例・ウォームアップ・旧形式の移行からは外す。 ただし人名のように
+/// ひらがな表記を意図して選び直した訂正は [`acceptable`] 側で拾う。
+fn acceptable_choice(reading: &str, surface: &str) -> bool {
+    acceptable(reading, surface) && reading != surface
 }
 
 fn now_millis() -> u64 {
@@ -917,7 +931,8 @@ mod tests {
     }
 
     #[test]
-    fn an_unconverted_reading_is_never_learned() {
+    fn a_kana_surface_is_learned_when_it_is_chosen_over_the_conversion() {
+        // `星街すいせい` の `すいせい` のように、ひらがなのままが正解の人名がある。
         let mut learner = empty_learner();
         learner
             .record_correction(
@@ -932,8 +947,39 @@ mod tests {
                 },
             )
             .unwrap();
+        let winner = learner.word("すいせい", "すいせい").unwrap();
+        assert!((winner.delta_cost + DELTA_B_BASE).abs() < 1e-3);
+        assert_eq!(winner.delta_v, vec![0.0; 4]);
+        // 1 位だった漢字表記は押し返す。
+        assert!(learner.word("すいせい", "水星").unwrap().delta_cost > 0.0);
+    }
+
+    #[test]
+    fn a_kana_surface_is_never_warmed_up_nor_pushed_down() {
+        let mut learner = empty_learner();
+        let (vector, gamma) = context([0.0, 1.0, 0.0, 0.0], 0.8);
+        // 1 位のまま確定しただけのひらがなは何も残さない。
+        assert!(!learner
+            .record_usage("すいせい", "すいせい", Some((&vector, gamma)), false)
+            .unwrap());
         assert!(learner.is_empty());
-        assert_eq!(learner.update_count(), 0);
+
+        // 1 位がひらがなで別表記を選んでも、ひらがな側は負例にしない。
+        learner
+            .record_correction(
+                "すいせい",
+                Correction {
+                    winner: "彗星",
+                    winner_base: None,
+                    loser: Some("すいせい"),
+                    loser_base: None,
+                    loser_is_reading: false,
+                    context: None,
+                },
+            )
+            .unwrap();
+        assert!(learner.word("すいせい", "彗星").is_some());
+        assert!(learner.word("すいせい", "すいせい").is_none());
     }
 
     #[test]

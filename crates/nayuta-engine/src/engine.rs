@@ -1252,13 +1252,18 @@ fn build_overlay(
             if vector.is_none() && delta == 0 {
                 continue;
             }
-            // 辞書に載っていない語だけを動的エッジにする。 一度も選ばれず敗者として
-            // 記録されただけの辞書外候補（合成数詞/カタカナ/英単語等）は注入しない。
+            // 辞書に載っていない語は、実際に選ばれたことのある語だけ動的エッジにする。
+            // 一度も選ばれず敗者として記録されただけの辞書外候補（合成数詞/カタカナ/
+            // 英単語等）は注入しない。
+            //
+            // 読みそのままのひらがな（`星街すいせい` の `すいせい`）は `.nv2b` の
+            // エッジではなく t13n の合成で候補に出るため、コスト差分を当てる先が無い。
+            // 選ばれた語なら動的エッジとして自分のコストで立てる。
             let in_dict = stage1.contains_pair(&word.reading, &word.surface);
+            let chosen_before = word.pos_count > 0 || word.delta_cost < 0.0;
             let dynamic = if in_dict {
                 false
-            } else if word.pos_count > 0 || user_dict.pos_of(&word.reading, &word.surface).is_some()
-            {
+            } else if chosen_before || user_dict.pos_of(&word.reading, &word.surface).is_some() {
                 true
             } else {
                 continue;

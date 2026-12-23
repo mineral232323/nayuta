@@ -336,6 +336,39 @@ fn semantic_learner_round_trip() {
 }
 
 #[test]
+fn a_kana_surface_is_learned_as_a_dynamic_edge() {
+    // `星街すいせい` の `すいせい` のように、読みそのままのひらがなが正解の人名がある。
+    // `.nv2b` のエッジではなく t13n の合成で候補に出るため、動的エッジとして覚える。
+    let Some((engine, _data)) = engine() else {
+        eprintln!("skipping: assets not available");
+        return;
+    };
+    let reading = "すいせい";
+    let before = engine.segments(reading, "")[0].candidates.clone();
+    let Some(chosen) = before.iter().position(|c| c == reading) else {
+        eprintln!("skipping: `{reading}` is not offered by this bundle");
+        return;
+    };
+    assert!(chosen > 0, "the kana should not already be the first candidate");
+    assert_ne!(before[0], reading);
+
+    engine.learn("", reading, &before, chosen);
+    assert_eq!(engine.online_update_count(), 1);
+
+    let after = engine.segments(reading, "")[0].candidates.clone();
+    assert_eq!(
+        after.first().map(String::as_str),
+        Some(reading),
+        "a chosen kana surface should be synthesized as a dynamic edge: {after:?}"
+    );
+    let state = engine.export_online_learning_json().unwrap();
+    assert!(
+        state.contains("\"surface\":\"すいせい\""),
+        "the kana choice should be persisted: {state}"
+    );
+}
+
+#[test]
 fn english_prediction_and_spell_completion() {
     let Some((engine, _data)) = engine() else {
         eprintln!("skipping: assets not available");
