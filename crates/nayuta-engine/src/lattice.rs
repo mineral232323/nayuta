@@ -25,7 +25,17 @@ pub const CANDIDATES_PER_SPAN: usize = 8;
 /// `candidates_for` が Stage 1 から引く候補数。
 pub const CANDIDATES_FOR_READING: usize = 16;
 /// 1 文節に返す候補数の上限（`BERT_MAX_CANDIDATES` と同値）。
+///
+/// これは Refiner の候補窓（`k`）と確定時の学習窓でもある。表示用の上限は
+/// [`SEGMENT_MENU_CANDIDATES`] で、こちらは先頭 `MAX_CANDIDATES` 件の並びを変えない。
 pub const MAX_CANDIDATES: usize = 8;
+/// 文節の候補一覧に並べる上限。
+///
+/// 「直したい語が候補に無くて修正できない」を避けるため、辞書の候補はモデルの候補窓
+/// （[`MAX_CANDIDATES`]）で打ち切らず、その後ろへ続けて並べる。同梱辞書で 1 つの読みに
+/// 付く候補は最大でも 30 件強なので、この値は実質「その文節の候補を全部」を意味する
+/// （一覧が無制限に伸びないための天井としてだけ残している）。
+pub const SEGMENT_MENU_CANDIDATES: usize = 64;
 /// 文節候補のうち末尾に必ず予約する枠（カタカナ・複合数詞・ひらがな読み）。
 pub const RESERVED_TAIL_SLOTS: usize = 3;
 /// `convert` が返す候補文の最大件数。
@@ -203,11 +213,13 @@ impl fmt::Debug for SegmentCandidateInput<'_> {
 
 /// 1 文節分の候補列を作る。
 ///
-/// 並びは
+/// 先頭 [`MAX_CANDIDATES`] 件（モデルの候補窓と学習窓）の並びは
 /// `[0] 採用表記 → ユーザー辞書（先頭固定） → 英語 → Stage 1 スパン候補
 /// → ユーザー辞書（文脈優先） → 括弧の別表記（[crate::brackets]） → カタカナ → 複合数詞
 /// → ひらがな読み`
-/// で、**末尾 3 枠は辞書候補が上限を埋めても必ず確保する**（設計書 §5.1 / #55）。
+/// で、**末尾 3 枠は辞書候補が窓を埋めても必ず確保する**（設計書 §5.1 / #55）。
+/// `limit` が窓より大きいとき（[`SEGMENT_MENU_CANDIDATES`]）は、窓からあふれた辞書候補を
+/// その後ろへ続けて並べる。変換キーで窓の外の候補もたどれるようにするため。
 pub fn build_segment_candidates(input: &SegmentCandidateInput<'_>) -> Vec<String> {
     let limit = input.limit.max(1);
     let mut head: Vec<String> = Vec::with_capacity(limit + RESERVED_TAIL_SLOTS);
@@ -254,10 +266,14 @@ pub fn build_segment_candidates(input: &SegmentCandidateInput<'_>) -> Vec<String
     }
     let tail: Vec<String> = tail.into_iter().take(RESERVED_TAIL_SLOTS).collect();
 
-    // 末尾枠を必ず残す: head は `limit - tail.len()` 件まで（最低 1 件＝採用表記）。
-    let keep_head = limit.saturating_sub(tail.len()).max(1);
-    let mut out: Vec<String> = head.into_iter().take(keep_head).collect();
+    // 末尾枠を必ず残す: 窓の head は `窓 - tail.len()` 件まで（最低 1 件＝採用表記）。
+    // 窓（`MAX_CANDIDATES`）はモデルの学習窓なので並びを変えず、あふれた辞書候補は
+    // その後ろへ回す（変換キーで全件たどれるようにする）。
+    let window = limit.min(MAX_CANDIDATES);
+    let keep_head = window.saturating_sub(tail.len()).max(1);
+    let mut out: Vec<String> = head.drain(..head.len().min(keep_head)).collect();
     out.extend(tail);
+    out.extend(head);
     out.truncate(limit);
     if out.is_empty() {
         // 読みが空でも採用表記が空でも、呼び出し側が空候補を受け取らないようにする。
@@ -496,6 +512,51 @@ mod tests {
         // 辞書候補で埋まってもカタカナとひらがな読みは末尾に必ず残る。
         assert!(out.contains(&"キョウ".to_string()), "got {out:?}");
         assert!(out.contains(&"きょう".to_string()), "got {out:?}");
+    }
+
+    #[test]
+    fn segment_candidates_append_the_rest_after_the_model_window() {
+        // 窓（`MAX_CANDIDATES`）の並びは従来どおり（末尾にカタカナ・読みの予約枠）。
+        // 窓からあふれた辞書候補は、その後ろへコスト順で続く（変換キーで全件たどれる）。
+        let cands = span(&[
+            ("今日", 100),
+            ("京", 200),
+            ("教", 300),
+            ("凶", 400),
+            ("強", 500),
+            ("興", 600),
+            ("恭", 700),
+            ("郷", 800),
+            ("饗", 900),
+            ("驚", 1000),
+        ]);
+        let out = build_segment_candidates(&SegmentCandidateInput {
+            chosen: "今日",
+            reading: "きょう",
+            user_leading: &[],
+            user_contextual: &[],
+            english: None,
+            span_candidates: &cands,
+            bonus: None,
+            limit: SEGMENT_MENU_CANDIDATES,
+        });
+        assert_eq!(out[0], "今日");
+        assert_eq!(out[1], "京");
+        // 先頭 `MAX_CANDIDATES` 件はモデルの窓で、予約枠が中に残る。
+        let window = &out[..MAX_CANDIDATES];
+        assert!(window.contains(&"キョウ".to_string()), "got {out:?}");
+        assert!(window.contains(&"きょう".to_string()), "got {out:?}");
+        // 窓の外の辞書候補はそこで打ち切らず、後ろへ続ける。
+        assert_eq!(
+            out[MAX_CANDIDATES..].to_vec(),
+            vec![
+                "恭".to_string(),
+                "郷".to_string(),
+                "饗".to_string(),
+                "驚".to_string()
+            ],
+            "got {out:?}"
+        );
     }
 
     #[test]

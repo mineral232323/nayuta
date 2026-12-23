@@ -34,16 +34,14 @@ use crate::error::{EngineError, Result};
 use crate::lattice::{
     build_segment_candidates, evaluate_segment_ambiguity, fuse_path_score, hira2kata,
     AmbiguityMode, Arc, ArcCandidate, SegmentCandidateInput, CANDIDATES_FOR_READING,
-    CANDIDATES_PER_SPAN, CASCADE_MARGIN, MAX_CANDIDATES, MAX_PATHS, MAX_SUGGESTIONS, PATH_COST_DIV,
+    CANDIDATES_PER_SPAN, CASCADE_MARGIN, MAX_PATHS, MAX_SUGGESTIONS, PATH_COST_DIV,
+    SEGMENT_MENU_CANDIDATES,
 };
 use crate::user_dict::UserDictionary;
 use crate::vocab::CharVocab;
 
 /// 旧版が自動学習した同音異義語を 1 回だけ掃除するためのフラグ。
 const USER_DICT_PRUNED_V1: &str = "pruned_auto_homophones_v1";
-
-/// 1 文節に返す候補の上限（`BERT_MAX_CANDIDATES` 互換）。
-const SEGMENT_CANDIDATES: usize = MAX_CANDIDATES;
 
 /// 変換結果の 1 文節。
 #[derive(Clone, Debug, PartialEq)]
@@ -1121,7 +1119,9 @@ impl Converter for NayutaEngine {
             } else {
                 edge.surface.clone()
             };
-            let span_candidates = self.stage1_candidates(&span, CANDIDATES_PER_SPAN);
+            // 候補一覧は絞らない: 窓（`MAX_CANDIDATES`）を超える分も辞書から引き、
+            // `build_segment_candidates` が窓の後ろへ並べる。
+            let span_candidates = self.stage1_candidates(&span, SEGMENT_MENU_CANDIDATES);
             let (leading, contextual) = self.user_entries_for_span(&span);
             let english = if self.english_runtime_enabled.load(Ordering::Relaxed) {
                 self.english.as_ref().and_then(|e| e.lookup(&span))
@@ -1137,7 +1137,7 @@ impl Converter for NayutaEngine {
                 english,
                 span_candidates: &span_candidates,
                 bonus: Some(&bonus),
-                limit: SEGMENT_CANDIDATES,
+                limit: SEGMENT_MENU_CANDIDATES,
             });
 
             let user_pinned = leading.contains(&chosen) || contextual.contains(&chosen);

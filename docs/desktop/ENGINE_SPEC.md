@@ -194,9 +194,10 @@ ONNX custom metadata（未設定時の既定値）:
 | `MAX_PATHS` | `4` | Stage 1 から取る経路数（校正済み `cascade_paths`） |
 | `CASCADE_MARGIN` | `2000.0` | 上位 2 本のスコア差がこれ未満なら Stage 2 を起動 |
 | `PATH_COST_DIV` | `500.0` | Stage 1 のコスト差を Refiner のスコア尺度へ写す除数 |
-| `CANDIDATES_PER_SPAN` | `8` | 1 文節あたりに Stage 1 から引く候補数 |
+| `CANDIDATES_PER_SPAN` | `8` | Refiner の候補窓（`k`）に使う、1 文節あたりの Stage 1 候補数 |
 | `CANDIDATES_FOR_READING` | `16` | `candidates_for` が Stage 1 から引く候補数 |
-| `MAX_CANDIDATES` | `8` | 1 文節に返す候補の上限（`BERT_MAX_CANDIDATES` と同値） |
+| `MAX_CANDIDATES` | `8` | モデルの候補窓＝確定時の学習窓（`BERT_MAX_CANDIDATES` と同値） |
+| `SEGMENT_MENU_CANDIDATES` | `64` | 文節の候補一覧に並べる上限（窓の外の辞書候補もここまで並ぶ） |
 | `RESERVED_TAIL_SLOTS` | `3` | 文節候補の末尾に必ず確保する枠（カタカナ・複合数詞・ひらがな読み） |
 | `MAX_SUGGESTIONS` | `9` | `convert` が返す候補文の最大件数 |
 
@@ -235,7 +236,10 @@ score = -w_cost * base_cost
   5. ユーザー辞書（文脈優先分）
   6. 予約枠: カタカナ（`hira2kata`）→ 複合数詞 → ひらがな読み
 
-  辞書候補で上限（8 件）が埋まっても**末尾 3 枠は必ず確保する**（`keep_head = limit - tail.len()`、最低 1 件）。
+  先頭 `MAX_CANDIDATES`（8）件はモデルの候補窓＝確定時の学習窓で、辞書候補で窓が埋まっても
+  **末尾 3 枠は必ず確保する**（`keep_head = 窓 - tail.len()`、最低 1 件）。窓からあふれた
+  辞書候補はそこで打ち切らず、**窓の後ろへ続けて `SEGMENT_MENU_CANDIDATES`（64）件まで並べる**
+  （変換キーで絞らずに候補をたどれるようにするため。窓の並びは変えない）。
 - **`candidates_for`**（読み 1 語）: ユーザー辞書（先頭固定分）→ 英語 → Stage 1 候補（`CANDIDATES_FOR_READING = 16`）→ ユーザー辞書（文脈優先分）→ カタカナ → 複合数詞 → ひらがな読み。
 - 経路が 1 本も無い / 空のときは、読み全体を 1 文節・候補 1 件として返す（変換結果を落とさない）。
 

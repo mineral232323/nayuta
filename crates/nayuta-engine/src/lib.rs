@@ -55,7 +55,7 @@ pub use lattice::{
     initial_segment_index, log_sigmoid, next_segment_index, AmbiguityMode, Arc, ArcCandidate,
     SegmentCandidateInput, AMBIGUOUS_ERR_PROB, AMBIGUITY_COST_MARGIN, CANDIDATES_FOR_READING,
     CANDIDATES_PER_SPAN, CASCADE_MARGIN, MAX_CANDIDATES, MAX_PATHS, MAX_SUGGESTIONS,
-    PATH_COST_DIV, RESERVED_TAIL_SLOTS,
+    PATH_COST_DIV, RESERVED_TAIL_SLOTS, SEGMENT_MENU_CANDIDATES,
 };
 pub use unigram_vocab::UnigramVocab;
 pub use user_dict::UserDictionary;
@@ -64,7 +64,11 @@ pub use vocab::CharVocab;
 /// 品詞付きユーザー辞書の型（`nayuta-proto` を直接依存させないための再エクスポート）。
 pub use nayuta_proto::{UserDictEntry, UserPos};
 
-/// IME の候補ウィンドウに出す文節候補の上限（旧 v1 の `BERT_MAX_CANDIDATES` 互換）。
+/// Refiner の候補窓（`k`）と確定時の学習窓になる文節候補数（旧 v1 の
+/// `BERT_MAX_CANDIDATES` 互換）。
+///
+/// 候補一覧の表示上限は [`SEGMENT_MENU_CANDIDATES`]。この定数は表示の上限ではなく、
+/// 候補列の先頭この件数がモデルの見る窓だという意味を持つ。
 pub const BERT_MAX_CANDIDATES: usize = lattice::MAX_CANDIDATES;
 
 /// クレートバージョン（CLI が表示する）。

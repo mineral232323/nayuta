@@ -7,7 +7,9 @@
 
 use std::path::{Path, PathBuf};
 
-use nayuta_engine::{Converter, EngineConfig, NayutaEngine, Segment, UserPos, BERT_MAX_CANDIDATES};
+use nayuta_engine::{
+    Converter, EngineConfig, NayutaEngine, Segment, UserPos, SEGMENT_MENU_CANDIDATES,
+};
 
 const HEADER_LEN: usize = 32;
 const DIR_ENTRY_LEN: usize = 40;
@@ -255,10 +257,10 @@ fn converts_and_segments_cover_the_reading() {
     assert_eq!(first_surface(&segments), "京歯");
     assert!(engine.convert("きょうは", "").contains(&first_surface(&segments)));
 
-    // 文節候補は必ず採用表記で始まり、上限を超えない。
+    // 文節候補は必ず採用表記で始まり、一覧の上限を超えない（窓の外の辞書候補も並ぶ）。
     for segment in &segments {
         assert!(!segment.candidates.is_empty());
-        assert!(segment.candidates.len() <= BERT_MAX_CANDIDATES);
+        assert!(segment.candidates.len() <= SEGMENT_MENU_CANDIDATES);
     }
     // 曖昧語判定: Stage 2 無効時は上位 2 候補のコスト差 150 未満で true。
     // 京(900) と 今日(1200) は 300 離れているので曖昧ではない。

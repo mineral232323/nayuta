@@ -259,10 +259,17 @@ impl IBusLookupTable {
     /// GVariant signature of a lookup table.
     pub const SIGNATURE: &'static str = "(sa{sv}uubbiavav)";
 
-    /// Lookup table for one page of `list`.
+    /// Lookup table for the page of `list` that holds the cursor.
+    ///
+    /// 文節の候補は変換キーで絞らず全部並ぶので、1 ページ（`page_size`）に収まらないことが
+    /// ある。IBus の候補ウィンドウは 1 ページ分しか持てないため、カーソルを含むページを
+    /// 切り出し、カーソル位置をページ内の位置に読み替える。
     pub fn from_candidates(list: &CandidateList) -> Self {
-        let page_size = list.page_size.clamp(1, 9) as u32;
-        let items: Vec<&CandidateItem> = list.items.iter().take(page_size as usize).collect();
+        let page_size = list.page_size.clamp(1, 9);
+        let cursor = list.cursor.min(list.items.len().saturating_sub(1));
+        let page_start = (cursor / page_size) * page_size;
+        let page_end = (page_start + page_size).min(list.items.len());
+        let items: Vec<&CandidateItem> = list.items[page_start..page_end].iter().collect();
         let labels: Vec<IBusText> = (1..=items.len())
             .map(|index| IBusText::new(index.to_string()))
             .collect();
@@ -277,7 +284,9 @@ impl IBusLookupTable {
             .collect();
         IBusLookupTable {
             page_size: candidates.len() as u32,
-            cursor_pos: list.cursor.min(candidates.len().saturating_sub(1)) as u32,
+            cursor_pos: cursor
+                .saturating_sub(page_start)
+                .min(candidates.len().saturating_sub(1)) as u32,
             cursor_visible: true,
             round: false,
             orientation: ORIENTATION_VERTICAL,
@@ -580,5 +589,27 @@ mod tests {
         assert_eq!(table.candidates.len(), 9);
         assert_eq!(table.labels.len(), 9);
         assert_eq!(table.page_size, 9);
+    }
+
+    #[test]
+    fn the_page_follows_the_cursor() {
+        // 候補が 1 ページに収まらないときも、カーソルを含むページを渡す
+        // （カーソル位置はページ内の位置に読み替える）。
+        let items: Vec<CandidateItem> = (0..12)
+            .map(|index| CandidateItem {
+                surface: format!("c{index}"),
+                annotation: None,
+            })
+            .collect();
+        let table = IBusLookupTable::from_candidates(&CandidateList {
+            items,
+            cursor: 10,
+            page_size: 9,
+        });
+        assert_eq!(table.candidates.len(), 3);
+        assert_eq!(table.page_size, 3);
+        assert_eq!(table.cursor_pos, 1);
+        assert_eq!(table.candidates[0].text, "c9");
+        assert_eq!(table.labels[2].text, "3");
     }
 }

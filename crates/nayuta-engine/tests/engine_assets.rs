@@ -145,14 +145,43 @@ fn segment_candidates_keep_the_reserved_hiragana_and_katakana() {
         "katakana must stay: {candidates:?}"
     );
     assert!(
-        candidates.len() <= nayuta_engine::BERT_MAX_CANDIDATES,
-        "candidate window is capped: {candidates:?}"
+        candidates.len() <= nayuta_engine::SEGMENT_MENU_CANDIDATES,
+        "candidate menu is capped: {candidates:?}"
     );
 
     // 複合数詞の枠も残る。
     let segments = engine.segments("さんびゃく", "");
     assert!(segments[0].candidates.contains(&"300".to_string()));
     assert!(segments[0].candidates.contains(&"さんびゃく".to_string()));
+}
+
+#[test]
+fn segment_candidates_go_past_the_model_window() {
+    let Some((engine, _data)) = engine() else {
+        eprintln!("skipping: assets not available");
+        return;
+    };
+    // 同音異義語が多い読みでも、変換キーの候補は窓（8 件）で打ち切らない。
+    let segments = engine.segments("こう", "");
+    assert!(!segments.is_empty());
+    let candidates = &segments[0].candidates;
+    assert!(
+        candidates.len() > nayuta_engine::BERT_MAX_CANDIDATES,
+        "candidate menu must go past the model window: {candidates:?}"
+    );
+    assert!(
+        candidates.len() <= nayuta_engine::SEGMENT_MENU_CANDIDATES,
+        "candidate menu is capped: {candidates:?}"
+    );
+    // カタカナ・ひらがな読みの候補も落ちない。
+    assert!(
+        candidates.contains(&"コウ".to_string()),
+        "katakana must stay: {candidates:?}"
+    );
+    assert!(
+        candidates.contains(&"こう".to_string()),
+        "hiragana reading must stay: {candidates:?}"
+    );
 }
 
 #[test]
