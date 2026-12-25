@@ -63,6 +63,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 
@@ -173,7 +174,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
      * ライブ変換の結果は「発火時点の世代」と現在値が一致するときだけ適用し、
      * 古いプレビューで画面を巻き戻さない。
      */
-    private var actionGeneration: Long = 0L
+    private val actionGeneration = AtomicLong(0L)
 
     /** 最後に画面へ適用した世代（古い結果を捨てるための番兵）。 */
     private var appliedGeneration: Long = 0L
@@ -181,8 +182,13 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
     /** ライブ変換タイマー。 */
     private var liveJob: Runnable? = null
 
-    /** `setComposingText` によるカーソル移動エコーを 1 回だけ無視するフラグ。 */
-    private var awaitingSelectionEcho: Boolean = false
+    /**
+     * `setComposingText` によるカーソル移動エコーの未消化件数。
+     *
+     * 入力直後にライブ変換が続くと複数のエコーが非同期で届くため、
+     * 1 回分のフラグではなく件数で管理する。
+     */
+    private var pendingSelectionEchoes: Int = 0
 
     // ------------------------------------------------------------------
     // ライフサイクル
@@ -624,6 +630,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
+        pendingSelectionEchoes = 0
         // 入力欄が変わったら、前の未確定は確定せずに捨てる
         submitSessionReset()
         // 入力欄の種類（メール / URL / パスワード / 数値）からモードと自動大文字化を決める
@@ -648,7 +655,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         // フォーカスを外したら未確定は確定する（Rust 側の `focus_out`）
         val session = sessionId
         if (session != NayutaRustBridge.INVALID_HANDLE) {
-            val generation = ++actionGeneration
+            val generation = actionGeneration.incrementAndGet()
             runOnWorker {
                 val update = NayutaRustBridge.focusOut(session)
                 val snapshot = NayutaRustBridge.sessionSnapshot(session)
@@ -658,6 +665,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         cancelLiveConvert()
         currentInputConnection?.finishComposingText()
         lastPreeditText = ""
+        pendingSelectionEchoes = 0
     }
 
     /**
@@ -692,17 +700,25 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
             return
         }
         val snapshot = lastSnapshot
-        if (!snapshot.isLiveConverted && !snapshot.isSegmentConverting) return
         if (candidatesStart < 0 || candidatesEnd <= candidatesStart) return
 
         val totalLength = candidatesEnd - candidatesStart
         val relative = newSelStart - candidatesStart
-        if (awaitingSelectionEcho) {
-            awaitingSelectionEcho = false
+        val matchesPreedit = lastPreeditText.isEmpty() || totalLength == lastPreeditText.length
+        if (pendingSelectionEchoes > 0 &&
+            matchesPreedit &&
+            newSelStart == newSelEnd &&
+            relative == totalLength
+        ) {
             // 自分の `setComposingText` が末尾へ置いたカーソルのエコーは無視する
-            if (newSelStart == newSelEnd && relative == totalLength) return
+            pendingSelectionEchoes--
+            return
         }
+        if (!snapshot.isLiveConverted && !snapshot.isSegmentConverting) return
+        // 古い `setComposingText` に対応する遅延エコーは範囲がずれているので無視する
+        if (!matchesPreedit) return
         if (oldSelStart == newSelStart && oldSelEnd == newSelEnd) return
+        if (pendingSelectionEchoes > 0) pendingSelectionEchoes = 0
         if (newSelStart !in candidatesStart..candidatesEnd) return
         if (relative < 0) return
         Logging.d("NayutaTap") { "selectSegment rel=$relative len=$totalLength" }
@@ -1938,7 +1954,8 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         val session = ensureSession()
         if (session == NayutaRustBridge.INVALID_HANDLE) return
         val target = if (directInputMode) InputMode.ALPHANUMERIC else InputMode.HIRAGANA
-        val generation = ++actionGeneration
+        val generation = actionGeneration.incrementAndGet()
+        cancelLiveConvert()
         runOnWorker {
             val update = NayutaRustBridge.setInputMode(session, target)
             val snapshot = NayutaRustBridge.sessionSnapshot(session)
@@ -1983,7 +2000,9 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         if (actions.isEmpty()) return
         val session = ensureSession()
         if (session == NayutaRustBridge.INVALID_HANDLE) return
-        val generation = ++actionGeneration
+        val generation = actionGeneration.incrementAndGet()
+        // 新しい入力が積まれた時点で予定中のライブ変換を止める（結果適用前でも発火させない）
+        if (!live) cancelLiveConvert()
         // 周辺文脈はメインスレッドでしか読めないので、積む前に控える
         val left = leftContext()
         val right = rightContext()
@@ -2003,7 +2022,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
             val snapshot = NayutaRustBridge.sessionSnapshot(session)
             uiHandler.post {
                 // ライブ変換の結果は、より新しい入力が積まれていたら捨てる
-                if (live && generation != actionGeneration) return@post
+                if (live && generation != actionGeneration.get()) return@post
                 applyResult(generation, updates, snapshot, false, onApplied, onUnhandled)
             }
         }
@@ -2013,7 +2032,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
     private fun submitSessionReset(eraseComposing: Boolean = false) {
         val session = sessionId
         if (session == NayutaRustBridge.INVALID_HANDLE) return
-        val generation = ++actionGeneration
+        val generation = actionGeneration.incrementAndGet()
         cancelLiveConvert()
         runOnWorker {
             val update = NayutaRustBridge.resetSession(session)
@@ -2039,7 +2058,8 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
             )
         }
         val executor = sessionExecutor ?: return null
-        val generation = ++actionGeneration
+        val generation = actionGeneration.incrementAndGet()
+        cancelLiveConvert()
         val left = leftContext()
         val right = rightContext()
         val inhibitLearning = isSensitiveField()
@@ -2106,8 +2126,9 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         if (generation < appliedGeneration) return
         appliedGeneration = generation
         lastSnapshot = snapshot
-        for (update in updates) {
-            applyUiUpdate(update, eraseComposing)
+        val isLatest = generation == actionGeneration.get()
+        updates.forEachIndexed { index, update ->
+            applyUiUpdate(update, eraseComposing, scheduleLive = isLatest && index == updates.lastIndex)
         }
         val last = updates.lastOrNull() ?: return
         onApplied?.invoke(last)
@@ -2119,9 +2140,13 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
      *
      * 未確定テキストは文節ごとの下線・ハイライトを組み立てて `setComposingText` し、
      * `preedit_cursor` が末尾以外を指していれば `setSelection` で途中へ戻す
-     * （そのエコーは [onUpdateSelection] で 1 回だけ無視する）。
+     * （そのエコーは [onUpdateSelection] で件数ぶん無視する）。
      */
-    private fun applyUiUpdate(update: UiUpdate, eraseComposing: Boolean = false) {
+    private fun applyUiUpdate(
+        update: UiUpdate,
+        eraseComposing: Boolean = false,
+        scheduleLive: Boolean = true,
+    ) {
         val ic = currentInputConnection
         update.commitText?.takeIf { it.isNotEmpty() }?.let { ic?.commitText(it, 1) }
 
@@ -2133,6 +2158,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
             if (eraseComposing || dropped) ic?.setComposingText("", 1)
             ic?.finishComposingText()
             lastPreeditText = ""
+            pendingSelectionEchoes = 0
         } else {
             val builder = SpannableStringBuilder()
             for (span in update.preedit) {
@@ -2173,7 +2199,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
             }
             val total = builder.length
             val cursor = (update.preeditCursor ?: total).coerceIn(0, total)
-            awaitingSelectionEcho = true
+            if (ic != null) pendingSelectionEchoes++
             ic?.setComposingText(builder, 1)
             if (cursor != total) placeComposingCursor(ic, total, cursor)
             lastPreeditText = builder.toString()
@@ -2203,7 +2229,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         }
 
         val delay = update.liveConvertAfterMs
-        if (delay != null && delay > 0) scheduleLiveConvert(delay) else cancelLiveConvert()
+        if (scheduleLive && delay != null && delay > 0) scheduleLiveConvert(delay) else cancelLiveConvert()
 
         syncComposingLabels()
         updateTopBar()
@@ -2246,14 +2272,17 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         liveJob = null
         val session = sessionId
         if (session == NayutaRustBridge.INVALID_HANDLE) return
-        val generation = ++actionGeneration
+        val generation = actionGeneration.incrementAndGet()
         val left = leftContext()
         val right = rightContext()
         runOnWorker {
+            // ワーカー待ちの間に新しい入力が来ていたら、古いライブ変換は走らせない
+            if (generation != actionGeneration.get()) return@runOnWorker
             val update = NayutaRustBridge.triggerLiveConvert(session, left, right)
+            if (generation != actionGeneration.get()) return@runOnWorker
             val snapshot = NayutaRustBridge.sessionSnapshot(session)
             uiHandler.post {
-                if (generation != actionGeneration) return@post
+                if (generation != actionGeneration.get()) return@post
                 applyResult(generation, listOf(update), snapshot)
             }
         }

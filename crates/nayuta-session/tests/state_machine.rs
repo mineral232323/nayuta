@@ -1751,6 +1751,49 @@ fn insert_kana_dakuten_without_a_previous_char_inserts_the_literal() {
 }
 
 #[test]
+fn insert_kana_dakuten_and_handakuten_keep_composing_during_conversion() {
+    // ライブ変換中でも文節変換中でも、単独の濁点・半濁点は確定せず直前の読みを変換する。
+    let converter = MockConverter::with_segments(
+        "はし",
+        vec![(2, vec!["橋".to_string()], false)],
+    );
+
+    let mut live = session();
+    send_action(&mut live, InputAction::InsertKana("はし".to_string()), &converter);
+    live.trigger_live_convert(Some(""), None, &converter, READY);
+    assert_eq!(live.state(), SessionState::LiveConverted);
+    let update = send_action(&mut live, InputAction::InsertKana("\u{309B}".to_string()), &converter);
+    assert_eq!(update.commit_text, None);
+    assert_eq!(live.state(), SessionState::Composing);
+    assert_eq!(live.reading(), "はじ");
+    assert_eq!(span_texts(&update), vec!["はじ"]);
+
+    let mut seg = session();
+    send_action(&mut seg, InputAction::InsertKana("はし".to_string()), &converter);
+    send_action(&mut seg, InputAction::Convert, &converter);
+    assert_eq!(seg.state(), SessionState::SegmentConverting);
+    let update = send_action(&mut seg, InputAction::InsertKana("\u{309B}".to_string()), &converter);
+    assert_eq!(update.commit_text, None);
+    assert_eq!(seg.state(), SessionState::Composing);
+    assert_eq!(seg.reading(), "はじ");
+    assert_eq!(span_texts(&update), vec!["はじ"]);
+
+    let mut handakuten = session();
+    send_action(&mut handakuten, InputAction::InsertKana("はは".to_string()), &converter);
+    send_action(&mut handakuten, InputAction::Convert, &converter);
+    assert_eq!(handakuten.state(), SessionState::SegmentConverting);
+    let update = send_action(
+        &mut handakuten,
+        InputAction::InsertKana("\u{309C}".to_string()),
+        &converter,
+    );
+    assert_eq!(update.commit_text, None);
+    assert_eq!(handakuten.state(), SessionState::Composing);
+    assert_eq!(handakuten.reading(), "はぱ");
+    assert_eq!(span_texts(&update), vec!["はぱ"]);
+}
+
+#[test]
 fn cycle_kana_mark_walks_the_toggle_loop() {
     let converter = MockConverter::default();
     let mut session = session();

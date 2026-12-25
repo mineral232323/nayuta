@@ -634,9 +634,17 @@ impl Session {
         converter: &dyn Converter,
     ) -> UiUpdate {
         let mut committed = String::new();
+        let mut chars = text.chars();
+        let is_kana_mark = matches!(
+            (chars.next(), chars.next()),
+            (Some(kana::DAKUTEN | kana::HANDAKUTEN), None)
+        );
         match self.state {
             // 打ち続けたら確定…ではなく、読みを保って Composing へ戻す（打鍵で確定しない）。
             SessionState::LiveConverted => self.return_to_composing(),
+            // 単独の濁点 / 半濁点は `CycleKanaMark` / `ApplySmall` と同じく直前の読みを変換する。
+            // 文節変換中でも確定せず `Composing` へ戻す（確定して単独の「゛」が入るのを防ぐ）。
+            SessionState::SegmentConverting if is_kana_mark => self.return_to_composing(),
             SessionState::SegmentConverting | SessionState::LatinComposing => {
                 committed = self.commit_pending(context(surrounding_context), converter);
             }

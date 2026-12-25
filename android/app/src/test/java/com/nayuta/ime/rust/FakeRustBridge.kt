@@ -469,8 +469,9 @@ internal class FakeRustBridge(
 
     private fun insertKana(session: FakeSession, text: String): String {
         var committed: String? = null
-        if (session.state == "LiveConverted") {
-            // ライブ変換中は確定せず、読みを保ったまま Composing へ戻す（Rust と同じ）。
+        val isKanaMark = text.length == 1 && (text[0] == DAKUTEN || text[0] == HANDAKUTEN)
+        if (session.state == "LiveConverted" || (session.state == "SegmentConverting" && isKanaMark)) {
+            // ライブ変換中と単独の濁点・半濁点は確定せず、読みを保ったまま Composing へ戻す（Rust と同じ）。
             session.clearSegments()
         } else if (session.state == "SegmentConverting") {
             committed = session.surfaces().joinToString("").ifEmpty { null }

@@ -1,12 +1,16 @@
 package com.nayuta.ime
 
+import android.os.Looper
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows
 import org.robolectric.annotation.Config
+import java.time.Duration
 
 /**
  * 「゛゜小」キー（[NayutaImeService.onTransformPrevious] など）の回帰テスト。
@@ -165,5 +169,120 @@ class NayutaImeTransformTest {
             emptyList<String>(),
             ime.bridge.actions,
         )
+    }
+
+    @Test
+    fun `ライブ変換タイマー発火直前の濁点フリックはタイマーをキャンセルして濁点を入れる`() {
+        ime.bridge.liveDelayMs = 300
+        val liveBefore = ime.bridge.liveConvertCount
+
+        ime.service.onText("か")
+        ime.drain()
+        // 発火直前（250ms）で濁点フリックを送る
+        val looper = Shadows.shadowOf(Looper.getMainLooper())
+        looper.idleFor(Duration.ofMillis(250))
+        ime.service.onDakutenPrevious()
+        // 元のタイマー時刻（+50ms）を過ぎても、予定中のライブ変換が割り込まない
+        looper.idleFor(Duration.ofMillis(100))
+        ime.drain()
+
+        assertEquals("が", ime.reading())
+        assertEquals("COMPOSING", ime.state())
+        assertEquals("予定中のライブ変換が割り込まない", liveBefore, ime.bridge.liveConvertCount)
+        assertTrue(ime.bridge.actions.last() == "{\"InsertKana\":\"゛\"}")
+    }
+
+    @Test
+    fun `ライブ変換発火とほぼ同時に濁点フリックしても変換結果に上書きされず濁点が入る`() {
+        ime.bridge.liveDelayMs = 300
+        ime.bridge.sessionSegmenter = { reading ->
+            if (reading == "はし") {
+                listOf(com.nayuta.ime.rust.FakeRustBridge.FakeSegment(0, 2, listOf("橋")))
+            } else {
+                emptyList()
+            }
+        }
+        ime.service.onText("はし")
+        ime.drain()
+
+        // ライブ変換タイマーが発火した直後（ワーカー完了・UI 適用前）に濁点フリックする
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(300))
+        ime.service.onDakutenPrevious()
+        ime.drain()
+
+        assertEquals("はじ", ime.reading())
+        assertEquals("COMPOSING", ime.state())
+        assertEquals("", ime.committed.toString())
+        assertEquals("はじ", ime.composingCalls.last())
+    }
+
+    @Test
+    fun `ライブ変換後の遅延 onUpdateSelection エコーでも文節モードにならず濁点が入る`() {
+        ime.bridge.liveDelayMs = 300
+        ime.bridge.sessionSegmenter = { reading ->
+            if (reading == "はし") {
+                listOf(com.nayuta.ime.rust.FakeRustBridge.FakeSegment(0, 2, listOf("橋")))
+            } else {
+                emptyList()
+            }
+        }
+        ime.service.onText("は")
+        ime.drain()
+        ime.service.onText("し")
+        ime.drain()
+        // ライブ変換を発火（preedit が "はし"(2) -> "橋"(1) に縮む）
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(400))
+        ime.drain()
+        assertEquals("COMPOSING", ime.state())
+        assertEquals("橋", ime.snapshot()["livePreview"])
+
+        // 旧 preedit（長さ 2）の遅延エコーが来ても無視する
+        ime.service.onUpdateSelection(
+            oldSelStart = 1,
+            oldSelEnd = 1,
+            newSelStart = 2,
+            newSelEnd = 2,
+            candidatesStart = 0,
+            candidatesEnd = 2,
+        )
+        // ライブ変換（長さ 1）自体の末尾エコーが後から届いても文節モードへ落ちない
+        ime.service.onUpdateSelection(
+            oldSelStart = 2,
+            oldSelEnd = 2,
+            newSelStart = 1,
+            newSelEnd = 1,
+            candidatesStart = 0,
+            candidatesEnd = 1,
+        )
+        ime.drain()
+        assertEquals("COMPOSING", ime.state())
+
+        ime.service.onDakutenPrevious()
+        ime.drain()
+        assertEquals("はじ", ime.reading())
+        assertEquals("COMPOSING", ime.state())
+        assertEquals("", ime.committed.toString())
+    }
+
+    @Test
+    fun `文節変換中でも濁点フリックは確定せず直前の読みを濁音にする`() {
+        ime.bridge.sessionSegmenter = { reading ->
+            if (reading == "はし") {
+                listOf(com.nayuta.ime.rust.FakeRustBridge.FakeSegment(0, 2, listOf("橋")))
+            } else {
+                emptyList()
+            }
+        }
+        ime.service.onText("はし")
+        ime.drain()
+        ime.service.debugStartConversion()
+        ime.drain()
+        assertEquals("CONVERTING", ime.state())
+
+        ime.service.onDakutenPrevious()
+        ime.drain()
+        assertEquals("はじ", ime.reading())
+        assertEquals("COMPOSING", ime.state())
+        assertEquals("", ime.committed.toString())
     }
 }
