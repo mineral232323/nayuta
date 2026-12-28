@@ -349,6 +349,13 @@ pub struct NayutaConfig {
     pub live_ambiguous_candidates: bool,
     /// Automatically add manually selected segment candidates to the user dictionary on commit.
     pub auto_user_dict: bool,
+    /// タッチ曖昧打鍵の補正を有効にするか。
+    ///
+    /// `true`（既定）は、ソフトキーボードがキー境界やフリック閾値際で送ってくる
+    /// 代替候補（[`crate::types::SoftKeyAlt`]）をタッチペナルティ付きで変換に反映する。
+    /// `false` は主文字・主キーだけを使い、代替候補を無視する。
+    #[serde(default = "default_true")]
+    pub touch_typo_correction: bool,
     /// ユーザー辞書の登録語を先頭に固定するか。
     ///
     /// `true`（既定）はすべての登録語をコスト 0 で最優先する。`false` は読みから推測できない
@@ -412,6 +419,7 @@ impl Default for NayutaConfig {
             ambiguous_focus: true,
             live_ambiguous_candidates: false,
             auto_user_dict: true,
+            touch_typo_correction: true,
             user_dict_prefer_top: true,
             english_prediction: true,
             theme: ThemeMode::System,
@@ -669,6 +677,7 @@ ctrl = true
         assert!(defaults.ambiguous_focus);
         assert!(!defaults.live_ambiguous_candidates);
         assert!(defaults.auto_user_dict);
+        assert!(defaults.touch_typo_correction);
         assert!(defaults.english_conversion);
         assert!(defaults.surface_refiner);
         assert!(defaults.auto_update_check);
@@ -679,6 +688,7 @@ ctrl = true
         assert!(legacy.ambiguous_focus);
         assert!(!legacy.live_ambiguous_candidates);
         assert!(legacy.auto_user_dict);
+        assert!(legacy.touch_typo_correction);
         assert!(legacy.english_conversion);
         assert!(legacy.surface_refiner);
         assert!(legacy.auto_update_check);
@@ -688,6 +698,7 @@ ctrl = true
             ambiguous_focus: false,
             live_ambiguous_candidates: true,
             auto_user_dict: false,
+            touch_typo_correction: false,
             english_conversion: false,
             surface_refiner: false,
             auto_update_check: false,
@@ -699,6 +710,7 @@ ctrl = true
         assert!(!reparsed.ambiguous_focus);
         assert!(reparsed.live_ambiguous_candidates);
         assert!(!reparsed.auto_user_dict);
+        assert!(!reparsed.touch_typo_correction);
         assert!(!reparsed.english_conversion);
         assert!(!reparsed.surface_refiner);
         assert!(!reparsed.auto_update_check);
@@ -727,6 +739,7 @@ auto_return_to_japanese = true
         let parsed: NayutaConfig = toml::from_str(legacy).expect("parse");
         assert!(parsed.user_dict_prefer_top);
         assert!(parsed.english_prediction);
+        assert!(parsed.touch_typo_correction);
         assert_eq!(parsed.theme, ThemeMode::System);
         assert_eq!(parsed.android, AndroidConfig::default());
         // 既存の値は失われない。

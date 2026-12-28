@@ -8,7 +8,8 @@
 use std::path::{Path, PathBuf};
 
 use nayuta_engine::{
-    Converter, EngineConfig, NayutaEngine, Segment, UserPos, SEGMENT_MENU_CANDIDATES,
+    Converter, DecodeHints, EngineConfig, NayutaEngine, PinnedSpan, Segment, SoftReadingAlt,
+    UserPos, SEGMENT_MENU_CANDIDATES,
 };
 
 const HEADER_LEN: usize = 32;
@@ -603,4 +604,280 @@ fn unindexed_known_word_at_rank_zero_does_not_warm_up() {
     }
     assert_eq!(engine.online_update_count(), 0);
     assert!(!fixture.data.join("semantic_learner.json").exists());
+}
+
+// ---------------------------------------------------------------------------
+// DecodeHints（ピン留め・ソフト代替読み）のテスト
+// ---------------------------------------------------------------------------
+
+/// ヒントテスト用バンドル: `きょう` → 京(900) / 今日(1200)、
+/// `きょー` → 協(100)（ソフト代替読み用）、`は` → 歯(1800)。
+/// 読みはバイト順に並べる必要がある: きょう < きょー < は。
+fn hints_bundle() -> Vec<u8> {
+    let readings = ["きょう", "きょー", "は"];
+    let mut r_bytes: Vec<u8> = Vec::new();
+    let mut r_offs: Vec<u32> = vec![0];
+    for reading in readings {
+        r_bytes.extend_from_slice(reading.as_bytes());
+        r_offs.push(r_bytes.len() as u32);
+    }
+
+    let surfaces = ["京", "今日", "協", "歯"];
+    let mut s_bytes: Vec<u8> = Vec::new();
+    let mut s_offs: Vec<u32> = vec![0];
+    for surface in surfaces {
+        s_bytes.extend_from_slice(surface.as_bytes());
+        s_offs.push(s_bytes.len() as u32);
+    }
+
+    // (surface_id, word_cost): きょう→京(900), 今日(1200); きょー→協(100); は→歯(1800)
+    let entries: [(u32, i32); 4] = [(0, 900), (1, 1200), (2, 100), (3, 1800)];
+    let mut entries_bytes: Vec<u8> = Vec::with_capacity(entries.len() * 16);
+    for (surface_id, word_cost) in entries {
+        entries_bytes.extend_from_slice(&surface_id.to_le_bytes());
+        entries_bytes.extend_from_slice(&1u16.to_le_bytes());
+        entries_bytes.extend_from_slice(&1u16.to_le_bytes());
+        entries_bytes.extend_from_slice(&word_cost.to_le_bytes());
+        entries_bytes.extend_from_slice(&(-1i32).to_le_bytes());
+    }
+
+    let params: [u64; PARAM_COUNT] = [
+        readings.len() as u64,  // N_READINGS
+        entries.len() as u64,   // N_ENTRIES
+        surfaces.len() as u64,  // N_SURFACES
+        3,                      // MAX_READING_CHARS
+        CONN_STRIDE,            // CONN_STRIDE
+        N_POS,                  // N_POS
+        0,                      // SEM_VOCAB
+        0,                      // SEM_DIM
+        1,                      // SEM_MAX_K
+        0,                      // M_LEFT_K
+        0,                      // M_RIGHT_K
+        0,                      // DISTANCE_DECAY
+        0,                      // N_COLLOC
+        0,                      // HR_SEM_DIM
+        0,                      // HR_HIDDEN_DIM
+        0,                      // HR_RES_DIM
+        0,                      // HR_VOCAB
+        0,                      // HR_MAX_DELTA_BITS
+        0,                      // HR_ZERO_CONTEXT
+        0,                      // KEEP_FLOAT_ROWS
+    ];
+
+    assemble(vec![
+        Section {
+            name: "params",
+            bytes: params.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            elem: 8,
+        },
+        Section {
+            name: "r_bytes",
+            bytes: r_bytes,
+            elem: 1,
+        },
+        Section {
+            name: "r_offs",
+            bytes: u32s(&r_offs),
+            elem: 4,
+        },
+        Section {
+            name: "bucket_starts",
+            bytes: u32s(&[0, 2, 3]),
+            elem: 4,
+        },
+        Section {
+            name: "bucket_counts",
+            bytes: u32s(&[2, 1, 1]),
+            elem: 4,
+        },
+        Section {
+            name: "entries",
+            bytes: entries_bytes,
+            elem: 16,
+        },
+        Section {
+            name: "s_bytes",
+            bytes: s_bytes,
+            elem: 1,
+        },
+        Section {
+            name: "s_offs",
+            bytes: u32s(&s_offs),
+            elem: 4,
+        },
+        Section {
+            name: "mozc_conn",
+            bytes: i16s(&vec![0; (CONN_STRIDE * CONN_STRIDE) as usize]),
+            elem: 2,
+        },
+        Section {
+            name: "pos_weights",
+            bytes: f32s(&vec![0.0; N_POS as usize]),
+            elem: 4,
+        },
+        Section {
+            name: "pos_is_func",
+            bytes: vec![0, 1],
+            elem: 1,
+        },
+        Section {
+            name: "pos_is_particle",
+            bytes: vec![0, 1],
+            elem: 1,
+        },
+        Section {
+            name: "pos_is_pred",
+            bytes: vec![1, 0],
+            elem: 1,
+        },
+    ])
+}
+
+fn hints_fixture() -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    let assets = dir.path().join("assets");
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(assets.join("dict")).unwrap();
+    std::fs::create_dir_all(assets.join("model")).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(assets.join("dict/nayuta_v2_p6.nv2b"), hints_bundle()).unwrap();
+    Fixture {
+        _dir: dir,
+        assets,
+        data,
+    }
+}
+
+#[test]
+fn pinned_span_forces_surface_and_clears_ambiguity() {
+    let fixture = hints_fixture();
+    let engine = engine(&fixture);
+
+    // ヒント無しでは「京」(900) が最安。
+    let plain = engine.segments("きょう", "");
+    assert_eq!(plain[0].candidates[0], "京");
+    assert!(plain[0].matched_reading.is_none());
+
+    // (0,3) を「今日」でピン留めする。
+    let pins = [PinnedSpan {
+        start: 0,
+        end: 3,
+        surface: "今日".to_string(),
+    }];
+    let hints = DecodeHints {
+        pinned_spans: &pins,
+        soft_alts: &[],
+    };
+    let segments = engine.segments_with_hints("きょう", "", "", &hints);
+
+    assert_eq!(segments.len(), 1);
+    assert_eq!(segments[0].start, 0);
+    assert_eq!(segments[0].end, 3);
+    assert_eq!(
+        segments[0].candidates[0], "今日",
+        "pinned surface must be the chosen candidate"
+    );
+    assert!(
+        !segments[0].ambiguous,
+        "pinned segment must not be flagged ambiguous"
+    );
+    assert_eq!(segments[0].ambiguity_score, 0.0);
+    assert!(segments[0].matched_reading.is_none());
+
+    // convert_with_hints でもピン留めが効く。
+    let converted = engine.convert_with_hints("きょう", "", "", &hints);
+    assert_eq!(converted[0], "今日");
+}
+
+#[test]
+fn pinned_span_on_partial_reading_keeps_other_segments() {
+    let fixture = hints_fixture();
+    let engine = engine(&fixture);
+
+    // 「きょうは」のうち「きょう」(0..3) だけを「今日」でピン留め。
+    let pins = [PinnedSpan {
+        start: 0,
+        end: 3,
+        surface: "今日".to_string(),
+    }];
+    let hints = DecodeHints {
+        pinned_spans: &pins,
+        soft_alts: &[],
+    };
+    let segments = engine.segments_with_hints("きょうは", "", "", &hints);
+
+    assert_eq!(segments.len(), 2);
+    assert_eq!(segments[0].candidates[0], "今日");
+    assert!(!segments[0].ambiguous, "pinned segment is not ambiguous");
+    assert_eq!(segments[1].candidates[0], "歯");
+    assert_eq!(segments[1].start, 3);
+    assert_eq!(segments[1].end, 4);
+}
+
+#[test]
+fn soft_alt_propagates_matched_reading() {
+    let fixture = hints_fixture();
+    let engine = engine(&fixture);
+
+    // 主読み「きょう」では「京」(900) が最安。
+    // ソフト代替読みで「う」(2..3) を「ー」に差し替えると「きょー」→「協」(100)。
+    // ペナルティ 50 なら 100+50=150 < 900 なので「協」が勝つ。
+    let alts = [SoftReadingAlt {
+        start: 2,
+        end: 3,
+        alt: "ー".to_string(),
+        penalty: 50,
+    }];
+    let hints = DecodeHints {
+        pinned_spans: &[],
+        soft_alts: &alts,
+    };
+    let segments = engine.segments_with_hints("きょう", "", "", &hints);
+
+    assert_eq!(segments.len(), 1);
+    assert_eq!(
+        segments[0].candidates[0], "協",
+        "soft alt reading should win with a small penalty"
+    );
+    assert_eq!(
+        segments[0].matched_reading.as_deref(),
+        Some("きょー"),
+        "matched_reading must carry the alternative reading"
+    );
+    // start/end は主読み上の文字添字のまま。
+    assert_eq!(segments[0].start, 0);
+    assert_eq!(segments[0].end, 3);
+    // 代替読みから採用された文節は曖昧ハイライトしない。
+    assert!(!segments[0].ambiguous);
+
+    // ペナルティが大きすぎれば主読みが勝ち、matched_reading は付かない。
+    let alts = [SoftReadingAlt {
+        start: 2,
+        end: 3,
+        alt: "ー".to_string(),
+        penalty: 5000,
+    }];
+    let hints = DecodeHints {
+        pinned_spans: &[],
+        soft_alts: &alts,
+    };
+    let segments = engine.segments_with_hints("きょう", "", "", &hints);
+    assert_eq!(segments[0].candidates[0], "京");
+    assert!(segments[0].matched_reading.is_none());
+}
+
+#[test]
+fn default_hints_match_legacy_results() {
+    let fixture = hints_fixture();
+    let engine = engine(&fixture);
+
+    let legacy_segments = engine.segments("きょうは", "");
+    let legacy_convert = engine.convert("きょうは", "");
+
+    let hints = DecodeHints::default();
+    let hinted_segments = engine.segments_with_hints("きょうは", "", "", &hints);
+    let hinted_convert = engine.convert_with_hints("きょうは", "", "", &hints);
+
+    assert_eq!(legacy_segments, hinted_segments);
+    assert_eq!(legacy_convert, hinted_convert);
 }

@@ -15,6 +15,9 @@ import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.View
 import kotlin.math.abs
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
 
 /**
  * 12 キーフリック配列を自前で描画・入力処理する View。
@@ -29,7 +32,11 @@ import kotlin.math.abs
  * - 押しているキーの上に、選択中の文字を出した白い角丸ポップアップ（影 + 輪郭）
  * - 機能キーはポップアップを出さない（Gboard と同じ）
  * - フリック判定は移動距離 [flickThresholdPx] を超えてから、上下左右のうち
- *   移動量が大きい軸で決める（8 方向ではなく 4 方向）
+ *   移動量が大きい軸で決める（8 方向ではなく 4 方向）。軸が拮抗する斜めは
+ *   タップ扱いにする（[flickDirectionFor]）
+ * - 方向が決まる前の移動はスライド修正として働き、離した位置のキーで確定する
+ * - 閾値の [FLICK_COMMIT_RATIO] 倍まで動いたら方向を固定し、離す直前に指が
+ *   流れても狙った方向の文字を残す
  */
 class FlickKeyboardView @JvmOverloads constructor(
     context: Context,
@@ -79,6 +86,14 @@ class FlickKeyboardView @JvmOverloads constructor(
         fun onPopupText(text: String) {
             onText(text)
         }
+
+        /**
+         * タッチ境界・フリック閾値際の曖昧な入力（代替候補付き）。
+         * 既定では [onText] にフォールバックする（代替候補を使わないリスナー向け）。
+         */
+        fun onTextAmbiguous(primary: String, alts: List<SoftKeyAlt>) {
+            onText(primary)
+        }
     }
 
     var listener: Listener? = null
@@ -114,6 +129,10 @@ class FlickKeyboardView @JvmOverloads constructor(
     private val qwertyTouchHost = object : QwertyTouchHost {
         override fun onEmitText(text: String) {
             listener?.onText(text)
+        }
+
+        override fun onEmitTextAmbiguous(primary: String, alts: List<SoftKeyAlt>) {
+            listener?.onTextAmbiguous(primary, alts)
         }
 
         override fun onEmitPopupText(text: String) {
@@ -215,9 +234,18 @@ class FlickKeyboardView @JvmOverloads constructor(
     private var pressedRow = -1
     private var pressedCol = -1
     private var pressedDirection = FlickDirection.CENTER
+
+    /** フリック方向が確定したか（確定後は離すまで方向もキーも変えない）。 */
+    private var flickLocked = false
     private var downX = 0f
     private var downY = 0f
     private var activePointerId = MotionEvent.INVALID_POINTER_ID
+
+    /** 直近のリリース座標と押下開始点からの移動量（境界際の代替候補の計算用）。 */
+    private var lastUpX = 0f
+    private var lastUpY = 0f
+    private var lastDx = 0f
+    private var lastDy = 0f
 
     /** 押下開始時刻（長押し判定用）。 */
     private var downTime = 0L
@@ -589,12 +617,15 @@ class FlickKeyboardView @JvmOverloads constructor(
             MotionEvent.ACTION_POINTER_UP -> {
                 val index = event.actionIndex
                 if (event.getPointerId(index) != activePointerId) return true
+                rememberRelease(event.getX(index), event.getY(index))
                 commitPress(event.eventTime)
                 return true
             }
 
             MotionEvent.ACTION_UP -> {
                 if (!isPressed) return false
+                val index = event.actionIndex
+                rememberRelease(event.getX(index), event.getY(index))
                 commitPress(event.eventTime)
                 performClick()
                 return true
@@ -630,8 +661,13 @@ class FlickKeyboardView @JvmOverloads constructor(
         pressedRow = hit.first
         pressedCol = hit.second
         pressedDirection = FlickDirection.CENTER
+        flickLocked = false
         downX = x
         downY = y
+        lastUpX = x
+        lastUpY = y
+        lastDx = 0f
+        lastDy = 0f
         downTime = eventTime
         activePointerId = pointerId
         isPressed = true
@@ -652,6 +688,8 @@ class FlickKeyboardView @JvmOverloads constructor(
         val rowIndex = pressedRow
         val columnIndex = pressedCol
         val direction = pressedDirection
+        // clearPressed がリセットする前に控える（代替候補を作るかの判定に使う）
+        val lockedAtCommit = flickLocked
         val longPress = eventTime - downTime > LONG_PRESS_MS && direction == FlickDirection.CENTER
         repeatHandler.removeCallbacks(repeatDelete)
         val consumed = repeatStarted || deleteSwiped
@@ -662,7 +700,7 @@ class FlickKeyboardView @JvmOverloads constructor(
         if (longPress) {
             emitLongPress(rowIndex, columnIndex)
         } else {
-            emit(rowIndex, columnIndex, direction)
+            emit(rowIndex, columnIndex, direction, lockedAtCommit)
         }
     }
 
@@ -684,6 +722,7 @@ class FlickKeyboardView @JvmOverloads constructor(
         val key = layout.rows.getOrNull(pressedRow)?.keys?.getOrNull(pressedCol)
         val dx = event.getX(index) - downX
         val dy = event.getY(index) - downY
+        rememberRelease(event.getX(index), event.getY(index))
 
         // ⌫ の左スワイプ: 未確定をまとめて捨てる（英字ページの単語削除と同じ操作）。
         if (!deleteSwiped && key is FunctionKey && key.supportsSwipeDelete &&
@@ -702,13 +741,46 @@ class FlickKeyboardView @JvmOverloads constructor(
         // フリック出力・フリック動作を持たないキー（数字キー・通常の機能キー等）では
         // 指が少し動いてもフリック判定に吸われないよう常に CENTER を維持する（#17）
         if (!hasFlick(key)) return true
+
+        // 方向が確定した後は、離すまで方向もキーも動かさない。
+        if (flickLocked) return true
+
         val direction = directionFor(dx, dy)
+        if (direction == FlickDirection.CENTER) {
+            // まだ方向が決まっていない＝タップのつもり。離す位置のキーへ寄せる。
+            slideToTouchedKey(event.getX(index), event.getY(index))
+            return true
+        }
         if (direction != pressedDirection) {
             pressedDirection = direction
             haptic(HapticFeedbackConstants.KEYBOARD_TAP)
             invalidate()
         }
+        // 大きく動いたら方向を確定する。片手の親指は弧を描くので、離す直前の 1
+        // サンプルが別方向・斜めに落ちても、狙って出した方向の文字を残す。
+        // 浅い移動はタップのつもりの揺れかもしれないので、確定させずに引き直す。
+        if (hypot(dx, dy) >= flickThresholdPx * FLICK_COMMIT_RATIO) flickLocked = true
         return true
+    }
+
+    /**
+     * 押下中に指が別のキーへ移っていたら、押下対象をそのキーへ移す（スライド修正）。
+     *
+     * 方向が確定していないとき（＝タップのつもりの移動）だけ働く。かな 12 キーは
+     * 1 キーが約 76dp と広く、フリック閾値（既定 18dp）を超える移動はまず起きない
+     * ため、効くのは「着地が少しずれたあと親指が転がった」場合に限られる。
+     *
+     * 機能キー（`⌫` など）へは移らない。押下キーに紐づく長押し・スワイプを
+     * 巻き込むと、隣をなでただけで削除が走るため。
+     */
+    private fun slideToTouchedKey(x: Float, y: Float) {
+        val hit = hitTest(x, y) ?: return
+        if (hit.first == pressedRow && hit.second == pressedCol) return
+        if (layout.rows.getOrNull(hit.first)?.keys?.getOrNull(hit.second) !is FlickKey) return
+        pressedRow = hit.first
+        pressedCol = hit.second
+        haptic(HapticFeedbackConstants.KEYBOARD_TAP)
+        invalidate()
     }
 
     override fun performClick(): Boolean {
@@ -801,11 +873,20 @@ class FlickKeyboardView @JvmOverloads constructor(
         return true
     }
 
+    /** リリース座標と押下開始点からの移動量を控える（境界際の代替候補の計算用）。 */
+    private fun rememberRelease(x: Float, y: Float) {
+        lastUpX = x
+        lastUpY = y
+        lastDx = x - downX
+        lastDy = y - downY
+    }
+
     private fun clearPressed() {
         if (pressedRow < 0 && pressedCol < 0) return
         pressedRow = -1
         pressedCol = -1
         pressedDirection = FlickDirection.CENTER
+        flickLocked = false
         activePointerId = MotionEvent.INVALID_POINTER_ID
         isPressed = false
         invalidate()
@@ -846,7 +927,8 @@ class FlickKeyboardView @JvmOverloads constructor(
         if (action != null) {
             dispatch(action)
         } else {
-            emit(rowIndex, columnIndex, FlickDirection.CENTER)
+            // 長押しは意図が明確なので代替候補は付けない
+            emit(rowIndex, columnIndex, FlickDirection.CENTER, allowAmbiguity = false)
         }
     }
 
@@ -879,7 +961,13 @@ class FlickKeyboardView @JvmOverloads constructor(
         }
     }
 
-    private fun emit(rowIndex: Int, columnIndex: Int, direction: FlickDirection) {
+    private fun emit(
+        rowIndex: Int,
+        columnIndex: Int,
+        direction: FlickDirection,
+        flickLockedAtCommit: Boolean = false,
+        allowAmbiguity: Boolean = true,
+    ) {
         val key = layout.rows.getOrNull(rowIndex)?.keys?.getOrNull(columnIndex) ?: return
         // ダブルタップで別動作になるキー（小゛ → 半濁点、、。 → 。など）
         val hasDoubleTap = (key is FunctionKey && key.doubleTapAction != null) ||
@@ -904,7 +992,19 @@ class FlickKeyboardView @JvmOverloads constructor(
             }
         }
         when (key) {
-            is FlickKey -> key.output(direction)?.let { listener?.onText(it) }
+            is FlickKey -> {
+                val text = key.output(direction) ?: return
+                val alts = if (allowAmbiguity && !isClearStraightFlick(flickLockedAtCommit)) {
+                    ambiguityAlts(key, rowIndex, columnIndex, direction, text)
+                } else {
+                    emptyList()
+                }
+                if (alts.isEmpty()) {
+                    listener?.onText(text)
+                } else {
+                    listener?.onTextAmbiguous(text, alts)
+                }
+            }
             is FunctionKey -> dispatch(
                 if (direction == FlickDirection.CENTER) {
                     key.action
@@ -914,6 +1014,81 @@ class FlickKeyboardView @JvmOverloads constructor(
             )
             is SpacerKey -> Unit
         }
+    }
+
+    /**
+     * 方向が確定済みで、大きく真っ直ぐフリックしたか。
+     *
+     * このときは意図が明確なので代替候補を作らない（誤った方向へ倒すより
+     * 狙った方向の文字をそのまま残す）。「真っ直ぐ」は大きい軸が小さい軸の
+     * [STRAIGHT_FLICK_AXIS_RATIO] 倍以上と定義する。
+     */
+    private fun isClearStraightFlick(flickLockedAtCommit: Boolean): Boolean {
+        if (!flickLockedAtCommit) return false
+        val dist = hypot(lastDx, lastDy)
+        if (dist < flickThresholdPx * FLICK_COMMIT_RATIO) return false
+        val ax = abs(lastDx)
+        val ay = abs(lastDy)
+        return max(ax, ay) >= min(ax, ay) * STRAIGHT_FLICK_AXIS_RATIO
+    }
+
+    /**
+     * タッチ境界・フリック閾値際の代替文字候補を組み立てる。
+     *
+     * - フリック方向の曖昧さ（[flickDirectionAmbiguity]）: 閾値際・斜め際の副方向の文字
+     * - キー境界の曖昧さ（[KeyHitTester.boundaryAlternatives]）: 中央タップのときだけ、
+     *   離した位置の近くにある隣接キーの center 文字
+     *
+     * primary と同じ文字・空文字は除き、文字ごとの最小ペナルティで重複を畳み、
+     * ペナルティ昇順で最大 [MAX_AMBIGUITY_ALTS] 件に絞る。
+     */
+    private fun ambiguityAlts(
+        key: FlickKey,
+        rowIndex: Int,
+        columnIndex: Int,
+        direction: FlickDirection,
+        primary: String,
+    ): List<SoftKeyAlt> {
+        val byText = LinkedHashMap<String, Int>()
+
+        fun add(text: String?, penalty: Int) {
+            if (text.isNullOrEmpty() || text == primary) return
+            val prev = byText[text]
+            if (prev == null || penalty < prev) byText[text] = penalty
+        }
+
+        // フリック方向の曖昧さ（閾値際・斜め角度際の副方向）
+        val ambiguity = flickDirectionAmbiguity(lastDx, lastDy, flickThresholdPx)
+        for ((altDirection, penalty) in ambiguity.alts) {
+            add(key.output(altDirection), penalty)
+        }
+
+        // キー境界の曖昧さ（中央タップのときだけ隣接キーの center を候補にする）
+        if (direction == FlickDirection.CENTER) {
+            val rect = keyRects.getOrNull(rowIndex)?.getOrNull(columnIndex)
+            if (rect != null) {
+                val marginPx = min(rect.width(), rect.height()) * BOUNDARY_MARGIN_RATIO
+                val nearby = KeyHitTester.boundaryAlternatives(
+                    x = lastUpX,
+                    y = lastUpY,
+                    primaryRow = rowIndex,
+                    primaryCol = columnIndex,
+                    layout = layout,
+                    keyRects = keyRects,
+                    marginPx = marginPx,
+                )
+                for ((pos, penalty) in nearby) {
+                    val altKey = layout.rows.getOrNull(pos.first)?.keys?.getOrNull(pos.second)
+                        as? FlickKey
+                    add(altKey?.center, penalty)
+                }
+            }
+        }
+
+        return byText.entries
+            .sortedBy { it.value }
+            .take(MAX_AMBIGUITY_ALTS)
+            .map { SoftKeyAlt(it.key, it.value) }
     }
 
     // ------------------------------------------------------------------
@@ -966,8 +1141,25 @@ class FlickKeyboardView @JvmOverloads constructor(
         /** キー間の隙間・外周でスナップを許す最大距離（dp）。 */
         const val HIT_SNAP_MAX_DP = 24f
 
+        /**
+         * フリック方向を確定させる距離（フリック閾値の何倍か）。
+         *
+         * 閾値ちょうどではタップのつもりの揺れと区別できないので、1.5 倍まで
+         * 動いたら「狙ったフリック」とみなして以後の移動で方向を変えない。
+         */
+        const val FLICK_COMMIT_RATIO = 1.5f
+
         /** `⌫` 左スワイプで一括削除を開始する距離（dp）。 */
         const val DELETE_SWIPE_START_DP = 28f
+
+        /** 境界タップの代替候補を調べる余白（キー矩形の短い辺の何倍か）。 */
+        const val BOUNDARY_MARGIN_RATIO = 0.22f
+
+        /** 代替文字候補の最大件数。 */
+        const val MAX_AMBIGUITY_ALTS = 2
+
+        /** 「真っ直ぐなフリック」とみなす軸比（大きい軸 / 小さい軸）。 */
+        const val STRAIGHT_FLICK_AXIS_RATIO = 2f
 
         /** フリックヒントの設定値。 */
         const val HINT_SMALL = 1

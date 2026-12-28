@@ -83,6 +83,7 @@ pub fn normalize_tail_segments(
             candidates,
             ambiguous: engine.ambiguous,
             ambiguity_score: engine.ambiguity_score,
+            matched_reading: engine.matched_reading.clone(),
         });
         cursor = engine.end;
     }
@@ -101,6 +102,7 @@ pub fn normalize_tail_segments(
             },
             ambiguous: false,
             ambiguity_score: f32::NEG_INFINITY,
+            matched_reading: None,
         });
     }
 
@@ -157,6 +159,7 @@ mod tests {
             candidates,
             ambiguous,
             ambiguity_score: if ambiguous { 1.0 } else { f32::NEG_INFINITY },
+            matched_reading: None,
         }
     }
 

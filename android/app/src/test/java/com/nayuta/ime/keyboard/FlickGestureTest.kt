@@ -23,9 +23,18 @@ class FlickGestureTest {
     }
 
     @Test
-    fun `dominant axis wins on diagonal`() {
-        assertEquals(FlickDirection.DOWN, flickDirectionFor(20f, 21f, threshold))
-        assertEquals(FlickDirection.LEFT, flickDirectionFor(-22f, 20f, threshold))
+    fun `軸が拮抗する斜めはタップ扱いにする`() {
+        // 片手の親指は弧を描いて流れる。45 度付近は「狙った方向」ではなく
+        // 「狙いが定まっていない」とみなして中央の文字に倒す。
+        assertEquals(FlickDirection.CENTER, flickDirectionFor(20f, 21f, threshold))
+        assertEquals(FlickDirection.CENTER, flickDirectionFor(-22f, 20f, threshold))
+        assertEquals(FlickDirection.CENTER, flickDirectionFor(30f, -30f, threshold))
+    }
+
+    @Test
+    fun `軸が離れていれば斜めでも方向が決まる`() {
+        assertEquals(FlickDirection.DOWN, flickDirectionFor(20f, 30f, threshold))
+        assertEquals(FlickDirection.LEFT, flickDirectionFor(-30f, 20f, threshold))
     }
 
     @Test

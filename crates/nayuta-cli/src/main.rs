@@ -232,9 +232,9 @@ enum ConfigAction {
     Set {
         /// Key (`live_conversion`, `live_conversion_ms`, `shift_latin`, `auto_english`,
         /// `auto_return_to_japanese`, `online_learning`, `auto_user_dict`,
-        /// `english_conversion`, `surface_refiner`, `ambiguous_focus`,
-        /// `live_ambiguous_candidates`, `auto_update_check`, `include_prereleases`,
-        /// `intra_threads`).
+        /// `touch_typo_correction`, `english_conversion`, `surface_refiner`,
+        /// `ambiguous_focus`, `live_ambiguous_candidates`, `auto_update_check`,
+        /// `include_prereleases`, `intra_threads`).
         key: String,
         /// New value.
         value: String,
@@ -716,6 +716,7 @@ fn cmd_config(action: ConfigAction, socket: Option<PathBuf>) -> Result<(), Strin
                 println!("auto_return_to_japanese:   {}", cfg.auto_return_to_japanese);
                 println!("online_learning:           {}", cfg.online_learning);
                 println!("auto_user_dict:            {}", cfg.auto_user_dict);
+                println!("touch_typo_correction:     {}", cfg.touch_typo_correction);
                 println!("english_conversion:        {}", cfg.english_conversion);
                 println!("surface_refiner:           {}", cfg.surface_refiner);
                 println!("ambiguous_focus:           {}", cfg.ambiguous_focus);
@@ -746,6 +747,7 @@ fn cmd_config(action: ConfigAction, socket: Option<PathBuf>) -> Result<(), Strin
                 "auto_return_to_japanese" => cfg.auto_return_to_japanese = parse_bool(&value)?,
                 "online_learning" => cfg.online_learning = parse_bool(&value)?,
                 "auto_user_dict" => cfg.auto_user_dict = parse_bool(&value)?,
+                "touch_typo_correction" => cfg.touch_typo_correction = parse_bool(&value)?,
                 "english_conversion" => cfg.english_conversion = parse_bool(&value)?,
                 "surface_refiner" => cfg.surface_refiner = parse_bool(&value)?,
                 "ambiguous_focus" => cfg.ambiguous_focus = parse_bool(&value)?,

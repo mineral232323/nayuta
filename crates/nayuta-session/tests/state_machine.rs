@@ -3,9 +3,12 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use nayuta_engine::{Converter, EnglishWordList, Segment as EngineSegment};
+use nayuta_engine::{
+    Converter, DecodeHints, EnglishWordList, PinnedSpan, Segment as EngineSegment, SoftReadingAlt,
+};
 use nayuta_proto::{
-    EngineStatus, InputAction, InputMode, KeyCode, KeyEvent, Modifiers, PreeditStyle, UiUpdate,
+    EngineStatus, InputAction, InputMode, KeyCode, KeyEvent, Modifiers, PreeditStyle, SoftKeyAlt,
+    UiUpdate,
 };
 use nayuta_session::{AutoEnglishMode, RomajiState, Session, SessionState};
 
@@ -16,6 +19,8 @@ type Learned = (String, String, Vec<String>, usize);
 type LearnedWithRight = (String, String, String, Vec<String>, usize, bool);
 /// (character length, candidate surfaces, ambiguous, ambiguity_score) for a scripted segment.
 type ScoredSegmentSpec = (usize, Vec<String>, bool, f32);
+/// (character length, candidate surfaces, matched_reading) for a scripted segment.
+type MatchedSegmentSpec = (usize, Vec<String>, Option<String>);
 
 /// Converter whose segmentations and candidates are scripted per reading.
 #[derive(Debug, Default)]
@@ -37,6 +42,12 @@ struct MockConverter {
     left_contexts: Mutex<Vec<String>>,
     /// 前後文脈つきの学習呼び出し（`learn_with_right_context`）。
     learned_with_right: Mutex<Vec<LearnedWithRight>>,
+    /// `segments_with_hints` が受け取ったヒント（ピン留めスパン, ソフト代替読み）の記録。
+    received_hints: Mutex<Vec<(Vec<PinnedSpan>, Vec<SoftReadingAlt>)>>,
+    /// ピン留めありの `segments_with_hints` だけに返すセグメント列（reading → spec）。
+    pinned_segmentations: HashMap<String, Vec<ScoredSegmentSpec>>,
+    /// ソフト代替読みありの `segments_with_hints` だけに返すセグメント列（reading → spec）。
+    soft_alt_segmentations: HashMap<String, Vec<MatchedSegmentSpec>>,
 }
 
 impl MockConverter {
@@ -73,6 +84,46 @@ impl MockConverter {
 
     fn learned_with_right(&self) -> Vec<LearnedWithRight> {
         self.learned_with_right.lock().unwrap().clone()
+    }
+
+    fn received_hints(&self) -> Vec<(Vec<PinnedSpan>, Vec<SoftReadingAlt>)> {
+        self.received_hints.lock().unwrap().clone()
+    }
+
+    fn build_scored(spec: &[ScoredSegmentSpec], chars_len: usize) -> Vec<EngineSegment> {
+        let mut start = 0;
+        let mut out = Vec::new();
+        for (len, candidates, ambiguous, score) in spec {
+            let end = (start + len).min(chars_len);
+            out.push(EngineSegment {
+                start,
+                end,
+                candidates: candidates.clone(),
+                ambiguous: *ambiguous,
+                ambiguity_score: *score,
+                matched_reading: None,
+            });
+            start = end;
+        }
+        out
+    }
+
+    fn build_matched(spec: &[MatchedSegmentSpec], chars_len: usize) -> Vec<EngineSegment> {
+        let mut start = 0;
+        let mut out = Vec::new();
+        for (len, candidates, matched_reading) in spec {
+            let end = (start + len).min(chars_len);
+            out.push(EngineSegment {
+                start,
+                end,
+                candidates: candidates.clone(),
+                ambiguous: false,
+                ambiguity_score: f32::NEG_INFINITY,
+                matched_reading: matched_reading.clone(),
+            });
+            start = end;
+        }
+        out
     }
 }
 
@@ -111,43 +162,57 @@ impl Converter for MockConverter {
             .unwrap_or_else(|| vec![reading.to_string()])
     }
 
-    fn segments(&self, reading: &str, _context: &str) -> Vec<EngineSegment> {
-        let chars: Vec<char> = reading.chars().collect();
-        if let Some(spec) = self.scored_segmentations.get(reading) {
-            let mut start = 0;
-            let mut out = Vec::new();
-            for (len, candidates, ambiguous, score) in spec {
-                let end = (start + len).min(chars.len());
-                out.push(EngineSegment {
-                    start,
-                    end,
-                    candidates: candidates.clone(),
-                    ambiguous: *ambiguous,
-                    ambiguity_score: *score,
-                });
-                start = end;
+    fn segments_with_hints(
+        &self,
+        reading: &str,
+        context: &str,
+        right_context: &str,
+        hints: &DecodeHints<'_>,
+    ) -> Vec<EngineSegment> {
+        self.received_hints
+            .lock()
+            .unwrap()
+            .push((hints.pinned_spans.to_vec(), hints.soft_alts.to_vec()));
+        let chars_len = reading.chars().count();
+        if !hints.pinned_spans.is_empty() {
+            if let Some(spec) = self.pinned_segmentations.get(reading) {
+                return Self::build_scored(spec, chars_len);
             }
-            return out;
+        }
+        if !hints.soft_alts.is_empty() {
+            if let Some(spec) = self.soft_alt_segmentations.get(reading) {
+                return Self::build_matched(spec, chars_len);
+            }
+        }
+        self.segments_with_right_context(reading, context, right_context)
+    }
+
+    fn segments(&self, reading: &str, _context: &str) -> Vec<EngineSegment> {
+        let chars_len = reading.chars().count();
+        if let Some(spec) = self.scored_segmentations.get(reading) {
+            return Self::build_scored(spec, chars_len);
         }
         let Some(spec) = self.segmentations.get(reading) else {
             return vec![EngineSegment {
                 start: 0,
-                end: chars.len(),
+                end: chars_len,
                 candidates: self.candidates_for(reading),
                 ambiguous: false,
                 ambiguity_score: f32::NEG_INFINITY,
+                matched_reading: None,
             }];
         };
         let mut start = 0;
         let mut out = Vec::new();
         for (len, candidates, ambiguous) in spec {
-            let end = (start + len).min(chars.len());
+            let end = (start + len).min(chars_len);
             out.push(EngineSegment {
                 start,
                 end,
                 candidates: candidates.clone(),
                 ambiguous: *ambiguous,
                 ambiguity_score: if *ambiguous { 1.0 } else { f32::NEG_INFINITY },
+                matched_reading: None,
             });
             start = end;
         }
@@ -2452,4 +2517,444 @@ fn direct_selection_on_multi_segment_sentence_does_not_learn_whole_sentence() {
     assert_eq!(learned.len(), 3);
     assert_eq!((learned[1].0.as_str(), learned[1].1.as_str(), learned[1].2.as_str(), learned[1].4, learned[1].5), ("", "は", "きょう", 0, false));
     assert_eq!((learned[2].0.as_str(), learned[2].1.as_str(), learned[2].2.as_str(), learned[2].4, learned[2].5), ("今日", "", "は", 0, false));
+}
+
+// ---------------------------------------------------------------------------
+// タッチ曖昧打鍵（ソフト代替読み）とアンカー付き双方向再変換
+// ---------------------------------------------------------------------------
+
+/// 「へんかんせいど」を [返還|制度] と分割し、ピン留め再変換では
+/// 操作した側の表記に合わせてもう片方が連動するモックを作る。
+fn cascade_converter(tail_surface: &str, head_surface: &str) -> MockConverter {
+    let mut converter = MockConverter::with_segments(
+        "へんかんせいど",
+        vec![
+            (4, vec!["返還".to_string(), "変換".to_string()], false),
+            (3, vec!["制度".to_string(), "精度".to_string()], false),
+        ],
+    );
+    converter.pinned_segmentations.insert(
+        "へんかんせいど".to_string(),
+        vec![
+            (4, vec![head_surface.to_string()], false, f32::NEG_INFINITY),
+            (3, vec![tail_surface.to_string()], false, f32::NEG_INFINITY),
+        ],
+    );
+    converter
+}
+
+#[test]
+fn forward_fix_cascades_to_the_following_segment() {
+    let converter = cascade_converter("精度", "変換");
+    let mut session = crate::session();
+    type_text(&mut session, "henkanseido", &converter, READY);
+    send(&mut session, KeyEvent::plain(KeyCode::Space), &converter, READY);
+    assert_eq!(session.state(), SessionState::SegmentConverting);
+
+    // 先頭文節を Space で「変換」へ巡回する（cycle_candidate）。
+    let update = send(&mut session, KeyEvent::plain(KeyCode::Space), &converter, READY);
+    // ピン留めした先頭文節の候補列・選択インデックスは維持されたまま、
+    // 未操作の後ろの文節だけが「精度」へ更新される。
+    assert_eq!(
+        session.segments()[0].candidates,
+        vec!["返還".to_string(), "変換".to_string()]
+    );
+    assert_eq!(session.selected_candidate(0), 1);
+    assert!(session.touched_flags()[0]);
+    assert!(!session.touched_flags()[1]);
+    assert_eq!(session.segments()[1].surface(0), "精度");
+    assert_eq!(span_texts(&update), vec!["変換", "精度"]);
+    // フォーカスと候補ウィンドウも先頭文節のまま維持される。
+    assert_eq!(session.focused_segment(), 0);
+    let candidates = update.candidates.expect("candidate window");
+    assert_eq!(
+        candidates.items.iter().map(|i| i.surface.as_str()).collect::<Vec<_>>(),
+        vec!["返還", "変換"]
+    );
+    assert_eq!(candidates.cursor, 1);
+}
+
+#[test]
+fn backward_fix_cascades_forward_and_stays_converting() {
+    let converter = cascade_converter("精度", "変換");
+    let mut session = crate::session();
+    type_text(&mut session, "henkanseido", &converter, READY);
+    send(&mut session, KeyEvent::plain(KeyCode::Space), &converter, READY);
+    send_action(&mut session, InputAction::FocusSegment(1), &converter);
+
+    // 末尾文節を候補バーのタップで「精度」へ直す（replace_segment_candidate）。
+    let update = send_action(&mut session, InputAction::ReplaceSegmentCandidate(1), &converter);
+    // 前方が「変換」へ連動して変わったので、確定せず SegmentConverting に留まる。
+    assert_eq!(session.state(), SessionState::SegmentConverting);
+    assert!(update.commit_text.is_none());
+    assert_eq!(span_texts(&update), vec!["変換", "精度"]);
+    assert_eq!(session.segments()[0].surface(0), "変換");
+    assert_eq!(session.selected_candidate(1), 1);
+    assert!(session.touched_flags()[1]);
+    // ✓ / Enter で確定できる。
+    let committed = send(&mut session, KeyEvent::plain(KeyCode::Enter), &converter, READY);
+    assert_eq!(committed.commit_text.as_deref(), Some("変換精度"));
+    assert_eq!(session.state(), SessionState::Idle);
+
+    // 数字キーの選択（pick_candidate_index）でも末尾確定分岐は連動時は留まる。
+    let mut session2 = crate::session();
+    type_text(&mut session2, "henkanseido", &converter, READY);
+    send(&mut session2, KeyEvent::plain(KeyCode::Space), &converter, READY);
+    send_action(&mut session2, InputAction::FocusSegment(1), &converter);
+    let update2 = send(&mut session2, KeyEvent::ch('2'), &converter, READY);
+    assert_eq!(session2.state(), SessionState::SegmentConverting);
+    assert!(update2.commit_text.is_none());
+    assert_eq!(span_texts(&update2), vec!["変換", "精度"]);
+}
+
+#[test]
+fn tapping_the_last_segment_commits_when_nothing_else_changed() {
+    // ピン留め再変換しても先頭が「返還」のまま（連動変化なし）。
+    let converter = cascade_converter("精度", "返還");
+    let mut session = crate::session();
+    type_text(&mut session, "henkanseido", &converter, READY);
+    send(&mut session, KeyEvent::plain(KeyCode::Space), &converter, READY);
+    send_action(&mut session, InputAction::FocusSegment(1), &converter);
+    let update = send_action(&mut session, InputAction::ReplaceSegmentCandidate(1), &converter);
+    // 他文節に変化が無いので従来どおり即確定する。
+    assert_eq!(update.commit_text.as_deref(), Some("返還精度"));
+    assert_eq!(session.state(), SessionState::Idle);
+}
+
+#[test]
+fn ambiguous_actions_feed_soft_alts_to_the_conversion_hints() {
+    let converter = MockConverter::with_segments("け", vec![(1, vec!["け".to_string()], false)]);
+
+    // InsertKanaAmbiguous: 主文字「け」の区間に代替「こ」がソフト代替読みとして記録される。
+    let mut session = crate::session();
+    send_action(
+        &mut session,
+        InputAction::InsertKanaAmbiguous {
+            primary: "け".to_string(),
+            alts: vec![SoftKeyAlt {
+                text: "こ".to_string(),
+                penalty: 900,
+            }],
+        },
+        &converter,
+    );
+    assert_eq!(session.reading(), "け");
+    assert_eq!(
+        session.soft_alts(),
+        &[SoftReadingAlt {
+            start: 0,
+            end: 1,
+            alt: "こ".to_string(),
+            penalty: 900,
+        }]
+    );
+    // 変換時は soft_alts がヒントとして変換器へ渡る。
+    send_action(&mut session, InputAction::Convert, &converter);
+    let (_, soft_alts) = converter.received_hints().last().unwrap().clone();
+    assert_eq!(
+        soft_alts,
+        vec![SoftReadingAlt {
+            start: 0,
+            end: 1,
+            alt: "こ".to_string(),
+            penalty: 900,
+        }]
+    );
+
+    // KeyAmbiguous: ローマ字 "ke" の "e" に代替キー "o" → 代替ひらがな「こ」が記録される。
+    let mut session2 = crate::session();
+    send_action(
+        &mut session2,
+        InputAction::KeyAmbiguous {
+            key: KeyEvent::ch('k'),
+            alts: vec![],
+        },
+        &converter,
+    );
+    send_action(
+        &mut session2,
+        InputAction::KeyAmbiguous {
+            key: KeyEvent::ch('e'),
+            alts: vec![SoftKeyAlt {
+                text: "o".to_string(),
+                penalty: 900,
+            }],
+        },
+        &converter,
+    );
+    assert_eq!(session2.reading(), "け");
+    assert_eq!(
+        session2.soft_alts(),
+        &[SoftReadingAlt {
+            start: 0,
+            end: 1,
+            alt: "こ".to_string(),
+            penalty: 900,
+        }]
+    );
+
+    // touch_typo_correction = false では記録もヒント渡しもしない。
+    let mut session3 = crate::session();
+    session3.set_touch_typo_correction(false);
+    send_action(
+        &mut session3,
+        InputAction::InsertKanaAmbiguous {
+            primary: "け".to_string(),
+            alts: vec![SoftKeyAlt {
+                text: "こ".to_string(),
+                penalty: 900,
+            }],
+        },
+        &converter,
+    );
+    assert_eq!(session3.reading(), "け");
+    assert!(session3.soft_alts().is_empty());
+    send_action(&mut session3, InputAction::Convert, &converter);
+    let (_, soft_alts) = converter.received_hints().last().unwrap().clone();
+    assert!(soft_alts.is_empty());
+}
+
+#[test]
+fn kana_marks_transform_one_char_soft_alts() {
+    let converter = MockConverter::default();
+
+    // CycleKanaMark: け→げ に合わせて 1 文字 alt の こ→ご も変換される。
+    let mut session = crate::session();
+    send_action(
+        &mut session,
+        InputAction::InsertKanaAmbiguous {
+            primary: "け".to_string(),
+            alts: vec![SoftKeyAlt {
+                text: "こ".to_string(),
+                penalty: 900,
+            }],
+        },
+        &converter,
+    );
+    send_action(&mut session, InputAction::CycleKanaMark, &converter);
+    assert_eq!(session.reading(), "げ");
+    assert_eq!(
+        session.soft_alts(),
+        &[SoftReadingAlt {
+            start: 0,
+            end: 1,
+            alt: "ご".to_string(),
+            penalty: 900,
+        }]
+    );
+
+    // ApplySmall: あ→ぁ に合わせて代替 い→ぃ も変換される。
+    let mut session2 = crate::session();
+    send_action(
+        &mut session2,
+        InputAction::InsertKanaAmbiguous {
+            primary: "あ".to_string(),
+            alts: vec![SoftKeyAlt {
+                text: "い".to_string(),
+                penalty: 900,
+            }],
+        },
+        &converter,
+    );
+    send_action(&mut session2, InputAction::ApplySmall, &converter);
+    assert_eq!(session2.reading(), "ぁ");
+    assert_eq!(
+        session2.soft_alts(),
+        &[SoftReadingAlt {
+            start: 0,
+            end: 1,
+            alt: "ぃ".to_string(),
+            penalty: 900,
+        }]
+    );
+
+    // 単独の「゛」挿入（InsertKana）: け→げ と同時に既存 alt こ→ご へ変換される。
+    let mut session3 = crate::session();
+    send_action(
+        &mut session3,
+        InputAction::InsertKanaAmbiguous {
+            primary: "け".to_string(),
+            alts: vec![SoftKeyAlt {
+                text: "こ".to_string(),
+                penalty: 900,
+            }],
+        },
+        &converter,
+    );
+    send_action(&mut session3, InputAction::InsertKana("゛".to_string()), &converter);
+    assert_eq!(session3.reading(), "げ");
+    assert_eq!(
+        session3.soft_alts(),
+        &[SoftReadingAlt {
+            start: 0,
+            end: 1,
+            alt: "ご".to_string(),
+            penalty: 900,
+        }]
+    );
+
+    // 曖昧な「゛」挿入: 代替「゜」は直前の元の文字への半濁点変換（は→ぱ）として記録される。
+    let mut session4 = crate::session();
+    send_action(
+        &mut session4,
+        InputAction::InsertKanaAmbiguous {
+            primary: "は".to_string(),
+            alts: vec![SoftKeyAlt {
+                text: "ひ".to_string(),
+                penalty: 900,
+            }],
+        },
+        &converter,
+    );
+    send_action(
+        &mut session4,
+        InputAction::InsertKanaAmbiguous {
+            primary: "゛".to_string(),
+            alts: vec![SoftKeyAlt {
+                text: "゜".to_string(),
+                penalty: 500,
+            }],
+        },
+        &converter,
+    );
+    assert_eq!(session4.reading(), "ば");
+    assert_eq!(
+        session4.soft_alts(),
+        &[
+            SoftReadingAlt {
+                start: 0,
+                end: 1,
+                alt: "び".to_string(),
+                penalty: 900,
+            },
+            SoftReadingAlt {
+                start: 0,
+                end: 1,
+                alt: "ぱ".to_string(),
+                penalty: 500,
+            },
+        ]
+    );
+}
+
+#[test]
+fn soft_alts_follow_mid_insert_and_backspace() {
+    let converter = MockConverter::default();
+    let mut session = crate::session();
+    send_action(
+        &mut session,
+        InputAction::InsertKanaAmbiguous {
+            primary: "け".to_string(),
+            alts: vec![SoftKeyAlt {
+                text: "こ".to_string(),
+                penalty: 900,
+            }],
+        },
+        &converter,
+    );
+    // 先頭へ「あ」を挿入: 既存 alt は 1 文字分右へシフトする。
+    send_action(&mut session, InputAction::MoveComposingCursor(-1), &converter);
+    send_action(
+        &mut session,
+        InputAction::InsertKana("あ".to_string()),
+        &converter,
+    );
+    assert_eq!(session.reading(), "あけ");
+    assert_eq!(
+        session.soft_alts(),
+        &[SoftReadingAlt {
+            start: 1,
+            end: 2,
+            alt: "こ".to_string(),
+            penalty: 900,
+        }]
+    );
+    // Backspace で「あ」を削除: alt は左へシフトして戻る。
+    send_action(&mut session, InputAction::Backspace, &converter);
+    assert_eq!(session.reading(), "け");
+    assert_eq!(
+        session.soft_alts(),
+        &[SoftReadingAlt {
+            start: 0,
+            end: 1,
+            alt: "こ".to_string(),
+            penalty: 900,
+        }]
+    );
+    // alt の区間そのものを Backspace で削除すると alt も消える。
+    send_action(&mut session, InputAction::MoveComposingCursor(1), &converter);
+    send_action(&mut session, InputAction::Backspace, &converter);
+    assert_eq!(session.reading(), "");
+    assert!(session.soft_alts().is_empty());
+
+    // 2 文字にまたがる alt（ローマ字 "kya" の "a"→"u"）へ途中挿入すると、
+    // 挿入位置を跨ぐ alt は削除される。
+    let mut session2 = crate::session();
+    send(&mut session2, KeyEvent::ch('k'), &converter, READY);
+    send(&mut session2, KeyEvent::ch('y'), &converter, READY);
+    send_action(
+        &mut session2,
+        InputAction::KeyAmbiguous {
+            key: KeyEvent::ch('a'),
+            alts: vec![SoftKeyAlt {
+                text: "u".to_string(),
+                penalty: 900,
+            }],
+        },
+        &converter,
+    );
+    assert_eq!(session2.reading(), "きゃ");
+    assert_eq!(
+        session2.soft_alts(),
+        &[SoftReadingAlt {
+            start: 0,
+            end: 2,
+            alt: "きゅ".to_string(),
+            penalty: 900,
+        }]
+    );
+    send_action(&mut session2, InputAction::MoveComposingCursor(-1), &converter);
+    send_action(
+        &mut session2,
+        InputAction::InsertKana("あ".to_string()),
+        &converter,
+    );
+    assert_eq!(session2.reading(), "きあゃ");
+    assert!(session2.soft_alts().is_empty());
+}
+
+#[test]
+fn commit_learns_with_matched_reading_instead_of_the_typo() {
+    let mut converter = MockConverter::default();
+    // タイポ読み「せいと」に対し、ソフト代替読み「せいど」で「精度」が採用されたものとする。
+    converter.soft_alt_segmentations.insert(
+        "せいと".to_string(),
+        vec![(3, vec!["精度".to_string()], Some("せいど".to_string()))],
+    );
+    let mut session = crate::session();
+    send_action(&mut session, InputAction::InsertKana("せ".to_string()), &converter);
+    send_action(&mut session, InputAction::InsertKana("い".to_string()), &converter);
+    send_action(
+        &mut session,
+        InputAction::InsertKanaAmbiguous {
+            primary: "と".to_string(),
+            alts: vec![SoftKeyAlt {
+                text: "ど".to_string(),
+                penalty: 900,
+            }],
+        },
+        &converter,
+    );
+    assert_eq!(session.reading(), "せいと");
+    send_action(&mut session, InputAction::Convert, &converter);
+    assert_eq!(session.state(), SessionState::SegmentConverting);
+    assert_eq!(
+        session.segments()[0].matched_reading.as_deref(),
+        Some("せいど")
+    );
+    send_action(&mut session, InputAction::Commit, &converter);
+    // 学習にはタイポ「せいと」ではなく、採用された本来の読み「せいど」が渡る。
+    let learned = converter.learned_with_right();
+    assert_eq!(learned.len(), 1);
+    assert_eq!(learned[0].2, "せいど");
 }

@@ -120,6 +120,7 @@ class QwertyTouchEngineTest {
     /** [QwertyTouchHost] のフェイク。遅延コールバックは手動で時間を進めて実行する。 */
     private class FakeHost : QwertyTouchHost {
         val texts = mutableListOf<String>()
+        val ambiguousTexts = mutableListOf<Pair<String, List<SoftKeyAlt>>>()
         val popupTexts = mutableListOf<String>()
         val actions = mutableListOf<KeyAction>()
         val cursorSteps = mutableListOf<Int>()
@@ -138,6 +139,10 @@ class QwertyTouchEngineTest {
 
         override fun onEmitText(text: String) {
             texts += text
+        }
+
+        override fun onEmitTextAmbiguous(primary: String, alts: List<SoftKeyAlt>) {
+            ambiguousTexts += primary to alts
         }
 
         override fun onEmitPopupText(text: String) {
@@ -530,5 +535,60 @@ class QwertyTouchEngineTest {
         deleteHost.advance(QwertyTouchEngine.LONG_PRESS_MS * 3)
         assertEquals(0, deleteHost.actions.size)
         assertEquals(0, deleteHost.pendingTimers)
+    }
+
+    @Test
+    fun `キー境界際のタップは隣接キーの代替候補付きで通知される`() {
+        val host = FakeHost()
+        val engine = QwertyTouchEngine(host, density = 1f)
+        val layout = qwertyLayout()
+        val rects = rectsFor(layout)
+        val e = rects[0][2]
+        // e の右端から 5px 内側（境界際）。margin = min(94.8, 90) * 0.28 = 25.2px。
+        // 右隣の r までの距離 = 5 + 4(隙間) = 9px で範囲内。
+        val x = e.right - 5f
+        val y = e.centerY()
+
+        assertTrue(engine.onDown(0, x, y, 0L, layout, rects))
+        assertTrue(engine.onUp(0, x, y, 50L, layout, rects))
+
+        assertEquals(0, host.texts.size)
+        assertEquals(1, host.ambiguousTexts.size)
+        val (primary, alts) = host.ambiguousTexts[0]
+        assertEquals("e", primary)
+        assertEquals(listOf("r"), alts.map { it.text })
+        assertTrue("ペナルティは 700..1800 の範囲", alts[0].penalty in 700..1800)
+    }
+
+    @Test
+    fun `キー中央のタップは代替候補なしで通常どおり通知される`() {
+        val host = FakeHost()
+        val engine = QwertyTouchEngine(host, density = 1f)
+        val layout = qwertyLayout()
+        val rects = rectsFor(layout)
+        val (x, y) = centerOf("e", layout, rects)
+
+        assertTrue(engine.onDown(0, x, y, 0L, layout, rects))
+        assertTrue(engine.onUp(0, x, y, 50L, layout, rects))
+
+        assertEquals(listOf("e"), host.texts)
+        assertEquals(0, host.ambiguousTexts.size)
+    }
+
+    @Test
+    fun `ロールオーバー確定には代替候補を付けない`() {
+        val host = FakeHost()
+        val engine = QwertyTouchEngine(host, density = 1f)
+        val layout = qwertyLayout()
+        val rects = rectsFor(layout)
+        val e = rects[0][2]
+        val (tx, ty) = centerOf("t", layout, rects)
+        // 1 本目を e の境界際に置いたまま、2 本目（t）が着地しても
+        // 1 本目の確定（ロールオーバー）には座標が渡らないので通常通知になる
+        assertTrue(engine.onDown(0, e.right - 5f, e.centerY(), 0L, layout, rects))
+        assertTrue(engine.onPointerDown(1, tx, ty, 30L, layout, rects))
+
+        assertEquals(listOf("e"), host.texts)
+        assertEquals(0, host.ambiguousTexts.size)
     }
 }

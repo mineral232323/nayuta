@@ -30,6 +30,8 @@ import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.nayuta.ime.converter.dict.UserDictEntry
 import com.nayuta.ime.converter.dict.UserDictionary
 import com.nayuta.ime.converter.dict.UserPos
+import com.nayuta.ime.keyboard.KeyboardWindowStateStore
+import com.nayuta.ime.keyboard.OneHandSide
 import com.nayuta.ime.keyboard.TabletLayoutPolicy
 import com.nayuta.ime.onboarding.OnboardingActivity
 import com.nayuta.ime.onboarding.OnboardingLogic
@@ -795,6 +797,23 @@ class SettingsActivity : AppCompatActivity() {
         val category = SettingsNavigation.CATEGORY_KEYBOARD
         val englishCategory = SettingsNavigation.CATEGORY_ENGLISH
         addCategoryIntro(category)
+
+        contentColumn.addView(ui.sectionHeader("持ち方"))
+        addCard(
+            {
+                // 片手モードは端末の持ち方に依存する UI 配置なので、変換設定（Rust の
+                // config.toml）ではなく KeyboardWindowStateStore に保存する。
+                // IME 側はキーボードを出すたびに読み直す。
+                val store = KeyboardWindowStateStore(this)
+                ui.dropdown(
+                    title = "片手モード",
+                    items = SettingsNavigation.ONE_HAND_LABELS,
+                    selected = store.load().oneHandSide.ordinal,
+                    detail = "キーボードを片側へ寄せて幅を詰め、親指の届く範囲に収めます。" +
+                        "次にキーボードを出したときから反映されます。",
+                ) { index -> store.save(store.load().copy(oneHandSide = OneHandSide.of(index))) }
+            },
+        )
 
         contentColumn.addView(ui.sectionHeader("配列"))
         addCard(

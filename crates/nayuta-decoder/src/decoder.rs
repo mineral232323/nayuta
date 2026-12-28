@@ -481,6 +481,34 @@ pub struct DecodedEdgeInfo {
     pub unknown: bool,
     /// 採用表記。
     pub surface: String,
+    /// [`SoftReadingAlt`] から生成されたエッジが採用されたときの代替読み。
+    /// 通常のエッジは `None`。
+    pub matched_reading: Option<String>,
+}
+
+/// 再変換時に読み区間 `[start, end)`（文字添字）の表記を固定する制約。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedSpan {
+    pub start: usize,
+    pub end: usize,
+    pub surface: String,
+}
+
+/// 主読みの `[start, end)`（文字添字）を `alt` に差し替えた代替読み候補。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SoftReadingAlt {
+    pub start: usize,
+    pub end: usize,
+    pub alt: String,
+    /// 辞書コストへ加算するペナルティ（Mozc コスト単位、正の値）。
+    pub penalty: i32,
+}
+
+/// Stage 1 ラティス構築へ渡す追加ヒント（ピン留め制約・ソフト代替読み）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DecodeHints<'a> {
+    pub pinned_spans: &'a [PinnedSpan],
+    pub soft_alts: &'a [SoftReadingAlt],
 }
 
 /// Left context supplied by the caller: the words that precede `reading`.
@@ -752,6 +780,8 @@ struct LatticeEdge {
     /// Surface of a synthesized (`surface_id == -2`) edge, e.g. the katakana
     /// echo of a hiragana reading.
     synth_surface: Option<String>,
+    /// [`SoftReadingAlt`] から生成したエッジが持つ代替読み。通常のエッジは `None`。
+    matched_reading: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -2038,6 +2068,7 @@ impl NayutaEngine {
         base
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_lattice(
         &self,
         reading: &str,
@@ -2046,8 +2077,24 @@ impl NayutaEngine {
         boundaries: &[f32],
         katakana_probs: &[f32],
         overlay: Option<&DecodeOverlay>,
+        hints: &DecodeHints<'_>,
     ) -> (Vec<Vec<LatticeEdge>>, Vec<LatticeEdge>, Vec<Vec<u32>>) {
         let len = char_bytes.len() - 1;
+        // 有効なピンだけを取り出す。無効なピン（区間が空・読み長を超える・
+        // 表記が空）や、先に採用したピンと重複するピンは安全にスキップする。
+        let mut pins: Vec<(usize, usize, &str)> = Vec::new();
+        for pin in hints.pinned_spans {
+            if pin.start >= pin.end || pin.end > len || pin.surface.is_empty() {
+                continue;
+            }
+            if pins
+                .iter()
+                .any(|&(ps, pe, _)| pin.start < pe && ps < pin.end)
+            {
+                continue;
+            }
+            pins.push((pin.start, pin.end, pin.surface.as_str()));
+        }
         // 学習で足した語は `.nv2b` の最長読みより長いことがある。
         let overlay_max = overlay.map_or(0, |ov| ov.max_reading_chars);
         let max_len = if params.max_reading_len > 0 {
@@ -2093,6 +2140,7 @@ impl NayutaEngine {
                         unknown: false,
                         punct: false,
                         synth_surface: None,
+                        matched_reading: None,
                     };
                     let idx = arena.len() as u32;
                     arena.push(edge.clone());
@@ -2141,6 +2189,7 @@ impl NayutaEngine {
                                     unknown: false,
                                     punct: false,
                                     synth_surface: Some(word.surface.to_string()),
+                                    matched_reading: None,
                                 };
                                 let idx = arena.len() as u32;
                                 arena.push(edge.clone());
@@ -2148,6 +2197,46 @@ impl NayutaEngine {
                                 bucket_edge_ids[start].push(idx);
                             }
                         }
+                    }
+                }
+
+                // ソフト代替読み（`SoftReadingAlt`）: 主読みの 1 箇所だけを
+                // `alt` に差し替えた読みで辞書・オーバーレイを引き、ペナルティ
+                // 付きのエッジを同じスパンへ足す。置換は 1 エッジにつき 1 箇所
+                // まで（組み合わせ爆発を防ぐ）。ピンと交わるスパンでは展開しない。
+                if !hints.soft_alts.is_empty()
+                    && !pins.iter().any(|&(ps, pe, _)| start < pe && ps < end)
+                {
+                    for alt in hints.soft_alts {
+                        if alt.penalty < 0
+                            || alt.start < start
+                            || alt.end > end
+                            || alt.end <= alt.start
+                        {
+                            continue;
+                        }
+                        let alt_reading = format!(
+                            "{}{}{}",
+                            &reading[char_bytes[start]..char_bytes[alt.start]],
+                            alt.alt,
+                            &reading[char_bytes[alt.end]..char_bytes[end]]
+                        );
+                        if alt_reading == sub {
+                            continue;
+                        }
+                        self.push_soft_alt_edges(
+                            reading,
+                            char_bytes,
+                            start,
+                            end,
+                            &alt_reading,
+                            alt.penalty,
+                            params,
+                            overlay,
+                            &mut buckets,
+                            &mut arena,
+                            &mut bucket_edge_ids,
+                        );
                     }
                 }
             }
@@ -2169,6 +2258,7 @@ impl NayutaEngine {
                 unknown: true,
                 punct: is_punct,
                 synth_surface: None,
+                matched_reading: None,
             };
             let idx = arena.len() as u32;
             arena.push(oov.clone());
@@ -2203,7 +2293,250 @@ impl NayutaEngine {
                 );
             }
         }
+
+        if !pins.is_empty() {
+            // ピンを跨ぐ／部分重複するスパンのエッジは一切落とし（OOV・
+            // katakana_t13n・numeral_t13n・オーバーレイを含む）、ピンと完全一致
+            // するスパンでは表記が `surface` と一致するエッジだけを残す。
+            for bucket in buckets.iter_mut() {
+                bucket.retain(|edge| {
+                    if pins.iter().any(|&(ps, pe, _)| {
+                        edge.start < pe && ps < edge.end && !(edge.start == ps && edge.end == pe)
+                    }) {
+                        return false;
+                    }
+                    match pins
+                        .iter()
+                        .find(|&&(ps, pe, _)| ps == edge.start && pe == edge.end)
+                    {
+                        Some(&(_, _, psurf)) => {
+                            self.edge_surface(edge, reading, char_bytes) == psurf
+                        }
+                        None => true,
+                    }
+                });
+            }
+            // 一致するエッジが 1 本も無いピン（辞書外のカタカナ・数詞・英語・
+            // ひらがな等のピン留め）には合成エッジを 1 本立てる。
+            for &(ps, pe, psurf) in &pins {
+                if !buckets[ps].iter().any(|edge| edge.end == pe) {
+                    let edge = self.pinned_synth_edge(ps, pe, psurf, params);
+                    buckets[ps].push(edge);
+                }
+            }
+            // フィルタ後の buckets から arena と bucket_edge_ids を組み直す。
+            // arena の添字は bucket_edge_ids 経由でしか参照されないので、
+            // ここで付け直せば Pass 2 の再選択もフィルタ後の buckets だけを
+            // 参照し、ピンは自然に守られる。
+            arena.clear();
+            for start in 0..len {
+                bucket_edge_ids[start].clear();
+                for edge in std::mem::take(&mut buckets[start]) {
+                    let idx = arena.len() as u32;
+                    arena.push(edge.clone());
+                    buckets[start].push(edge);
+                    bucket_edge_ids[start].push(idx);
+                }
+            }
+        }
         (buckets, arena, bucket_edge_ids)
+    }
+
+    /// ピン留め区間 `(start, end)` に一致するエッジが 1 本も無かったときの
+    /// 合成エッジ（`SYNTH_SURFACE_ID`）。表層ハッシュに表記が載っていればその
+    /// エントリの意味 ID・品詞 ID・コストを引き継ぎ、無ければカタカナ名詞の
+    /// 品詞 ID と固定コスト 1000 のフォールバックにする。
+    fn pinned_synth_edge(
+        &self,
+        start: usize,
+        end: usize,
+        surface: &str,
+        params: &DecoderParams,
+    ) -> LatticeEdge {
+        let (left_id, right_id, sem_id, word_cost) =
+            match self.surface_hash().get(&self.index, surface) {
+                Some(entry_idx) => {
+                    let entry = self.index.entry(entry_idx);
+                    (
+                        entry.left_id,
+                        entry.right_id,
+                        entry.sem_id,
+                        entry.word_cost.max(1),
+                    )
+                }
+                None => (
+                    params.katakana_noun_id,
+                    params.katakana_noun_id,
+                    -1,
+                    1000,
+                ),
+            };
+        LatticeEdge {
+            start,
+            end,
+            surface_id: SYNTH_SURFACE_ID,
+            left_id,
+            right_id,
+            word_cost,
+            sem_id,
+            ortho_group: -1,
+            unknown: false,
+            // ピン留めされた句読点区間が punct_hard_boundary で潰れないよう、
+            // 句読点だけの表記は硬い境界のまま残す。
+            punct: params.punct_hard_boundary && surface.chars().all(is_punct_char),
+            synth_surface: Some(surface.to_string()),
+            matched_reading: None,
+        }
+    }
+
+    /// スパン `(start, end)` に、同じ `(end, 表記, left_id, right_id)` で
+    /// `cost` 以下のエッジが既にあるか（ソフト代替読みの重複追加防止）。
+    #[allow(clippy::too_many_arguments)]
+    fn span_has_cheaper_edge(
+        &self,
+        bucket: &[LatticeEdge],
+        end: usize,
+        surface: &str,
+        left_id: u16,
+        right_id: u16,
+        cost: i32,
+        reading: &str,
+        char_bytes: &[usize],
+    ) -> bool {
+        bucket.iter().any(|edge| {
+            edge.end == end
+                && edge.left_id == left_id
+                && edge.right_id == right_id
+                && edge.word_cost <= cost
+                && self.edge_surface(edge, reading, char_bytes) == surface
+        })
+    }
+
+    /// `alt_reading` の辞書エントリとオーバーレイ語を、ペナルティ付きの
+    /// ソフト代替読みエッジとしてスパン `(start, end)` へ追加する。
+    ///
+    /// 主読み側に同じ `(end, 表記, left_id, right_id)` がより安い（または同額の）
+    /// コストで既にあるときは重複して追加しない。追加するエッジは
+    /// `matched_reading = Some(alt_reading)` を持つ。
+    #[allow(clippy::too_many_arguments)]
+    fn push_soft_alt_edges(
+        &self,
+        reading: &str,
+        char_bytes: &[usize],
+        start: usize,
+        end: usize,
+        alt_reading: &str,
+        penalty: i32,
+        params: &DecoderParams,
+        overlay: Option<&DecodeOverlay>,
+        buckets: &mut [Vec<LatticeEdge>],
+        arena: &mut Vec<LatticeEdge>,
+        bucket_edge_ids: &mut [Vec<u32>],
+    ) {
+        let (entry_start, entry_end) = self.index.get_range(alt_reading);
+        for entry_idx in entry_start..entry_end {
+            let entry = self.index.entry(entry_idx as usize);
+            let surface = self.index.surface(entry.surface_id);
+            let mut base_cost = entry.word_cost;
+            if params.single_char_cost_floor > 0
+                && base_cost < params.single_char_cost_floor
+                && surface.chars().count() == 1
+            {
+                base_cost = params.single_char_cost_floor;
+            }
+            let word_cost = (base_cost + penalty).clamp(1, 16000);
+            if self.span_has_cheaper_edge(
+                &buckets[start],
+                end,
+                surface,
+                entry.left_id,
+                entry.right_id,
+                word_cost,
+                reading,
+                char_bytes,
+            ) {
+                continue;
+            }
+            let edge = LatticeEdge {
+                start,
+                end,
+                surface_id: entry.surface_id as i32,
+                left_id: entry.left_id,
+                right_id: entry.right_id,
+                word_cost,
+                sem_id: entry.sem_id,
+                ortho_group: self.index.ortho_group(entry_idx as usize),
+                unknown: false,
+                punct: false,
+                synth_surface: None,
+                matched_reading: Some(alt_reading.to_string()),
+            };
+            let idx = arena.len() as u32;
+            arena.push(edge.clone());
+            buckets[start].push(edge);
+            bucket_edge_ids[start].push(idx);
+        }
+        let Some(ov) = overlay else {
+            return;
+        };
+        let Some(words) = ov.by_reading.get(alt_reading) else {
+            return;
+        };
+        for word in words {
+            if word.dynamic {
+                let word_cost = (word.cost_or_delta + penalty).clamp(1, 16000);
+                if self.span_has_cheaper_edge(
+                    &buckets[start],
+                    end,
+                    &word.surface,
+                    word.pos_id,
+                    word.pos_id,
+                    word_cost,
+                    reading,
+                    char_bytes,
+                ) {
+                    continue;
+                }
+                let edge = LatticeEdge {
+                    start,
+                    end,
+                    surface_id: SYNTH_SURFACE_ID,
+                    left_id: word.pos_id,
+                    right_id: word.pos_id,
+                    word_cost,
+                    sem_id: word.virt_sem_id,
+                    ortho_group: -1,
+                    unknown: false,
+                    punct: false,
+                    synth_surface: Some(word.surface.to_string()),
+                    matched_reading: Some(alt_reading.to_string()),
+                };
+                let idx = arena.len() as u32;
+                arena.push(edge.clone());
+                buckets[start].push(edge);
+                bucket_edge_ids[start].push(idx);
+            } else {
+                // 既知語のコスト差分は、この代替読みから作った静的エッジへ
+                // 加算する（主読みのエッジには触れない）。
+                for k in 0..buckets[start].len() {
+                    let edge = &buckets[start][k];
+                    if edge.end != end
+                        || edge.surface_id < 0
+                        || edge.matched_reading.as_deref() != Some(alt_reading)
+                        || self.index.surface(edge.surface_id as u32) != &*word.surface
+                    {
+                        continue;
+                    }
+                    let arena_idx = bucket_edge_ids[start][k] as usize;
+                    for e in [&mut arena[arena_idx], &mut buckets[start][k]] {
+                        e.word_cost = (e.word_cost + word.cost_or_delta).clamp(1, 16000);
+                        if word.virt_sem_id >= 0 {
+                            e.sem_id = word.virt_sem_id;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Synthesize katakana T13N candidates for `start`.
@@ -2321,6 +2654,7 @@ impl NayutaEngine {
                 unknown: false,
                 punct: false,
                 synth_surface: Some(kata),
+                matched_reading: None,
             };
             let idx = arena.len() as u32;
             arena.push(edge.clone());
@@ -2407,6 +2741,7 @@ impl NayutaEngine {
             unknown: false,
             punct: false,
             synth_surface: Some(digits),
+            matched_reading: None,
         };
         let idx = arena.len() as u32;
         arena.push(edge.clone());
@@ -3621,6 +3956,7 @@ impl NayutaEngine {
             params,
             left,
             overlay,
+            &DecodeHints::default(),
         );
         self.run_output(&run, reading, 0)
     }
@@ -3641,7 +3977,7 @@ impl NayutaEngine {
         left: &LeftContextInput<'_>,
         max_paths: usize,
     ) -> Vec<DecodeOutput> {
-        self.decode_with_katakana_nbest_with_overlay(
+        self.decode_with_katakana_nbest_with_hints(
             reading,
             boundaries,
             katakana_probs,
@@ -3649,6 +3985,7 @@ impl NayutaEngine {
             left,
             max_paths,
             None,
+            &DecodeHints::default(),
         )
     }
 
@@ -3664,6 +4001,37 @@ impl NayutaEngine {
         max_paths: usize,
         overlay: Option<&DecodeOverlay>,
     ) -> Vec<DecodeOutput> {
+        self.decode_with_katakana_nbest_with_hints(
+            reading,
+            boundaries,
+            katakana_probs,
+            params,
+            left,
+            max_paths,
+            overlay,
+            &DecodeHints::default(),
+        )
+    }
+
+    /// [`Self::decode_with_katakana_nbest_with_overlay`] plus the Stage 1 hints
+    /// (ピン留め制約・ソフト代替読み)。
+    ///
+    /// `hints.pinned_spans` は再変換時に読み区間の表記を固定し、
+    /// `hints.soft_alts` は主読みの一部を差し替えた代替読みの候補を
+    /// ペナルティ付きでラティスへ足す。空の [`DecodeHints::default`] を渡すと
+    /// 従来の結果と完全に一致する。
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_with_katakana_nbest_with_hints(
+        &self,
+        reading: &str,
+        boundaries: &[f32],
+        katakana_probs: &[f32],
+        params: &DecoderParams,
+        left: &LeftContextInput<'_>,
+        max_paths: usize,
+        overlay: Option<&DecodeOverlay>,
+        hints: &DecodeHints<'_>,
+    ) -> Vec<DecodeOutput> {
         let run = self.decode_finalists(
             reading,
             boundaries,
@@ -3671,6 +4039,7 @@ impl NayutaEngine {
             params,
             left,
             overlay,
+            hints,
         );
         self.rank_paths(&run, reading, max_paths)
             .into_iter()
@@ -3680,6 +4049,7 @@ impl NayutaEngine {
 
     /// Shared beam search + Pass 2 finalist construction of every `decode*`
     /// entry point, so a single search feeds both the Top-1 and the n-best API.
+    #[allow(clippy::too_many_arguments)]
     fn decode_finalists(
         &self,
         reading: &str,
@@ -3688,6 +4058,7 @@ impl NayutaEngine {
         params: &DecoderParams,
         left: &LeftContextInput<'_>,
         overlay: Option<&DecodeOverlay>,
+        hints: &DecodeHints<'_>,
     ) -> DecodeRun {
         let started = std::time::Instant::now();
         let char_bytes: Vec<usize> = reading
@@ -3715,6 +4086,7 @@ impl NayutaEngine {
             boundaries,
             katakana_probs,
             overlay,
+            hints,
         );
         let n_edges = arena.len();
         // The T3-1 residual reads the semantic rows directly, so it needs the
@@ -4320,6 +4692,7 @@ impl NayutaEngine {
                 sem_id: edge.sem_id,
                 unknown: edge.unknown,
                 surface: surface.to_string(),
+                matched_reading: edge.matched_reading.clone(),
             });
         }
         DecodeOutput {
@@ -6305,8 +6678,15 @@ mod left_context_tests {
         // 4. T13N 合成エッジがオーバーレイ動的エッジと重複しない。
         let kata_reading = "まくねーあ";
         let kata_bounds = super::char_bounds(kata_reading);
-        let (kata_buckets, _, _) =
-            engine.build_lattice(kata_reading, &kata_bounds, &dparams, &[], &[], Some(&overlay));
+        let (kata_buckets, _, _) = engine.build_lattice(
+            kata_reading,
+            &kata_bounds,
+            &dparams,
+            &[],
+            &[],
+            Some(&overlay),
+            &super::DecodeHints::default(),
+        );
         let kata_count = kata_buckets[0]
             .iter()
             .filter(|e| e.end == 5 && e.synth_surface.as_deref() == Some("マクネーア"))
@@ -6315,12 +6695,517 @@ mod left_context_tests {
 
         let num_reading = "さんじゅう";
         let num_bounds = super::char_bounds(num_reading);
-        let (num_buckets, _, _) =
-            engine.build_lattice(num_reading, &num_bounds, &dparams, &[], &[], Some(&overlay));
+        let (num_buckets, _, _) = engine.build_lattice(
+            num_reading,
+            &num_bounds,
+            &dparams,
+            &[],
+            &[],
+            Some(&overlay),
+            &super::DecodeHints::default(),
+        );
         let num_count = num_buckets[0]
             .iter()
             .filter(|e| e.end == 5 && e.synth_surface.as_deref() == Some("30"))
             .count();
         assert_eq!(num_count, 1, "expected 1 numeral edge, got {num_count}");
+    }
+}
+
+#[cfg(test)]
+mod decode_hints_tests {
+    use super::{
+        char_bounds, DecodeHints, DecoderParams, LeftContextInput, NayutaEngine, PinnedSpan,
+        SoftReadingAlt, SYNTH_SURFACE_ID,
+    };
+    use crate::bundle::{
+        param, Bundle, BUNDLE_ALIGN, BUNDLE_DIR_ENTRY_LEN, BUNDLE_HEADER_LEN, BUNDLE_MAGIC,
+        BUNDLE_NAME_LEN, BUNDLE_PARAM_COUNT, BUNDLE_VERSION,
+    };
+
+    /// テスト用辞書の 1 行（読み, 表記, left_id, right_id, word_cost, sem_id）。
+    /// 品詞 id は 0=名詞 / 1=助詞 の 2 種類だけ使う。
+    type Entry = (&'static str, &'static str, u16, u16, i32, i32);
+    /// surface_id を振ったあとのエントリ行。
+    type Row = (u32, u16, u16, i32, i32);
+
+    fn u32_bytes(values: &[u32]) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    fn u64_bytes(values: &[u64]) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    fn f32_bytes(values: &[f32]) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    fn i16_bytes(values: &[i16]) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    /// セクション列から `NV2B` v2 のバイト列を組む。
+    fn pack_sections(sections: &[(&str, Vec<u8>, u32)]) -> Vec<u8> {
+        let mut dir = Vec::new();
+        let mut body = Vec::new();
+        let data_start = (BUNDLE_HEADER_LEN + sections.len() * BUNDLE_DIR_ENTRY_LEN)
+            .div_ceil(BUNDLE_ALIGN)
+            * BUNDLE_ALIGN;
+        let mut offset = data_start;
+        for (name, bytes, elem) in sections {
+            let mut field = [0u8; BUNDLE_NAME_LEN];
+            field[..name.len()].copy_from_slice(name.as_bytes());
+            dir.extend_from_slice(&field);
+            dir.extend_from_slice(&(offset as u64).to_le_bytes());
+            dir.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            dir.extend_from_slice(&elem.to_le_bytes());
+            dir.extend_from_slice(&0u32.to_le_bytes());
+            body.extend_from_slice(bytes);
+            let pad = (BUNDLE_ALIGN - bytes.len() % BUNDLE_ALIGN) % BUNDLE_ALIGN;
+            body.extend(std::iter::repeat_n(0u8, pad));
+            offset += bytes.len() + pad;
+        }
+        let total = data_start + body.len();
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(&BUNDLE_MAGIC);
+        out.extend_from_slice(&BUNDLE_VERSION.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(total as u64).to_le_bytes());
+        out.extend_from_slice(&(BUNDLE_HEADER_LEN as u64).to_le_bytes());
+        out.extend_from_slice(&(sections.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&dir);
+        out.resize(data_start, 0);
+        out.extend_from_slice(&body);
+        out
+    }
+
+    /// `entries` から最小バンドルを組んでエンジンを作る。連接コストは全て 0。
+    fn engine(entries: &[Entry]) -> NayutaEngine {
+        // 表記には出現順に surface_id を振る（辞書形は表記と同じものとして扱う）。
+        let mut surfaces: Vec<&str> = Vec::new();
+        let mut buckets: Vec<(&str, Vec<Row>)> = Vec::new();
+        for &(reading, surface, lid, rid, cost, sem) in entries {
+            let sid = match surfaces.iter().position(|s| *s == surface) {
+                Some(i) => i as u32,
+                None => {
+                    surfaces.push(surface);
+                    surfaces.len() as u32 - 1
+                }
+            };
+            match buckets.iter_mut().find(|b| b.0 == reading) {
+                Some(b) => b.1.push((sid, lid, rid, cost, sem)),
+                None => buckets.push((reading, vec![(sid, lid, rid, cost, sem)])),
+            }
+        }
+        // `get_range` はバイト順の二分探索なので、読みはバイト順に並べる。
+        buckets.sort_by(|l, r| l.0.as_bytes().cmp(r.0.as_bytes()));
+
+        let mut r_bytes = Vec::new();
+        let mut r_offs = vec![0u32];
+        let mut bucket_offs = Vec::new();
+        let mut entry_bytes = Vec::new();
+        for (reading, rows) in &buckets {
+            bucket_offs.push((entry_bytes.len() / 16) as u32);
+            r_bytes.extend_from_slice(reading.as_bytes());
+            r_offs.push(r_bytes.len() as u32);
+            for &(sid, lid, rid, cost, sem) in rows {
+                entry_bytes.extend_from_slice(&sid.to_le_bytes());
+                entry_bytes.extend_from_slice(&lid.to_le_bytes());
+                entry_bytes.extend_from_slice(&rid.to_le_bytes());
+                entry_bytes.extend_from_slice(&cost.to_le_bytes());
+                entry_bytes.extend_from_slice(&sem.to_le_bytes());
+            }
+        }
+        bucket_offs.push((entry_bytes.len() / 16) as u32);
+
+        let mut s_bytes = Vec::new();
+        let mut s_offs = vec![0u32];
+        for surface in &surfaces {
+            s_bytes.extend_from_slice(surface.as_bytes());
+            s_offs.push(s_bytes.len() as u32);
+        }
+
+        let mut params = vec![0u64; BUNDLE_PARAM_COUNT];
+        params[param::N_READINGS] = buckets.len() as u64;
+        params[param::N_ENTRIES] = entries.len() as u64;
+        params[param::N_SURFACES] = surfaces.len() as u64;
+        params[param::MAX_READING_CHARS] = 16;
+        params[param::CONN_STRIDE] = 8;
+        params[param::N_POS] = 2;
+
+        let sections: Vec<(&str, Vec<u8>, u32)> = vec![
+            ("params", u64_bytes(&params), 8),
+            ("r_bytes", r_bytes, 1),
+            ("r_offs", u32_bytes(&r_offs), 4),
+            ("bucket_offs", u32_bytes(&bucket_offs), 4),
+            ("entries", entry_bytes, 16),
+            ("s_bytes", s_bytes.clone(), 1),
+            ("s_offs", u32_bytes(&s_offs), 4),
+            ("l_bytes", s_bytes, 1),
+            ("l_offs", u32_bytes(&s_offs), 4),
+            ("mozc_conn", i16_bytes(&[0; 64]), 2),
+            ("pos_weights", f32_bytes(&[1.0, 0.2]), 4),
+            ("pos_is_func", vec![0, 1], 1),
+            ("pos_is_particle", vec![0, 1], 1),
+            ("pos_is_pred", vec![0, 0], 1),
+        ];
+        let bundle = Bundle::from_bytes(pack_sections(&sections)).expect("bundle");
+        NayutaEngine::from_bundle(&bundle).expect("engine")
+    }
+
+    fn left() -> LeftContextInput<'static> {
+        LeftContextInput::new(&[], &[])
+    }
+
+    fn nbest(
+        engine: &NayutaEngine,
+        reading: &str,
+        params: &DecoderParams,
+        hints: &DecodeHints<'_>,
+    ) -> Vec<super::DecodeOutput> {
+        engine.decode_with_katakana_nbest_with_hints(
+            reading,
+            &[],
+            &[],
+            params,
+            &left(),
+            8,
+            None,
+            hints,
+        )
+    }
+
+    fn pin(start: usize, end: usize, surface: &str) -> PinnedSpan {
+        PinnedSpan {
+            start,
+            end,
+            surface: surface.to_string(),
+        }
+    }
+
+    fn alt(start: usize, end: usize, alt: &str, penalty: i32) -> SoftReadingAlt {
+        SoftReadingAlt {
+            start,
+            end,
+            alt: alt.to_string(),
+            penalty,
+        }
+    }
+
+    /// ピン留めテスト共有の辞書。「きょうと」は通常「京都」(900) が最安で、
+    /// 「今日」(1000/1200) + 「と」(100) は 1100/1300。
+    fn kyoto_entries() -> Vec<Entry> {
+        vec![
+            ("きょう", "今日", 0, 0, 1000, 1),
+            ("きょう", "京", 0, 0, 2000, 2),
+            ("きょう", "今日", 1, 1, 1200, -1),
+            ("と", "と", 1, 1, 100, -1),
+            ("きょうと", "京都", 0, 0, 900, 4),
+        ]
+    }
+
+    #[test]
+    fn pinned_span_forces_the_surface_and_forbids_crossing_splits() {
+        let engine = engine(&kyoto_entries());
+        let params = DecoderParams::default();
+
+        // ヒント無しでは「京都」が勝つ。
+        let plain = nbest(&engine, "きょうと", &params, &DecodeHints::default());
+        assert_eq!(plain[0].text, "京都");
+
+        // ピン (0,3)="今日"：「京都」(0,4) はピンを跨ぐので消え、「今日」だけが残る。
+        let pins = [pin(0, 3, "今日")];
+        let hints = DecodeHints {
+            pinned_spans: &pins,
+            soft_alts: &[],
+        };
+        let outs = nbest(&engine, "きょうと", &params, &hints);
+        assert_eq!(outs[0].text, "今日と");
+        assert!(outs
+            .iter()
+            .all(|o| o.path.iter().all(|e| e.surface != "京都")));
+
+        // 完全一致スパンでは同表記・異品詞のエントリが両方残る（連接を自然に保つ）。
+        let bounds = char_bounds("きょうと");
+        let (buckets, _, _) = engine.build_lattice(
+            "きょうと",
+            &bounds,
+            &params,
+            &[],
+            &[],
+            None,
+            &hints,
+        );
+        let kept: Vec<_> = buckets[0]
+            .iter()
+            .filter(|e| e.end == 3)
+            .map(|e| (e.left_id, e.right_id, e.word_cost))
+            .collect();
+        assert_eq!(kept.len(), 2, "both 今日 rows must survive: {kept:?}");
+        assert!(kept.contains(&(0, 0, 1000)));
+        assert!(kept.contains(&(1, 1, 1200)));
+
+        // 別の表記をピン留めすればそちらに固定される。
+        let pins = [pin(0, 3, "京")];
+        let hints = DecodeHints {
+            pinned_spans: &pins,
+            soft_alts: &[],
+        };
+        assert_eq!(nbest(&engine, "きょうと", &params, &hints)[0].text, "京と");
+    }
+
+    #[test]
+    fn invalid_and_overlapping_pins_are_skipped_safely() {
+        let engine = engine(&kyoto_entries());
+        let params = DecoderParams::default();
+        // 無効なピン（start>=end / end>len / 表記が空）と、有効なピンに
+        // 重複するピンはスキップされ、(0,3)="今日" だけが効く。
+        let pins = [
+            pin(3, 3, "x"),
+            pin(0, 99, "y"),
+            pin(0, 2, ""),
+            pin(0, 3, "今日"),
+            pin(2, 4, "Z"),
+        ];
+        let hints = DecodeHints {
+            pinned_spans: &pins,
+            soft_alts: &[],
+        };
+        assert_eq!(nbest(&engine, "きょうと", &params, &hints)[0].text, "今日と");
+    }
+
+    #[test]
+    fn an_out_of_dictionary_pin_goes_through_as_a_synthesized_edge() {
+        // "ABC" は別の読み（えーびーしー）でだけ辞書に載っている表層。
+        let engine = engine(&[("えーびーしー", "ABC", 0, 0, 700, 5)]);
+        let params = DecoderParams::default();
+
+        let pins = [pin(0, 3, "ABC")];
+        let hints = DecodeHints {
+            pinned_spans: &pins,
+            soft_alts: &[],
+        };
+        let outs = nbest(&engine, "あいう", &params, &hints);
+        // ピン留めした表記が変換結果に必ず現れる。
+        assert!(!outs.is_empty());
+        assert!(outs.iter().all(|o| o.text == "ABC"));
+        let edge = &outs[0].path[0];
+        assert_eq!(edge.surface, "ABC");
+        assert_eq!(edge.surface_id, SYNTH_SURFACE_ID);
+        assert_eq!(outs[0].path.len(), 1);
+        // 表層ハッシュに載っているので意味 ID・品詞 ID・コストを引き継ぐ。
+        assert_eq!(edge.sem_id, 5);
+        assert_eq!(edge.left_id, 0);
+        assert_eq!(edge.right_id, 0);
+        assert_eq!(edge.word_cost, 700);
+        assert_eq!(edge.matched_reading, None);
+
+        // どこにも載らない表記はフォールバック（カタカナ名詞 ID・コスト 1000）。
+        let pins = [pin(0, 3, "ZZZ")];
+        let hints = DecodeHints {
+            pinned_spans: &pins,
+            soft_alts: &[],
+        };
+        let outs = nbest(&engine, "あいう", &params, &hints);
+        assert_eq!(outs[0].text, "ZZZ");
+        let edge = &outs[0].path[0];
+        assert_eq!(edge.surface_id, SYNTH_SURFACE_ID);
+        assert_eq!(edge.sem_id, -1);
+        assert_eq!(edge.word_cost, 1000);
+        assert_eq!(edge.left_id, params.katakana_noun_id);
+        assert_eq!(edge.right_id, params.katakana_noun_id);
+    }
+
+    #[test]
+    fn a_pinned_punctuation_span_survives_punct_hard_boundary() {
+        let engine = engine(&[("あ", "あ", 0, 0, 100, 1)]);
+        let params = DecoderParams {
+            punct_hard_boundary: true,
+            ..DecoderParams::default()
+        };
+        // 読みは「あ、」だが、ピンは全角カンマ「，」を要求する。
+        let pins = [pin(1, 2, "，")];
+        let hints = DecodeHints {
+            pinned_spans: &pins,
+            soft_alts: &[],
+        };
+        let outs = nbest(&engine, "あ、", &params, &hints);
+        assert_eq!(outs[0].text, "あ，");
+        assert_eq!(outs[0].path.len(), 2);
+        assert_eq!(outs[0].path[1].surface, "，");
+        assert_eq!(outs[0].path[1].surface_id, SYNTH_SURFACE_ID);
+    }
+
+    #[test]
+    fn soft_alt_injects_alt_reading_entries_with_a_penalty() {
+        let engine = engine(&[
+            ("きょう", "今日", 0, 0, 1000, 1),
+            ("きょー", "強", 0, 0, 100, 3),
+        ]);
+        let params = DecoderParams::default();
+
+        // ペナルティが小さければ代替読み「きょー」の「強」(100+50) が主読みの
+        // 「今日」(1000) に勝つ。
+        let alts = [alt(0, 3, "きょー", 50)];
+        let hints = DecodeHints {
+            pinned_spans: &[],
+            soft_alts: &alts,
+        };
+        let outs = nbest(&engine, "きょう", &params, &hints);
+        assert_eq!(outs[0].text, "強");
+        let edge = &outs[0].path[0];
+        assert_eq!(edge.surface, "強");
+        assert_eq!(edge.word_cost, 150);
+        assert_eq!(edge.matched_reading, Some("きょー".to_string()));
+
+        // ペナルティが大きすぎれば主読みが勝ち、matched_reading は付かない。
+        let alts = [alt(0, 3, "きょー", 5000)];
+        let hints = DecodeHints {
+            pinned_spans: &[],
+            soft_alts: &alts,
+        };
+        let outs = nbest(&engine, "きょう", &params, &hints);
+        assert_eq!(outs[0].text, "今日");
+        assert!(outs[0].path.iter().all(|e| e.matched_reading.is_none()));
+    }
+
+    #[test]
+    fn soft_alt_dedup_prefers_the_cheaper_main_reading_edge() {
+        // 主読みにも代替読みにも同じ (表記, left_id, right_id) がある場合。
+        let engine = engine(&[
+            ("きょう", "今日", 0, 0, 1000, 1),
+            ("きょー", "今日", 0, 0, 100, 9),
+        ]);
+        let params = DecoderParams::default();
+        let bounds = char_bounds("きょう");
+
+        // 代替読み側がより安い（100+50 < 1000）なら追加される。
+        let alts = [alt(0, 3, "きょー", 50)];
+        let hints = DecodeHints {
+            pinned_spans: &[],
+            soft_alts: &alts,
+        };
+        let (buckets, _, _) =
+            engine.build_lattice("きょう", &bounds, &params, &[], &[], None, &hints);
+        assert_eq!(
+            buckets[0].iter().filter(|e| e.end == 3).count(),
+            2,
+            "the cheaper alt edge must be added"
+        );
+
+        // 主読み側がより安い（1000 < 100+2000）なら重複追加しない。
+        let alts = [alt(0, 3, "きょー", 2000)];
+        let hints = DecodeHints {
+            pinned_spans: &[],
+            soft_alts: &alts,
+        };
+        let (buckets, _, _) =
+            engine.build_lattice("きょう", &bounds, &params, &[], &[], None, &hints);
+        assert_eq!(
+            buckets[0].iter().filter(|e| e.end == 3).count(),
+            1,
+            "the dearer alt edge must be deduplicated"
+        );
+    }
+
+    #[test]
+    fn soft_alt_replaces_at_most_one_spot_per_span() {
+        let engine = engine(&[
+            ("きょうと", "京都", 0, 0, 900, 4),
+            ("きゃょうと", "A", 0, 0, 100, 1),
+            ("きょどと", "B", 0, 0, 100, 2),
+            ("きゃょどと", "C", 0, 0, 100, 3),
+        ]);
+        let params = DecoderParams::default();
+        let bounds = char_bounds("きょうと");
+        // 2 箇所の代替読みを同時に持つが、組み合わせ（「きゃょどと」→"C"）は
+        // 展開されないはず。
+        let alts = [alt(0, 1, "きゃ", 10), alt(2, 3, "ど", 10)];
+        let hints = DecodeHints {
+            pinned_spans: &[],
+            soft_alts: &alts,
+        };
+        let (buckets, _, _) =
+            engine.build_lattice("きょうと", &bounds, &params, &[], &[], None, &hints);
+        let mut surfaces: Vec<&str> = buckets[0]
+            .iter()
+            .filter(|e| e.end == 4)
+            .map(|e| engine.edge_surface(e, "きょうと", &bounds))
+            .collect();
+        surfaces.sort_unstable();
+        assert_eq!(surfaces, vec!["A", "B", "京都"]);
+        // 代替読みから作ったエッジには matched_reading が付く。
+        assert!(buckets[0]
+            .iter()
+            .filter(|e| e.end == 4 && e.surface_id >= 0)
+            .any(|e| e.matched_reading.as_deref() == Some("きゃょうと")));
+        assert!(buckets[0]
+            .iter()
+            .filter(|e| e.end == 4 && e.surface_id >= 0)
+            .any(|e| e.matched_reading.as_deref() == Some("きょどと")));
+    }
+
+    #[test]
+    fn soft_alt_is_not_expanded_in_pinned_spans() {
+        let engine = engine(&[
+            ("きょうと", "京都", 0, 0, 900, 4),
+            ("きゃょうと", "A", 0, 0, 100, 1),
+        ]);
+        let params = DecoderParams::default();
+        let bounds = char_bounds("きょうと");
+
+        // ピンと交わるスパンでは代替読みを展開しない。
+        let pins = [pin(0, 4, "京都")];
+        let alts = [alt(0, 1, "きゃ", 10)];
+        let hints = DecodeHints {
+            pinned_spans: &pins,
+            soft_alts: &alts,
+        };
+        let (buckets, _, _) =
+            engine.build_lattice("きょうと", &bounds, &params, &[], &[], None, &hints);
+        assert!(buckets
+            .iter()
+            .flatten()
+            .all(|e| e.matched_reading.is_none()));
+        let outs = nbest(&engine, "きょうと", &params, &hints);
+        assert_eq!(outs[0].text, "京都");
+
+        // alt_reading が主読みと同一ならスキップされる。
+        let alts = [alt(0, 4, "きょうと", 10)];
+        let hints = DecodeHints {
+            pinned_spans: &[],
+            soft_alts: &alts,
+        };
+        let (buckets, _, _) =
+            engine.build_lattice("きょうと", &bounds, &params, &[], &[], None, &hints);
+        assert!(buckets
+            .iter()
+            .flatten()
+            .all(|e| e.matched_reading.is_none()));
+    }
+
+    #[test]
+    fn default_hints_match_the_legacy_results() {
+        let engine = engine(&kyoto_entries());
+        let params = DecoderParams::default();
+        let reading = "きょうと";
+
+        let legacy = engine.decode_with_katakana_nbest(reading, &[], &[], &params, &left(), 8);
+        let hinted = nbest(&engine, reading, &params, &DecodeHints::default());
+        assert_eq!(legacy.len(), hinted.len());
+        for (a, b) in legacy.iter().zip(hinted.iter()) {
+            assert_eq!(a.text, b.text);
+            assert_eq!(a.path, b.path);
+            assert_eq!(a.total_score, b.total_score);
+            assert_eq!(a.base_score, b.base_score);
+            assert_eq!(a.semantic_score, b.semantic_score);
+            assert_eq!(a.colloc_score, b.colloc_score);
+        }
+        // Top-1 経路も従来と一致する。
+        let top1 = engine.decode(reading, &[], &params);
+        assert_eq!(top1.text, legacy[0].text);
+        assert_eq!(top1.path, legacy[0].path);
     }
 }

@@ -19,7 +19,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc as SyncArc, Mutex, MutexGuard, RwLock};
 
 use nayuta_decoder::bundle::Bundle;
-use nayuta_decoder::decoder::{DecodeOutput, DecoderParams, NayutaEngine as Stage1Engine};
+use nayuta_decoder::decoder::{
+    DecodeHints, DecodeOutput, DecoderParams, NayutaEngine as Stage1Engine,
+};
 use nayuta_decoder::overlay::DecodeOverlay;
 use nayuta_proto::{UserDictEntry, UserPos};
 
@@ -57,6 +59,8 @@ pub struct Segment {
     pub ambiguous: bool,
     /// 曖昧度（大きいほど不確か）。
     pub ambiguity_score: f32,
+    /// 代替読み（`SoftReadingAlt`）から採用された場合の本来の読み（通常は `None`）。
+    pub matched_reading: Option<String>,
 }
 
 /// デーモンと CLI が使う変換エンジンの契約。
@@ -107,6 +111,32 @@ pub trait Converter: Send + Sync {
         _right_context: &str,
     ) -> Vec<Segment> {
         self.segments(reading, context)
+    }
+
+    /// ピン留め制約・代替読みヒント付きで文節変換する。
+    ///
+    /// ヒントに対応しない実装は [`Converter::segments_with_right_context`] へ委譲する。
+    fn segments_with_hints(
+        &self,
+        reading: &str,
+        context: &str,
+        right_context: &str,
+        _hints: &DecodeHints<'_>,
+    ) -> Vec<Segment> {
+        self.segments_with_right_context(reading, context, right_context)
+    }
+
+    /// ピン留め制約・代替読みヒント付きで文全体を変換する。
+    ///
+    /// ヒントに対応しない実装は [`Converter::convert_with_right_context`] へ委譲する。
+    fn convert_with_hints(
+        &self,
+        reading: &str,
+        context: &str,
+        right_context: &str,
+        _hints: &DecodeHints<'_>,
+    ) -> Vec<String> {
+        self.convert_with_right_context(reading, context, right_context)
     }
 
     /// 手動選択した `(reading, surface)` をユーザー辞書へ自動登録してよいか。
@@ -867,8 +897,18 @@ impl NayutaEngine {
         out
     }
 
-    /// カスケード判定込みの変換（`hybrid_gated`）。
-    fn hybrid_paths(&self, reading: &str, context: &str, right_context: &str) -> HybridResult {
+    /// カスケード判定込みの変換（ピン留め制約・代替読みヒント付き）。
+    ///
+    /// `hints.pinned_spans` が非空のとき（ユーザー修正後の再変換）は、
+    /// `margin >= CASCADE_MARGIN` でも Stage 2 をスキップしない（後ろを直したときに
+    /// 前が直る逆方向伝播を効かせるため）。 `hints.soft_alts` が非空のときも同様。
+    fn hybrid_paths_with_hints(
+        &self,
+        reading: &str,
+        context: &str,
+        right_context: &str,
+        hints: &DecodeHints<'_>,
+    ) -> HybridResult {
         if reading.is_empty() {
             return HybridResult::empty();
         }
@@ -894,7 +934,7 @@ impl NayutaEngine {
             ),
             None => (Vec::new(), Vec::new()),
         };
-        let paths = self.stage1.decode_with_katakana_nbest_with_overlay(
+        let paths = self.stage1.decode_with_katakana_nbest_with_hints(
             reading,
             &boundaries,
             &katakana,
@@ -902,6 +942,7 @@ impl NayutaEngine {
             &left.as_input(),
             MAX_PATHS,
             Some(overlay.as_ref()),
+            hints,
         );
         if paths.is_empty() {
             return HybridResult::empty();
@@ -923,10 +964,12 @@ impl NayutaEngine {
                 stage2: Stage2State::Cascaded,
             };
         }
-        // 上位 2 本が十分に離れているときは Stage 2 を省く。 ただし右文脈があるときは
-        // Stage 1 が右文脈を見ないため必ず Stage 2 を走らせる。
+        // 上位 2 本が十分に離れているときは Stage 2 を省く。 ただし右文脈があるときや
+        // ピン留め・代替読みヒントがあるときは Stage 1 がそれらを見ないため必ず Stage 2
+        // を走らせる（後ろを直したときに前が直る逆方向伝播を効かせる）。
         let margin = paths[0].total_score - paths[1].total_score;
-        if margin >= CASCADE_MARGIN && right_context.is_empty() {
+        let has_hints = !hints.pinned_spans.is_empty() || !hints.soft_alts.is_empty();
+        if margin >= CASCADE_MARGIN && right_context.is_empty() && !has_hints {
             return HybridResult {
                 paths,
                 stage2: Stage2State::Cascaded,
@@ -947,6 +990,11 @@ impl NayutaEngine {
 
     /// `hybrid_nbest_phase_c`: 経路ごとの文節候補を 1 回のバッチ forward で採点し、
     /// 融合経路スコアで 1 本選ぶ。
+    ///
+    /// `edge.matched_reading` が `Some(alt_reading)` のエッジでは、候補組み立てと
+    /// Refiner への入力に `alt_reading` を読みとして使う（正しい読みの候補がメニューに
+    /// 出るようにし、Stage 2 Refiner に正確な読みを見せる）。 `Arc` の `start`/`end` は
+    /// 主読み上の文字添字のまま保持する。
     fn phase_c(
         &self,
         reading: &str,
@@ -968,7 +1016,13 @@ impl NayutaEngine {
             for edge in &path.path {
                 let start = edge.start.min(chars.len());
                 let end = edge.end.clamp(start, chars.len());
-                let span: String = chars[start..end].iter().collect();
+                let main_span: String = chars[start..end].iter().collect();
+                // 代替読みから採用されたエッジでは、候補引き・Refiner 入力に
+                // 代替読みを使う（start/end は主読み上の添字のまま）。
+                let span: String = edge
+                    .matched_reading
+                    .clone()
+                    .unwrap_or(main_span);
                 let chosen = if edge.surface.is_empty() {
                     span.clone()
                 } else {
@@ -1320,10 +1374,20 @@ impl Converter for NayutaEngine {
         context: &str,
         right_context: &str,
     ) -> Vec<String> {
+        self.convert_with_hints(reading, context, right_context, &DecodeHints::default())
+    }
+
+    fn convert_with_hints(
+        &self,
+        reading: &str,
+        context: &str,
+        right_context: &str,
+        hints: &DecodeHints<'_>,
+    ) -> Vec<String> {
         if reading.is_empty() {
             return Vec::new();
         }
-        let result = self.hybrid_paths(reading, context, right_context);
+        let result = self.hybrid_paths_with_hints(reading, context, right_context, hints);
         let mut out: Vec<String> = Vec::with_capacity(MAX_SUGGESTIONS);
         let push = |surface: &str, out: &mut Vec<String>| {
             if surface.is_empty() || out.iter().any(|s| s == surface) {
@@ -1379,11 +1443,21 @@ impl Converter for NayutaEngine {
         context: &str,
         right_context: &str,
     ) -> Vec<Segment> {
+        self.segments_with_hints(reading, context, right_context, &DecodeHints::default())
+    }
+
+    fn segments_with_hints(
+        &self,
+        reading: &str,
+        context: &str,
+        right_context: &str,
+        hints: &DecodeHints<'_>,
+    ) -> Vec<Segment> {
         if reading.is_empty() {
             return Vec::new();
         }
         let chars: Vec<char> = reading.chars().collect();
-        let result = self.hybrid_paths(reading, context, right_context);
+        let result = self.hybrid_paths_with_hints(reading, context, right_context, hints);
         let Some(best) = result.paths.first() else {
             // 経路が 1 本も無いときも読みを落とさない。
             return vec![Segment {
@@ -1392,6 +1466,7 @@ impl Converter for NayutaEngine {
                 candidates: vec![reading.to_string()],
                 ambiguous: false,
                 ambiguity_score: 0.0,
+                matched_reading: None,
             }];
         };
         if best.path.is_empty() {
@@ -1401,14 +1476,26 @@ impl Converter for NayutaEngine {
                 candidates: vec![reading.to_string()],
                 ambiguous: false,
                 ambiguity_score: 0.0,
+                matched_reading: None,
             }];
         }
+
+        // ピン留めされた区間（ユーザーが明示的に直した場所）は曖昧ハイライトしない。
+        let pinned_spans: Vec<(usize, usize)> = hints
+            .pinned_spans
+            .iter()
+            .map(|pin| (pin.start, pin.end))
+            .collect();
 
         let mut out: Vec<Segment> = Vec::with_capacity(best.path.len());
         for (i, edge) in best.path.iter().enumerate() {
             let start = edge.start.min(chars.len());
             let end = edge.end.clamp(start, chars.len());
-            let span: String = chars[start..end].iter().collect();
+            let main_span: String = chars[start..end].iter().collect();
+            // 代替読みから採用されたエッジでは、候補引きに代替読みを使う
+            // （正しい読みの候補がメニューに出るようにする）。 start/end は
+            // 主読み上の文字添字のまま保持する。
+            let span: String = edge.matched_reading.clone().unwrap_or(main_span);
             let chosen = if edge.surface.is_empty() {
                 span.clone()
             } else {
@@ -1436,7 +1523,15 @@ impl Converter for NayutaEngine {
                 limit: SEGMENT_MENU_CANDIDATES,
             });
 
-            let user_pinned = leading.contains(&chosen) || contextual.contains(&chosen);
+            // ユーザー辞書で固定されているか、ピン留めされた区間か、
+            // 代替読みから採用された場合は曖昧ハイライトしない。
+            let is_pinned = pinned_spans
+                .iter()
+                .any(|&(ps, pe)| ps == start && pe == end);
+            let user_pinned = leading.contains(&chosen)
+                || contextual.contains(&chosen)
+                || is_pinned
+                || edge.matched_reading.is_some();
             let mode = match &result.stage2 {
                 Stage2State::Refined(err_probs) => {
                     AmbiguityMode::Refined(err_probs.get(i).copied().unwrap_or(0.0))
@@ -1454,6 +1549,7 @@ impl Converter for NayutaEngine {
                 candidates,
                 ambiguous,
                 ambiguity_score,
+                matched_reading: edge.matched_reading.clone(),
             });
         }
         out

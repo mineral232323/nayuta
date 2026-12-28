@@ -48,7 +48,9 @@ import com.nayuta.ime.keyboard.KeyboardMode
 import com.nayuta.ime.keyboard.KeyboardQuickActionsView
 import com.nayuta.ime.keyboard.KeyboardWindowState
 import com.nayuta.ime.keyboard.KeyboardWindowStateStore
+import com.nayuta.ime.keyboard.OneHandSide
 import com.nayuta.ime.keyboard.ShiftState
+import com.nayuta.ime.keyboard.SoftKeyAlt
 import com.nayuta.ime.keyboard.TabletLayoutPolicy
 import com.nayuta.ime.rust.MiniJson
 import com.nayuta.ime.rust.NayutaRustBridge
@@ -520,7 +522,9 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
             }
         } else {
             applyBottomInset(v)
-            if (sizeChanged) applyDockedCardLayout()
+            if (sizeChanged) {
+                if (windowState.oneHandedActive) applyOneHandCardLayout() else applyDockedCardLayout()
+            }
         }
         updateTopBar()
     }
@@ -646,6 +650,7 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         syncInputMode()
         updateEnglishPredictions()
         // 表示のたびにインセットとウィンドウ配置を取り直す（回転・分割画面・高さ変更への追従）
+        reloadWindowStateIfChanged()
         applyWindowModeLayout(force = false)
         keyboardView?.rootView?.requestApplyInsets()
     }
@@ -805,6 +810,62 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
             return
         }
         submitSessionAction(InputActions.insertKana(text))
+    }
+
+    /**
+     * タッチ境界・フリック閾値際の曖昧な入力（代替候補付き）。
+     *
+     * - かなローマ字配列: ASCII 1 文字の代替だけを `KeyAmbiguous` で流す
+     * - 直接入力（英字・記号・数字）: 代替候補は使わず primary だけをコミットする
+     * - かな 12 キーフリック: `InsertKanaAmbiguous` でセッションへ流す
+     */
+    override fun onTextAmbiguous(primary: String, alts: List<SoftKeyAlt>) {
+        if (romajiInputActive) {
+            submitRomajiAmbiguous(primary, alts)
+            return
+        }
+        if (directInputMode) {
+            commitDirectText(primary)
+            return
+        }
+        submitSessionAction(InputActions.insertKanaAmbiguous(primary, alts))
+    }
+
+    /**
+     * かなページの英字キーをローマ字として流すときの曖昧入力（[submitRomajiText] と同じ経路）。
+     *
+     * primary が 1 文字で制御文字でないときだけ、1 文字の英字の代替候補を
+     * 小文字化して `KeyAmbiguous` で送る。それ以外・候補が無いときは [onText] に
+     * フォールバックする。Shift の扱い（小文字 + shift フラグ・手動 Shift の消費）は
+     * [submitRomajiText] と揃える。
+     */
+    private fun submitRomajiAmbiguous(primary: String, alts: List<SoftKeyAlt>) {
+        val ch = primary.singleOrNull()
+        if (ch == null || ch.isISOControl()) {
+            onText(primary)
+            return
+        }
+        val primaryLower = ch.lowercaseChar().toString()
+        val byText = LinkedHashMap<String, Int>()
+        for (alt in alts) {
+            if (alt.text.length != 1 || !alt.text[0].isLetter()) continue
+            val lower = alt.text.lowercase()
+            if (lower == primaryLower) continue
+            val prev = byText[lower]
+            if (prev == null || alt.penalty < prev) byText[lower] = alt.penalty
+        }
+        if (byText.isEmpty()) {
+            onText(primary)
+            return
+        }
+        val shift = alphabetController.shiftIsManual || ch.isUpperCase()
+        val altList = byText.entries
+            .sortedBy { it.value }
+            .map { SoftKeyAlt(it.key, it.value) }
+        submitSessionAction(InputActions.keyCharAmbiguous(ch.lowercaseChar(), altList, shift = shift))
+        // ローマ字入力は onDirectText を通らないので、1 文字ぶんの手動 Shift をここで消費する。
+        if (alphabetController.consumeManualShift(currentAlphabetSettings())) refreshKeyboardLayout()
+        updateTopBar()
     }
 
     /**
@@ -1424,6 +1485,46 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
         refreshInsets()
     }
 
+    /**
+     * 片手モードの寄せ先を設定して保存・再レイアウトする。
+     *
+     * 片手モードはフローティングと排他。片手を選んだらフローティングは解除する
+     * （逆にフローティングを ON にしたときは寄せ先の設定値を残しておき、
+     * フローティングを OFF に戻したときに復帰させる）。
+     */
+    internal fun setOneHandSide(side: OneHandSide) {
+        if (windowState.oneHandSide == side && !windowState.floating) return
+        windowState = windowState.copy(
+            oneHandSide = side,
+            floating = if (side == OneHandSide.NONE) windowState.floating else false,
+        )
+        windowStateStore.save(windowState)
+        floatingPositionInitialized = false
+        applyWindowModeLayout(force = true)
+        updateTopBar()
+        refreshInsets()
+    }
+
+    /**
+     * ウィンドウ配置をストアから読み直す。
+     *
+     * 片手モードは設定画面（別プロセス）から変えられるので、表示のたびに読み直して
+     * 反映する。フローティングのドラッグ位置は自プロセスが正なので、値が同じときは
+     * 何もしない（毎回 `floatingPositionInitialized` を落とすと位置が飛ぶ）。
+     */
+    private fun reloadWindowStateIfChanged() {
+        if (!::windowStateStore.isInitialized) return
+        val stored = windowStateStore.load()
+        if (stored == windowState) return
+        val placementChanged = stored.oneHandedActive != windowState.oneHandedActive ||
+            stored.oneHandSide != windowState.oneHandSide
+        windowState = stored
+        if (placementChanged) {
+            floatingPositionInitialized = false
+            lastAppliedFloatingMode = null
+        }
+    }
+
     /** 現在の状態に応じてウィンドウ・背景・カード配置を反映する。 */
     private fun applyWindowModeLayout(force: Boolean = false) {
         val floating = windowState.floating
@@ -1469,8 +1570,16 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
                 )
             }
             handle?.visibility = View.GONE
-            keyboard?.rowUnitDpOverride = null
-            applyDockedCardLayout()
+            if (windowState.oneHandedActive) {
+                // 片手モードは幅を詰めるので、高さを少し戻して 1 キーあたりの面積を保つ
+                keyboard?.rowUnitDpOverride = TabletLayoutPolicy.oneHandRowUnitDp(
+                    baseRowUnitDp = NayutaSettings.rowUnitDp,
+                )
+                applyOneHandCardLayout()
+            } else {
+                keyboard?.rowUnitDpOverride = null
+                applyDockedCardLayout()
+            }
             applyBottomInset(root)
         }
         root.requestLayout()
@@ -1547,6 +1656,40 @@ class NayutaImeService : InputMethodService(), FlickKeyboardView.Listener {
             lp.width = newWidth
             lp.height = FrameLayout.LayoutParams.WRAP_CONTENT
             lp.gravity = newGravity
+            lp.leftMargin = 0
+            lp.rightMargin = 0
+            lp.topMargin = 0
+            card.layoutParams = lp
+        }
+    }
+
+    /** 片手モードのカード配置。下端に寄せたまま幅を詰め、親指の側へ寄せる。 */
+    private fun applyOneHandCardLayout() {
+        val root = rootFrame ?: return
+        val card = keyboardCard ?: return
+        val lp = (card.layoutParams as? FrameLayout.LayoutParams) ?: return
+        val density = resources.displayMetrics.density
+        val containerW = root.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
+        val width = TabletLayoutPolicy.oneHandWidthPx(containerW, density)
+        if (width <= 0) {
+            applyDockedCardLayout()
+            return
+        }
+        val gravity = Gravity.BOTTOM or if (windowState.oneHandSide == OneHandSide.LEFT) {
+            Gravity.START
+        } else {
+            Gravity.END
+        }
+        if (lp.width != width ||
+            lp.height != FrameLayout.LayoutParams.WRAP_CONTENT ||
+            lp.gravity != gravity ||
+            lp.leftMargin != 0 ||
+            lp.rightMargin != 0 ||
+            lp.topMargin != 0
+        ) {
+            lp.width = width
+            lp.height = FrameLayout.LayoutParams.WRAP_CONTENT
+            lp.gravity = gravity
             lp.leftMargin = 0
             lp.rightMargin = 0
             lp.topMargin = 0

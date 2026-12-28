@@ -47,6 +47,8 @@ pub use bert::{
     MAX_ENTRIES, STATE_KIND, STATE_VERSION, VOCAB_TYPE_CHAR, VOCAB_TYPE_SUBWORD,
 };
 pub use engine::{open_engine, Converter, EngineConfig, NayutaEngine, Segment};
+/// Stage 1 デコーダのヒント型（`nayuta-session` が直接使えるように再エクスポート）。
+pub use nayuta_decoder::decoder::{DecodeHints, PinnedSpan, SoftReadingAlt};
 pub use english::EnglishLexicon;
 pub use english_words::EnglishWordList;
 pub use error::{EngineError, Result};

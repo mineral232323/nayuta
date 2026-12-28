@@ -5,9 +5,9 @@
     {"set": {"live_delay_ms": 0}},
     {"open_editor": {"hero": true, "field_lines": 2}},
     {"wait": {"ms": 800}},
-    {"expect": {"keyboard_laidOut": true, "editor_package": "com.nayuta.ime"}},
+    {"expect": {"keyboard_laidOut": true, "editor_package": {"contains": "com.nayuta.ime"}}},
     {"open_editor": {"hero": false}},
     {"wait": {"ms": 800}},
-    {"expect": {"keyboard_laidOut": true, "editor_package": "com.nayuta.ime"}}
+    {"expect": {"keyboard_laidOut": true, "editor_package": {"contains": "com.nayuta.ime"}}}
   ]
 }

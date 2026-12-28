@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  debug ビルドの表示名。
+
+  debug は `com.nayuta.ime.debug` として release と同じ端末に入るため、
+  ランチャーと IME 切替の一覧でどちらが debug か分かるようにする。
+
+  `buildFeatures.resValues = false` なので build.gradle.kts の `resValue` は使えず、
+  debug ソースセットのリソースで上書きする。
+-->
+<resources>
+    <string name="app_name">Nayuta (debug)</string>
+    <string name="ime_name">Nayuta 日本語入力 (debug)</string>
+</resources>

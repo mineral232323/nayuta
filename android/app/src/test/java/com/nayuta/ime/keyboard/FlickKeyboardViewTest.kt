@@ -1,5 +1,7 @@
 package com.nayuta.ime.keyboard
 
+import android.os.SystemClock
+import android.view.MotionEvent
 import android.view.View
 import com.nayuta.ime.NayutaSettings
 import com.nayuta.ime.debug.KeyboardDriver
@@ -99,6 +101,49 @@ class FlickKeyboardViewTest {
     fun `movement above the threshold becomes a flick`() {
         flick("か", FlickDirection.DOWN, distanceDp = 40.0)
         assertEquals(listOf("text:こ"), listener.events)
+    }
+
+    /** MotionEvent を 1 本だけ流す（任意座標からの押下・移動の再現用）。 */
+    private fun sendEvent(downTime: Long, eventTime: Long, action: Int, x: Float, y: Float) {
+        val event = MotionEvent.obtain(downTime, eventTime, action, x, y, 0)
+        try {
+            view.dispatchTouchEvent(event)
+        } finally {
+            event.recycle()
+        }
+    }
+
+    /** 任意の座標から押し始め、指定量だけ動かして離す。 */
+    private fun pressAt(x: Float, y: Float, dx: Float = 0f, dy: Float = 0f) {
+        val now = SystemClock.uptimeMillis()
+        sendEvent(now, now, MotionEvent.ACTION_DOWN, x, y)
+        if (dx != 0f || dy != 0f) {
+            sendEvent(now, now + 1, MotionEvent.ACTION_MOVE, x + dx, y + dy)
+        }
+        sendEvent(now, now + 2, MotionEvent.ACTION_UP, x + dx, y + dy)
+    }
+
+    @Test
+    fun `指が隣のキーへ転がったら離した位置のキーで確定する`() {
+        val ka = key("か")
+        // か の右端のすぐ内側に着地し、フリック閾値より小さい移動で さ へ転がす。
+        // 着地点ではなく離した位置を採る（QWERTY のスライド修正と同じ）。
+        pressAt(ka.right - 2f, ka.centerY, dx = 12f)
+        assertEquals(listOf("text:さ"), listener.events)
+    }
+
+    @Test
+    fun `大きく出た方向は離す直前の揺れで変わらない`() {
+        val ka = key("か")
+        val out = 40f * view.resources.displayMetrics.density
+        val downTime = SystemClock.uptimeMillis()
+        // 右へ十分フリックしたあと、離す直前に指が下へ流れる（片手の親指の弧）。
+        // 方向は最初に決まった右（け）のまま確定する。
+        sendEvent(downTime, downTime, MotionEvent.ACTION_DOWN, ka.centerX, ka.centerY)
+        sendEvent(downTime, downTime + 1, MotionEvent.ACTION_MOVE, ka.centerX + out, ka.centerY)
+        sendEvent(downTime, downTime + 2, MotionEvent.ACTION_MOVE, ka.centerX, ka.centerY + out)
+        sendEvent(downTime, downTime + 3, MotionEvent.ACTION_UP, ka.centerX, ka.centerY + out)
+        assertEquals(listOf("text:け"), listener.events)
     }
 
     @Test

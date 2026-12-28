@@ -91,6 +91,9 @@ debug ビルドには端末内デバッグ API が入る（release には入ら�
 - `--distance-dp` を小さくすると「閾値未満＝タップ」を再現できる
 - 状態がおかしいときは `nayuta doctor`（`problems` と `fix` が出る）
 - 画面は `nayuta shot`（キーボード） / `nayuta shot --full`（全画面）
+- debug ビルドは `com.nayuta.ime.debug` の別パッケージなので release と同じ端末に入れられる
+  （デバッグ API は debug 側だけ。`nayuta start` は debug の IME に切り替えるので、
+  普段使いへ戻すときは `adb shell ime set com.nayuta.ime/.NayutaImeService`）
 
 生の API は `http://127.0.0.1:8765/v1/...`。詳細は
 [docs/debug-bridge.md](docs/debug-bridge.md)。

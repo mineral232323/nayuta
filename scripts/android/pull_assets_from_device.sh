@@ -22,7 +22,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 ASSET_DIR="$REPO_ROOT/android/app/src/main/assets"
 APK_CACHE="$REPO_ROOT/.cache/device-apk"
 V1_BACKUP="$REPO_ROOT/logs/assets_backup_v1"
-PACKAGE="${NAYUTA_PACKAGE:-com.nayuta.ime}"
+PACKAGE="${NAYUTA_PACKAGE:-}"
 
 usage() {
     cat <<'USAGE'
@@ -112,6 +112,22 @@ else
     SERIAL="$(pick_device)"
     [[ -n "$SERIAL" ]] || exit 1
     echo "==> 端末 $SERIAL ($("$ADB" -s "$SERIAL" shell getprop ro.product.model | tr -d '\r')) を使用"
+
+    # パッケージ指定が無ければ、端末に入っている Nayuta（debug 優先）を拾う。
+    # debug は `com.nayuta.ime.debug` として release と同居できる。
+    if [[ -z "$PACKAGE" ]]; then
+        for candidate in com.nayuta.ime.debug com.nayuta.ime; do
+            if [[ -n "$("$ADB" -s "$SERIAL" shell pm path "$candidate" | tr -d '\r')" ]]; then
+                PACKAGE="$candidate"
+                break
+            fi
+        done
+    fi
+    if [[ -z "$PACKAGE" ]]; then
+        echo "error: 端末 $SERIAL に Nayuta がインストールされていません" >&2
+        exit 1
+    fi
+    echo "==> package: $PACKAGE"
 
     mapfile -t apk_paths < <(
         "$ADB" -s "$SERIAL" shell pm path "$PACKAGE" | tr -d '\r' | sed -n 's/^package://p'

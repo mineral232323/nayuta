@@ -28,6 +28,11 @@ fn is_vowel(c: char) -> bool {
     matches!(c, 'a' | 'i' | 'u' | 'e' | 'o')
 }
 
+/// 代替ひらがな候補として許容する文字か（ひらがな U+3041..=U+3096 または長音符「ー」）。
+fn is_hiragana(c: char) -> bool {
+    ('\u{3041}'..='\u{3096}').contains(&c) || c == 'ー'
+}
+
 /// Consonants that can produce っ when doubled. `n`, `x`, `l` have other roles; `y`/`w` doubling
 /// (`yy`, `ww`) is not a sokuon.
 fn is_sokuon_consonant(c: char) -> bool {
@@ -146,6 +151,29 @@ fn is_reabsorbable_prefix(s: &str) -> bool {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RomajiState {
     pending: String,
+    /// `pending` の各文字に対応するタッチ代替キー候補（`(代替キー, 加算ペナルティ)` の列）。
+    /// `pending` は ASCII のみで構成されるため、バイト長と文字数・エントリ数が常に一致する。
+    pending_alts: Vec<Vec<(char, i32)>>,
+}
+
+/// ローマ字 1 音節確定時に得られる代替ひらがな候補。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RomajiSoftAlt {
+    /// 主出力かな内の開始文字位置（char 添字、0 始まり）。
+    pub start: usize,
+    /// 主出力かな内の終了文字位置（排他、char 添字）。
+    pub end: usize,
+    /// 代替ひらがな文字列。
+    pub alt: String,
+    /// 加算ペナルティ（Mozc コスト単位、正の値）。
+    pub penalty: i32,
+}
+
+/// [`RomajiState::input_with_alts`] の出力。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RomajiOutput {
+    pub kana: String,
+    pub alts: Vec<RomajiSoftAlt>,
 }
 
 impl RomajiState {
@@ -157,6 +185,7 @@ impl RomajiState {
     /// Discards the pending buffer.
     pub fn reset(&mut self) {
         self.pending.clear();
+        self.pending_alts.clear();
     }
 
     /// Feeds one input character and returns the kana produced by it.
@@ -168,11 +197,65 @@ impl RomajiState {
             return c.to_string();
         }
         self.pending.push(c);
+        self.pending_alts.push(Vec::new());
         self.consume()
     }
 
+    /// [`input`](Self::input) にタッチ代替キー候補を添える拡張版。
+    ///
+    /// `alts` はこのキー入力に対する代替キーと加算ペナルティの列。未確定のローマ字（`pending`）に
+    /// 沿って追跡され、かなが出力されるステップで、消費した文字の 1 文字だけを代替キーへ差し替えた
+    /// 場合の代替ひらがなを [`RomajiSoftAlt`] として返す。ローマ字以外の文字はバッファを汚さず
+    /// そのまま返す。
+    pub fn input_with_alts(&mut self, c: char, alts: &[(char, i32)]) -> RomajiOutput {
+        if !is_romaji_char(c) {
+            return RomajiOutput {
+                kana: c.to_string(),
+                alts: Vec::new(),
+            };
+        }
+        self.pending.push(c);
+        self.pending_alts.push(alts.to_vec());
+        let (kana, candidates) = self.consume_inner(true);
+        // (start, end, alt) の重複は最小ペナルティだけを残す。
+        let mut best: HashMap<(usize, usize, String), i32> = HashMap::new();
+        for cand in candidates {
+            let key = (cand.start, cand.end, cand.alt.clone());
+            best.entry(key)
+                .and_modify(|p| *p = (*p).min(cand.penalty))
+                .or_insert(cand.penalty);
+        }
+        let mut alts: Vec<RomajiSoftAlt> = best
+            .into_iter()
+            .map(|((start, end, alt), penalty)| RomajiSoftAlt {
+                start,
+                end,
+                alt,
+                penalty,
+            })
+            .collect();
+        // ペナルティ昇順（同点は位置・文字列順で決定的）に並べ、1 回の入力あたり最大 3 件に絞る。
+        alts.sort_by(|a, b| {
+            a.penalty
+                .cmp(&b.penalty)
+                .then_with(|| a.start.cmp(&b.start))
+                .then_with(|| a.end.cmp(&b.end))
+                .then_with(|| a.alt.cmp(&b.alt))
+        });
+        alts.truncate(3);
+        RomajiOutput { kana, alts }
+    }
+
     fn consume(&mut self) -> String {
+        self.consume_inner(false).0
+    }
+
+    /// `collect_alts` が真のときだけ、各ステップで消費した文字の代替キー候補から代替ひらがなを
+    /// 収集する（[`input_with_alts`](Self::input_with_alts) 用）。偽のときは従来の `consume`
+    /// とまったく同じ出力を返す。
+    fn consume_inner(&mut self, collect_alts: bool) -> (String, Vec<RomajiSoftAlt>) {
         let mut out = String::new();
+        let mut alts = Vec::new();
         loop {
             if self.pending.is_empty() {
                 break;
@@ -180,8 +263,7 @@ impl RomajiState {
 
             // 1. "n'" is ん
             if self.pending.len() >= 2 && self.pending.starts_with("n'") {
-                out.push('ん');
-                self.pending.drain(..2);
+                self.emit_step(2, "ん", &mut out, &mut alts, collect_alts);
                 continue;
             }
 
@@ -189,14 +271,12 @@ impl RomajiState {
             if self.pending.starts_with('n') && self.pending.len() >= 2 {
                 let next = self.pending.as_bytes()[1] as char;
                 if next == 'n' {
-                    out.push('ん');
-                    self.pending.drain(..2);
+                    self.emit_step(2, "ん", &mut out, &mut alts, collect_alts);
                     continue;
                 }
                 if !is_vowel(next) && next != 'y' {
                     // ん + consonant (shinbun: n b)
-                    out.push('ん');
-                    self.pending.drain(..1);
+                    self.emit_step(1, "ん", &mut out, &mut alts, collect_alts);
                     continue;
                 }
                 // "na" / "nya" ... fall through to the table
@@ -206,8 +286,7 @@ impl RomajiState {
             if self.pending.len() >= 2 {
                 let bytes = self.pending.as_bytes();
                 if bytes[0] == bytes[1] && is_sokuon_consonant(bytes[0] as char) {
-                    out.push('っ');
-                    self.pending.drain(..1);
+                    self.emit_step(1, "っ", &mut out, &mut alts, collect_alts);
                     continue;
                 }
             }
@@ -217,8 +296,7 @@ impl RomajiState {
             let mut matched = 0;
             for len in (1..=limit).rev() {
                 if let Some(kana) = kana_table().get(&self.pending[..len]) {
-                    out.push_str(kana);
-                    self.pending.drain(..len);
+                    self.emit_step(len, kana, &mut out, &mut alts, collect_alts);
                     matched = len;
                     break;
                 }
@@ -233,10 +311,73 @@ impl RomajiState {
             }
 
             // 6. Not a romaji sequence: pass the first character through
-            let first = self.pending.remove(0);
-            out.push(first);
+            let first = self.pending.as_bytes()[0] as char;
+            self.emit_step(1, &first.to_string(), &mut out, &mut alts, collect_alts);
         }
-        out
+        (out, alts)
+    }
+
+    /// `consume` の 1 ステップ分: 先頭の `drained` バイト（ASCII なので文字数と一致）を消費し、
+    /// `emitted` を出力へ追加する。
+    ///
+    /// `collect_alts` のときは、消費した文字群の代替キーを 1 文字だけ差し替えた raw 列を作り
+    /// （差し替え対象は ASCII 小文字のみ）、一時 [`RomajiState`] に流して得られるかなが
+    /// pending 空・非空・すべてひらがな・主出力と異なる場合だけ [`RomajiSoftAlt`] として集める。
+    /// `start`/`end` はこの呼び出しの主出力かな内での位置（char 添字）。
+    fn emit_step(
+        &mut self,
+        drained: usize,
+        emitted: &str,
+        out: &mut String,
+        alts: &mut Vec<RomajiSoftAlt>,
+        collect_alts: bool,
+    ) {
+        if !collect_alts {
+            self.pending.drain(..drained);
+            self.pending_alts.drain(..drained);
+            out.push_str(emitted);
+            return;
+        }
+        let start = out.chars().count();
+        let drained_chars: Vec<char> = self.pending[..drained].chars().collect();
+        let drained_alts: Vec<Vec<(char, i32)>> = self.pending_alts.drain(..drained).collect();
+        self.pending.drain(..drained);
+        out.push_str(emitted);
+        let end = start + emitted.chars().count();
+        // ひらがな（長音符含む）を出すステップだけが対象。ASCII のパススルーなどは除外する。
+        if !emitted.chars().all(is_hiragana) {
+            return;
+        }
+        if !drained_alts.iter().any(|entries| !entries.is_empty()) {
+            return;
+        }
+        for (i, entries) in drained_alts.iter().enumerate() {
+            if !drained_chars[i].is_ascii_lowercase() {
+                continue;
+            }
+            for &(alt_ch, penalty) in entries {
+                let mut raw_chars = drained_chars.clone();
+                raw_chars[i] = alt_ch;
+                let raw: String = raw_chars.into_iter().collect();
+                let mut temp = RomajiState::new();
+                let mut alt_kana = String::new();
+                for ch in raw.chars() {
+                    alt_kana.push_str(&temp.input(ch));
+                }
+                if !temp.is_empty() || alt_kana.is_empty() {
+                    continue;
+                }
+                if !alt_kana.chars().all(is_hiragana) || alt_kana == emitted {
+                    continue;
+                }
+                alts.push(RomajiSoftAlt {
+                    start,
+                    end,
+                    alt: alt_kana,
+                    penalty,
+                });
+            }
+        }
     }
 
     /// Text to display for the pending buffer.
@@ -258,11 +399,13 @@ impl RomajiState {
             String::new()
         };
         self.pending.clear();
+        self.pending_alts.clear();
         out
     }
 
     /// Removes the pending buffer and returns it verbatim.
     pub fn take_pending(&mut self) -> String {
+        self.pending_alts.clear();
         std::mem::take(&mut self.pending)
     }
 
@@ -275,9 +418,11 @@ impl RomajiState {
         }
         if self.pending == "nn" {
             self.pending.clear();
+            self.pending_alts.clear();
             return true;
         }
         self.pending.pop();
+        self.pending_alts.pop();
         true
     }
 
@@ -303,6 +448,9 @@ impl RomajiState {
             let candidate = &ascii_tail[ascii_tail.len() - len..];
             if is_reabsorbable_prefix(candidate) {
                 self.pending.push_str(candidate);
+                // 取り込んだ文字には代替キー情報が無いので、空エントリで長さを合わせる。
+                let synced_len = self.pending_alts.len() + candidate.len();
+                self.pending_alts.resize(synced_len, Vec::new());
                 reading.truncate(reading.len() - len);
                 return;
             }
@@ -532,5 +680,281 @@ mod tests {
         assert_eq!(state.pending_display(), "k");
         assert_eq!(state.take_pending(), "k");
         assert!(state.is_empty());
+    }
+
+    // --- input_with_alts（タッチ代替キー候補の追跡と代替ひらがなの出力） ---
+
+    #[test]
+    fn soft_alt_single_syllable() {
+        // k + e(alt: o, 900) → 主「け」、代替「こ」(0..1, 900)
+        let mut state = RomajiState::new();
+        let out = state.input_with_alts('k', &[]);
+        assert_eq!(out.kana, "");
+        assert!(out.alts.is_empty());
+
+        let out = state.input_with_alts('e', &[('o', 900)]);
+        assert_eq!(out.kana, "け");
+        assert_eq!(
+            out.alts,
+            vec![RomajiSoftAlt {
+                start: 0,
+                end: 1,
+                alt: "こ".to_string(),
+                penalty: 900,
+            }]
+        );
+    }
+
+    #[test]
+    fn soft_alt_tracks_earlier_keystroke() {
+        // s(alt: d, 800) + a → 主「さ」、代替「だ」(0..1, 800)
+        let mut state = RomajiState::new();
+        let out = state.input_with_alts('s', &[('d', 800)]);
+        assert_eq!(out.kana, "");
+        assert!(out.alts.is_empty());
+
+        let out = state.input_with_alts('a', &[]);
+        assert_eq!(out.kana, "さ");
+        assert_eq!(
+            out.alts,
+            vec![RomajiSoftAlt {
+                start: 0,
+                end: 1,
+                alt: "だ".to_string(),
+                penalty: 800,
+            }]
+        );
+    }
+
+    #[test]
+    fn soft_alt_covers_multi_char_kana() {
+        // k + y + a(alt: o, 900) → 主「きゃ」、代替「きょ」(0..2, 900)
+        let mut state = RomajiState::new();
+        state.input_with_alts('k', &[]);
+        state.input_with_alts('y', &[]);
+        let out = state.input_with_alts('a', &[('o', 900)]);
+        assert_eq!(out.kana, "きゃ");
+        assert_eq!(
+            out.alts,
+            vec![RomajiSoftAlt {
+                start: 0,
+                end: 2,
+                alt: "きょ".to_string(),
+                penalty: 900,
+            }]
+        );
+    }
+
+    #[test]
+    fn soft_alt_excludes_invalid_romaji() {
+        // 代替キーが不正なローマ字になり ASCII が残るものは除外される。
+        let mut state = RomajiState::new();
+        state.input_with_alts('k', &[('q', 100)]);
+        let out = state.input_with_alts('e', &[]);
+        assert_eq!(out.kana, "け");
+        assert!(out.alts.is_empty());
+
+        // 一時状態に pending が残るもの（促音の 1 文字消費など）も除外される。
+        let mut state = RomajiState::new();
+        state.input_with_alts('k', &[('s', 100)]);
+        let out = state.input_with_alts('k', &[]);
+        assert_eq!(out.kana, "っ");
+        assert!(out.alts.is_empty());
+    }
+
+    #[test]
+    fn soft_alt_dedupes_and_caps_at_three() {
+        // (start, end, alt) の重複は最小ペナルティだけが残る。
+        let mut state = RomajiState::new();
+        state.input_with_alts('k', &[('s', 500), ('s', 300)]);
+        let out = state.input_with_alts('a', &[]);
+        assert_eq!(out.kana, "か");
+        assert_eq!(
+            out.alts,
+            vec![RomajiSoftAlt {
+                start: 0,
+                end: 1,
+                alt: "さ".to_string(),
+                penalty: 300,
+            }]
+        );
+
+        // 1 回の入力あたり最大 3 件（ペナルティ昇順）に絞られる。
+        let mut state = RomajiState::new();
+        state.input_with_alts('k', &[('s', 100), ('t', 200), ('n', 300), ('h', 400), ('m', 500)]);
+        let out = state.input_with_alts('a', &[]);
+        assert_eq!(out.kana, "か");
+        let summary: Vec<(usize, usize, &str, i32)> = out
+            .alts
+            .iter()
+            .map(|a| (a.start, a.end, a.alt.as_str(), a.penalty))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![(0, 1, "さ", 100), (0, 1, "た", 200), (0, 1, "な", 300)]
+        );
+    }
+
+    #[test]
+    fn pending_alts_stay_in_sync() {
+        let mut state = RomajiState::new();
+        state.input_with_alts('s', &[('d', 800)]);
+        assert_eq!(state.pending_alts.len(), state.pending.len());
+
+        // backspace 後に古い pending_alts が残らない。
+        let mut state = RomajiState::new();
+        state.input_with_alts('k', &[('a', 500)]);
+        assert!(state.backspace());
+        assert!(state.pending.is_empty());
+        assert!(state.pending_alts.is_empty());
+        let out = state.input_with_alts('e', &[]);
+        assert_eq!(out.kana, "え");
+        assert!(out.alts.is_empty());
+
+        // reset 後もクリアされる。
+        let mut state = RomajiState::new();
+        state.input_with_alts('k', &[('a', 500)]);
+        state.reset();
+        assert!(state.pending.is_empty());
+        assert!(state.pending_alts.is_empty());
+        let out = state.input_with_alts('e', &[]);
+        assert_eq!(out.kana, "え");
+        assert!(out.alts.is_empty());
+
+        // take_pending 後もクリアされる。
+        let mut state = RomajiState::new();
+        state.input_with_alts('k', &[('a', 500)]);
+        assert_eq!(state.take_pending(), "k");
+        assert!(state.pending_alts.is_empty());
+        let out = state.input_with_alts('e', &[]);
+        assert_eq!(out.kana, "え");
+        assert!(out.alts.is_empty());
+
+        // flush 後もクリアされる。
+        let mut state = RomajiState::new();
+        state.input_with_alts('n', &[('m', 100)]);
+        assert_eq!(state.flush(), "ん");
+        assert!(state.pending_alts.is_empty());
+
+        // reabsorb_suffix で取り込んだ文字にも空エントリが付き長さが一致する。
+        let mut state = RomajiState::new();
+        let mut reading = "たいp".to_string();
+        state.reabsorb_suffix(&mut reading);
+        assert_eq!(reading, "たい");
+        assert_eq!(state.pending(), "p");
+        assert_eq!(state.pending_alts.len(), state.pending.len());
+        let out = state.input_with_alts('i', &[]);
+        assert_eq!(out.kana, "ぴ");
+        assert!(out.alts.is_empty());
+    }
+
+    #[test]
+    fn input_with_alts_passes_through_non_romaji_chars() {
+        // ローマ字以外の文字は pending／pending_alts を汚さずそのまま返る。
+        let mut state = RomajiState::new();
+        state.input_with_alts('k', &[('s', 100)]);
+        let out = state.input_with_alts('Ａ', &[('a', 100)]);
+        assert_eq!(out.kana, "Ａ");
+        assert!(out.alts.is_empty());
+        assert_eq!(state.pending(), "k");
+        assert_eq!(state.pending_alts.len(), 1);
+
+        // それまでに追跡していた代替キー候補は失われない。
+        let out = state.input_with_alts('a', &[]);
+        assert_eq!(out.kana, "か");
+        assert_eq!(
+            out.alts,
+            vec![RomajiSoftAlt {
+                start: 0,
+                end: 1,
+                alt: "さ".to_string(),
+                penalty: 100,
+            }]
+        );
+    }
+
+    #[test]
+    fn input_with_alts_without_alts_matches_input() {
+        // input(c) と input_with_alts(c, &[]).kana は常に一致する。
+        for text in [
+            "ka",
+            "konnnichiha",
+            "nihongo",
+            "kitte",
+            "gakkou",
+            "n'a",
+            "nn",
+            "nna",
+            "nnka",
+            "shinbun",
+            "kanji",
+            "tenki",
+            "nya",
+            "nyan",
+            "kko",
+            "sshi",
+            "ttsu",
+            "yya",
+            "wwa",
+            "xxa",
+            "matcha",
+            "tchi",
+            "tcho",
+            "tch",
+            "ca",
+            "ci",
+            "cu",
+            "ce",
+            "co",
+            "cha",
+            "cya",
+            "chotto",
+            "cco",
+            "ccha",
+            "zh",
+            "zj",
+            "zk",
+            "zl",
+            "-.,?!",
+            "[]/~",
+            "xya",
+            "ltu",
+            "fa",
+            "vu",
+            "thi",
+            "wha",
+            "wi",
+            "we",
+            "wyi",
+            "wye",
+            "q",
+            "kq",
+            "nk",
+            "n",
+            "a",
+            "isshuukannijou",
+            "gennin",
+            "tanni",
+            "honnyaku",
+            "nnya",
+        ] {
+            let mut via_input = RomajiState::new();
+            let mut via_alts = RomajiState::new();
+            let mut out_input = String::new();
+            let mut out_alts = String::new();
+            for c in text.chars() {
+                out_input.push_str(&via_input.input(c));
+                out_alts.push_str(&via_alts.input_with_alts(c, &[]).kana);
+            }
+            out_input.push_str(&via_input.flush());
+            out_alts.push_str(&via_alts.flush());
+            assert_eq!(out_input, out_alts, "kana mismatch for {text:?}");
+            assert_eq!(
+                via_input.pending(),
+                via_alts.pending(),
+                "pending mismatch for {text:?}"
+            );
+            assert_eq!(via_input, via_alts, "state mismatch for {text:?}");
+        }
     }
 }

@@ -17,7 +17,7 @@ pub use kana::{
     apply_dakuten, apply_handakuten, apply_small, cycle_kana_mark, undo_dakuten, undo_handakuten,
     undo_small, DAKUTEN, HANDAKUTEN,
 };
-pub use romaji::{is_romaji_char, RomajiState};
+pub use romaji::{is_romaji_char, RomajiOutput, RomajiSoftAlt, RomajiState};
 pub use segment_editor::{
     build_prefix_context, normalize_tail_segments, segment_index_for_surface_offset,
     PREFIX_CONTEXT_MAX_LEN,

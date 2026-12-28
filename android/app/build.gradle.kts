@@ -64,8 +64,8 @@ android {
         applicationId = "com.nayuta.ime"
         minSdk = 26
         targetSdk = 35
-        versionCode = 46
-        versionName = "0.3.20"
+        versionCode = 47
+        versionName = "0.3.21"
 
         // ONNX Runtime のネイティブライブラリを全 ABI 分入れると APK が膨らむため arm64 に絞る
         ndk {
@@ -96,6 +96,17 @@ android {
     }
 
     buildTypes {
+        // debug は release と別パッケージ（`com.nayuta.ime.debug`）にして同一端末で共存させる。
+        // 同じ applicationId のままだと、署名が違うぶん `adb install` が
+        // INSTALL_FAILED_UPDATE_INCOMPATIBLE で失敗し、release を消さないと入れ替えられない。
+        //
+        // `namespace` は `com.nayuta.ime` のまま据え置くので、JNI のエントリポイント名
+        // （`Java_com_nayuta_ime_rust_*`）と Manifest の相対クラス名は影響を受けない。
+        // 学習データ・設定（`filesDir`）はパッケージごとに独立する。
+        debug {
+            applicationIdSuffix = ".debug"
+            versionNameSuffix = "-debug"
+        }
         release {
             // 配布 APK を小さく保つため R8 とリソース縮小を有効にする。
             // JNI（NayutaRustBridge / ONNX Runtime）は proguard-rules.pro で keep する。

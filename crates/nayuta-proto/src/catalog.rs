@@ -273,6 +273,13 @@ impl SettingsCatalog {
                         Some("auto_user_dict"),
                     ),
                     toggle(
+                        "touch_typo_correction",
+                        "タッチの打ち間違いを補正",
+                        "キーの境界やフリック閾値際で打った文字を、代替候補つきで変換に反映します。",
+                        Common,
+                        Some("touch_typo_correction"),
+                    ),
+                    toggle(
                         "user_dict_prefer_top",
                         "登録語を先頭に固定",
                         "オン: すべての登録語を最優先します。オフ: 固有名詞・人名・地名だけを先頭に固定し、名詞・その他は文脈で並べ替えます。",

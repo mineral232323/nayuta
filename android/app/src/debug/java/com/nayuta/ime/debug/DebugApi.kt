@@ -11,6 +11,7 @@ import com.nayuta.ime.NayutaSettings
 import com.nayuta.ime.update.UpdateScheduler
 import com.nayuta.ime.TestInputActivity
 import com.nayuta.ime.keyboard.FlickDirection
+import com.nayuta.ime.keyboard.OneHandSide
 import java.io.ByteArrayOutputStream
 
 /**
@@ -97,6 +98,7 @@ class DebugApi(private val context: Context) {
         "long_press" -> gesture(args, defaultHoldMs = 600, forcedDirection = "center", distanceDp = 0.0)
         "double_tap" -> doubleTap(args)
         "swipe" -> swipe(args)
+        "one_handed" -> oneHanded(args)
         "rollover" -> rollover(args)
         "type" -> typeText(args)
         "press" -> press(args)
@@ -307,6 +309,28 @@ class DebugApi(private val context: Context) {
         )
     }
 
+    /**
+     * 片手モードの寄せ先を切り替える（`side`: `none` / `right` / `left`）。
+     *
+     * 設定画面から変えるのと同じ経路（`NayutaImeService.setOneHandSide`）を通す。
+     * 返り値は切替後のキーボードのジオメトリ（幅が詰まったことを座標で確認できる）。
+     */
+    private fun oneHanded(args: Json.Obj): Json.Obj {
+        val side = when ((args.string("side") ?: "none").lowercase()) {
+            "right" -> OneHandSide.RIGHT
+            "left" -> OneHandSide.LEFT
+            "none" -> OneHandSide.NONE
+            else -> throw DebugToolException(
+                "side が不正です: ${args.string("side")}",
+                code = "bad_argument",
+                hint = "none / right / left",
+            )
+        }
+        val service = service()
+        MainThread.run { service.setOneHandSide(side) }
+        return json("side" to side.name.lowercase(), "keyboard" to keyboardJson())
+    }
+
     /** 2 本指のロールオーバー（1 本目を離す前に 2 本目を置く）を再現する。 */
     private fun rollover(args: Json.Obj): Json.Obj {
         val view = KeyboardDriver.waitForView()
@@ -430,11 +454,21 @@ class DebugApi(private val context: Context) {
         code = "no_ime",
         hint = "nayuta doctor --fix で IME を有効化・選択してください",
         fix = listOf(
-            "adb shell ime enable com.nayuta.ime/.NayutaImeService",
-            "adb shell ime set com.nayuta.ime/.NayutaImeService",
+            "adb shell ime enable ${imeComponent()}",
+            "adb shell ime set ${imeComponent()}",
             "nayuta open",
         ),
     )
+
+    /**
+     * 実行中のパッケージの IME コンポーネント名。
+     *
+     * クラス名は namespace 基準（`com.nayuta.ime.NayutaImeService`）なので、
+     * `package/.Class` の相対表記は使えない（debug は applicationId が
+     * `com.nayuta.ime.debug` になるため）。完全修飾で返す。
+     */
+    private fun imeComponent(): String =
+        "${context.packageName}/${NayutaImeService::class.java.name}"
 
     // ------------------------------------------------------------------
     // 変換エンジン単体

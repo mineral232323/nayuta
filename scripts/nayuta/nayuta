@@ -31,9 +31,22 @@ REPO = Path(__file__).resolve().parents[2]
 SDK = REPO / ".android-sdk"
 ADB = SDK / "platform-tools" / "adb"
 
-PACKAGE = "com.nayuta.ime"
-IME_ID = f"{PACKAGE}/.NayutaImeService"
-ACTIVITY = f"{PACKAGE}/.TestInputActivity"
+# debug ビルドは release と共存させるため別パッケージ（`com.nayuta.ime.debug`）。
+# デバッグサーバは debug ビルドにしか入らないので、この CLI の既定はそちらを見る。
+# release 側を操作したいときは NAYUTA_PACKAGE=com.nayuta.ime を付ける。
+PACKAGE = os.environ.get("NAYUTA_PACKAGE", "com.nayuta.ime.debug")
+RELEASE_PACKAGE = "com.nayuta.ime"
+
+# クラス名はパッケージ相対（`com.nayuta.ime.debug/.NayutaImeService`）で書かない。
+# 相対指定は applicationId で解決されるため、`applicationIdSuffix = ".debug"` を
+# 付けた debug では `com.nayuta.ime.debug.NayutaImeService`（存在しない）になって
+# `ime enable` が "Unknown input method" で失敗する。実クラスは namespace
+# （`com.nayuta.ime`）基準なので、完全修飾で渡す。
+IME_CLASS = "com.nayuta.ime.NayutaImeService"
+ACTIVITY_CLASS = "com.nayuta.ime.TestInputActivity"
+IME_ID = f"{PACKAGE}/{IME_CLASS}"
+RELEASE_IME_ID = f"{RELEASE_PACKAGE}/{IME_CLASS}"
+ACTIVITY = f"{PACKAGE}/{ACTIVITY_CLASS}"
 APK = REPO / "android/app/build/outputs/apk/debug/app-debug.apk"
 SOCKET = "nayuta_debug"
 DEFAULT_PORT = 8765
@@ -213,6 +226,11 @@ def doctor(port: int, *, fix: bool = False, open_editor: bool = True) -> dict:
     if not pkg:
         return {"ok": False, "checks": checks, "actions": actions}
 
+    # 同一端末に release と debug が並んで入っているか（同居の確認）。
+    other = RELEASE_PACKAGE if PACKAGE != RELEASE_PACKAGE else f"{RELEASE_PACKAGE}.debug"
+    if adb("shell", "pm", "path", other, check=False).stdout.strip():
+        add("coexisting", True, f"{other} もインストール済み")
+
     enabled = adb("shell", "ime", "list", "-s", check=False).stdout
     is_enabled = IME_ID in enabled
     current = adb(
@@ -224,7 +242,9 @@ def doctor(port: int, *, fix: bool = False, open_editor: bool = True) -> dict:
     if fix and (not is_enabled or current != IME_ID):
         adb("shell", "ime", "enable", IME_ID, check=False)
         adb("shell", "ime", "set", IME_ID, check=False)
-        actions.append("enabled + selected Nayuta IME")
+        actions.append(f"enabled + selected {PACKAGE}")
+        if current == RELEASE_IME_ID:
+            actions.append(f"release 版から切り替えました（戻すなら: adb shell ime set {RELEASE_IME_ID}）")
 
     if fix and open_editor:
         adb("shell", "am", "start", "-n", ACTIVITY, check=False)
@@ -353,6 +373,10 @@ def _action(args, tool: str, payload: dict) -> int:
     result = call(tool, payload, port=port)
     print_json(result)
     return 0
+
+
+def cmd_one_hand(args) -> int:
+    return _action(args, "one_handed", {"side": args.side})
 
 
 def cmd_flick(args) -> int:
@@ -759,6 +783,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = add("segment", cmd_segment, "単語モードの区切りを動かす")
     p.add_argument("direction", choices=["left", "right"])
+
+    p = add("one-hand", cmd_one_hand, "片手モードの寄せ先を変える（none / right / left）")
+    p.add_argument("side", choices=["none", "right", "left"])
 
     p = add("open", cmd_open, "テスト入力画面を開く")
     p.add_argument(

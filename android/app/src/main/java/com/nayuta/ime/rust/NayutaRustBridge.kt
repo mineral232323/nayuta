@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.res.AssetFileDescriptor
 import android.content.res.AssetManager
 import android.util.Log
+import com.nayuta.ime.keyboard.SoftKeyAlt
 import java.io.File
 
 /**
@@ -985,6 +986,52 @@ object NayutaRustBridge {
 
         /** かな直接挿入。 */
         fun insertKana(text: String): String = variant("InsertKana", text)
+
+        /** 代替候補の並びを JSON の配列へ写す（`[{"text":"け","penalty":900}]`）。 */
+        private fun altsJson(alts: List<SoftKeyAlt>): List<Map<String, Any?>> =
+            alts.map { mapOf("text" to it.text, "penalty" to it.penalty) }
+
+        /**
+         * かな直接挿入（タッチ境界・フリック閾値際の代替候補付き）。
+         *
+         * `alts` が空のときは既存の [insertKana] と同じ JSON へフォールバックする。
+         */
+        fun insertKanaAmbiguous(primary: String, alts: List<SoftKeyAlt>): String {
+            if (alts.isEmpty()) return insertKana(primary)
+            return variant(
+                "InsertKanaAmbiguous",
+                mapOf(
+                    "primary" to primary,
+                    "alts" to altsJson(alts),
+                ),
+            )
+        }
+
+        /**
+         * 文字キー（タッチ境界際の代替候補付き）。
+         *
+         * `alts` が空のときは既存の [keyChar] と同じ JSON へフォールバックする。
+         */
+        fun keyCharAmbiguous(
+            ch: Char,
+            alts: List<SoftKeyAlt>,
+            shift: Boolean = false,
+            ctrl: Boolean = false,
+            alt: Boolean = false,
+            superKey: Boolean = false,
+        ): String {
+            if (alts.isEmpty()) return keyChar(ch, shift, ctrl, alt, superKey)
+            return variant(
+                "KeyAmbiguous",
+                mapOf(
+                    "key" to mapOf(
+                        "code" to mapOf("Char" to ch.toString()),
+                        "modifiers" to modifiers(shift, ctrl, alt, superKey),
+                    ),
+                    "alts" to altsJson(alts),
+                ),
+            )
+        }
 
         /** 「゛゜小」の巡回変換。 */
         val cycleKanaMark: String get() = unit("CycleKanaMark")

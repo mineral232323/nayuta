@@ -2,6 +2,7 @@ package com.nayuta.ime.keyboard
 
 import android.graphics.RectF
 import kotlin.math.abs
+import kotlin.math.min
 
 /**
  * QWERTY タッチエンジンが View 側に要求する機能。
@@ -14,6 +15,14 @@ interface QwertyTouchHost {
 
     /** 通常のキー文字入力。 */
     fun onEmitText(text: String)
+
+    /**
+     * キー境界際のタップで代替候補があるときの文字入力。
+     * 既定は [onEmitText] へフォールバックする（代替候補を使わないホスト向け）。
+     */
+    fun onEmitTextAmbiguous(primary: String, alts: List<SoftKeyAlt>) {
+        onEmitText(primary)
+    }
 
     /** 長押しポップアップから選ばれた文字の入力。 */
     fun onEmitPopupText(text: String)
@@ -281,7 +290,7 @@ class QwertyTouchEngine(
                 host.onEmitPopupText(items[index])
             }
 
-            state.isPressed -> commitKey(state.pressedRow, state.pressedCol, eventTimeMs, layout)
+            state.isPressed -> commitKey(state.pressedRow, state.pressedCol, eventTimeMs, layout, x, y, keyRects)
         }
 
         resetTransient()
@@ -368,14 +377,33 @@ class QwertyTouchEngine(
         }
     }
 
-    /** 押下キーを確定して入力を発火する。Shift のダブルタップは CapsLock になる。 */
-    private fun commitKey(row: Int, col: Int, eventTimeMs: Long, layout: KeyboardLayout) {
+    /**
+     * 押下キーを確定して入力を発火する。Shift のダブルタップは CapsLock になる。
+     *
+     * [upX] / [upY] / [keyRects] が渡されたとき（[onUp] からの確定）は、
+     * 離した位置がキー境界際なら隣接キーの代替候補も一緒に通知する。
+     * 座標のない呼び出し（ロールオーバー確定など）では従来どおり [QwertyTouchHost.onEmitText] だけになる。
+     */
+    private fun commitKey(
+        row: Int,
+        col: Int,
+        eventTimeMs: Long,
+        layout: KeyboardLayout,
+        upX: Float? = null,
+        upY: Float? = null,
+        keyRects: List<List<RectF>>? = null,
+    ) {
         when (val key = keyAt(layout, row, col)) {
             is FlickKey -> {
                 lastTapRow = -1
                 lastTapCol = -1
                 lastTapTimeMs = 0L
-                host.onEmitText(key.center)
+                val alts = boundaryAltTexts(key, row, col, layout, upX, upY, keyRects)
+                if (alts.isEmpty()) {
+                    host.onEmitText(key.center)
+                } else {
+                    host.onEmitTextAmbiguous(key.center, alts)
+                }
             }
 
             is FunctionKey -> {
@@ -398,6 +426,47 @@ class QwertyTouchEngine(
 
             is SpacerKey, null -> Unit
         }
+    }
+
+    /**
+     * 離した位置がキー境界際だったときの隣接 [FlickKey] の代替文字（center・最大 2 件）。
+     *
+     * 座標が渡されない呼び出しでは空を返す。primary と同じ文字・空文字は除き、
+     * 文字ごとの最小ペナルティで重複を畳んでペナルティ昇順に並べる。
+     */
+    private fun boundaryAltTexts(
+        key: FlickKey,
+        row: Int,
+        col: Int,
+        layout: KeyboardLayout,
+        upX: Float?,
+        upY: Float?,
+        keyRects: List<List<RectF>>?,
+    ): List<SoftKeyAlt> {
+        if (upX == null || upY == null || keyRects == null) return emptyList()
+        val rect = keyRects.getOrNull(row)?.getOrNull(col) ?: return emptyList()
+        val marginPx = min(rect.width(), rect.height()) * BOUNDARY_MARGIN_RATIO
+        val byText = LinkedHashMap<String, Int>()
+        for ((pos, penalty) in KeyHitTester.boundaryAlternatives(
+            x = upX,
+            y = upY,
+            primaryRow = row,
+            primaryCol = col,
+            layout = layout,
+            keyRects = keyRects,
+            marginPx = marginPx,
+        )) {
+            val altKey = layout.rows.getOrNull(pos.first)?.keys?.getOrNull(pos.second) as? FlickKey
+                ?: continue
+            val text = altKey.center
+            if (text.isEmpty() || text == key.center) continue
+            val prev = byText[text]
+            if (prev == null || penalty < prev) byText[text] = penalty
+        }
+        return byText.entries
+            .sortedBy { it.value }
+            .take(MAX_BOUNDARY_ALTS)
+            .map { SoftKeyAlt(it.key, it.value) }
     }
 
     // ------------------------------------------------------------------
@@ -547,6 +616,12 @@ class QwertyTouchEngine(
 
         /** `KeyHitTester.hitTestQwerty` の最大スナップ距離（dp）。 */
         const val HIT_SNAP_MAX_DP = 24f
+
+        /** 境界タップの代替候補を調べる余白（キー矩形の短い辺の何倍か）。 */
+        const val BOUNDARY_MARGIN_RATIO = 0.28f
+
+        /** 境界タップの代替候補の最大件数。 */
+        const val MAX_BOUNDARY_ALTS = 2
 
         /** ポップアップを画面端から離す余白（dp）。 */
         const val POPUP_EDGE_PADDING_DP = 4f

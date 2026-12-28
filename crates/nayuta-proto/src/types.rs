@@ -12,8 +12,10 @@ use crate::config::NayutaConfig;
 ///
 /// `postcard` は列挙体・構造体をフィールド順で符号化するため、バリアントやフィールドを
 /// 足したときはバージョンを上げて双方の不一致を `Hello` で検知する。6 は
-/// `SessionAction::inhibit_learning` の追加（5 は 0.3.5 / 0.3.6 系の統一）。
-pub const PROTOCOL_VERSION: u32 = 6;
+/// `SessionAction::inhibit_learning` の追加（5 は 0.3.5 / 0.3.6 系の統一）。7 は
+/// `InputAction::InsertKanaAmbiguous` / `InputAction::KeyAmbiguous`（と [`SoftKeyAlt`]）および
+/// `NayutaConfig::touch_typo_correction` の追加（タッチ曖昧打鍵への対応）。
+pub const PROTOCOL_VERSION: u32 = 7;
 
 /// Largest accepted `postcard` payload, in bytes. Larger frames are rejected and the connection
 /// dropped.
@@ -266,6 +268,15 @@ impl UserDictEntry {
     }
 }
 
+/// タッチ境界やフリック閾値際の打鍵に伴う代替文字候補。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SoftKeyAlt {
+    /// 代替文字（かな 1 文字または英字 1 文字）。
+    pub text: String,
+    /// 辞書コストへ加算するタッチペナルティ（1/100 nat 相当、正の値）。
+    pub penalty: i32,
+}
+
 /// 論理入力アクション。
 ///
 /// Desktop の物理キーボードと Android のソフトキーボード（フリックかな / QWERTY）を同じ
@@ -316,6 +327,20 @@ pub enum InputAction {
     ApplySmall,
     /// 注目文節の表記だけを候補から差し替える（文節変換中は全文確定せず留まる、タッチ UI 用）。
     ReplaceSegmentCandidate(usize),
+    /// ソフトキーボードからの曖昧かな直接挿入（主文字 + タッチ代替候補）。
+    InsertKanaAmbiguous {
+        /// 主文字（かな 1 文字）。
+        primary: String,
+        /// タッチ境界・フリック閾値際の代替候補。
+        alts: Vec<SoftKeyAlt>,
+    },
+    /// ソフトキーボードからの曖昧ローマ字キー（主キー + タッチ代替候補）。
+    KeyAmbiguous {
+        /// 主キー。
+        key: KeyEvent,
+        /// タッチ境界・フリック閾値際の代替候補。
+        alts: Vec<SoftKeyAlt>,
+    },
 }
 
 /// セッションへ流す 1 つの論理アクションと、その時点の周辺テキスト。
@@ -759,12 +784,67 @@ mod tests {
             InputAction::RecordAcceptedEnglish("hello".to_string()),
             InputAction::ApplySmall,
             InputAction::ReplaceSegmentCandidate(2),
+            InputAction::InsertKanaAmbiguous {
+                primary: "く".to_string(),
+                alts: vec![SoftKeyAlt {
+                    text: "け".to_string(),
+                    penalty: 900,
+                }],
+            },
+            InputAction::KeyAmbiguous {
+                key: KeyEvent::ch('k'),
+                alts: vec![SoftKeyAlt {
+                    text: "j".to_string(),
+                    penalty: 950,
+                }],
+            },
         ];
-        assert_eq!(actions.len(), 16);
-        // 15 バリアント + `Key` の別表現 1 つ。
+        assert_eq!(actions.len(), 18);
+        // 17 バリアント + `Key` の別表現 1 つ。
         for action in actions {
             postcard_round_trip(action);
         }
+    }
+
+    /// Android のソフトキーボードと JSON 形式を一致させるため、新しい曖昧打鍵
+    /// バリアントの JSON 表現を固定する。
+    #[test]
+    fn ambiguous_input_actions_match_the_android_json_shape() {
+        let insert = InputAction::InsertKanaAmbiguous {
+            primary: "く".to_string(),
+            alts: vec![SoftKeyAlt {
+                text: "け".to_string(),
+                penalty: 900,
+            }],
+        };
+        let json = serde_json::to_string(&insert).expect("encode");
+        assert_eq!(
+            json,
+            r#"{"InsertKanaAmbiguous":{"primary":"く","alts":[{"text":"け","penalty":900}]}}"#
+        );
+        let decoded: InputAction = serde_json::from_str(&json).expect("decode");
+        assert_eq!(decoded, insert);
+
+        let key = InputAction::KeyAmbiguous {
+            key: KeyEvent::ch('k'),
+            alts: vec![SoftKeyAlt {
+                text: "j".to_string(),
+                penalty: 950,
+            }],
+        };
+        let json = serde_json::to_string(&key).expect("encode");
+        assert_eq!(
+            json,
+            r#"{"KeyAmbiguous":{"key":{"code":{"Char":"k"},"modifiers":{"shift":false,"ctrl":false,"alt":false,"super_key":false}},"alts":[{"text":"j","penalty":950}]}}"#
+        );
+        let decoded: InputAction = serde_json::from_str(&json).expect("decode");
+        assert_eq!(decoded, key);
+
+        // `SoftKeyAlt` 単体も postcard で往復できる。
+        postcard_round_trip(SoftKeyAlt {
+            text: "け".to_string(),
+            penalty: 900,
+        });
     }
 
     #[test]

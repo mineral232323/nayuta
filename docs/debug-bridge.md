@@ -36,6 +36,28 @@ MCP ではなく素の HTTP + JSON にしてある。MCP クライアントか�
 
 release APK のサイズ・権限・挙動は変わらない。
 
+### release と同居させる
+
+debug は `com.nayuta.ime.debug` という別パッケージで入るので、release を残したまま
+同じ端末に入れられる。以前は同じ applicationId だったため、署名が違うぶん
+`adb install` が `INSTALL_FAILED_UPDATE_INCOMPATIBLE` で失敗し、release を消してから
+入れ直す必要があった。
+
+| ビルド | applicationId | 表示名 | デバッグ API |
+|---|---|---|---|
+| release | `com.nayuta.ime` | Nayuta | 無し |
+| debug | `com.nayuta.ime.debug` | Nayuta (debug) | 有り |
+
+- `namespace` は `com.nayuta.ime` のままなので、JNI のエントリポイント名
+  （`Java_com_nayuta_ime_rust_*`）と Manifest の相対クラス名は変わらない
+- 学習データ・設定（`filesDir`）はパッケージごとに独立する。debug 側は学習し直し
+- **両方の IME を同時には使えない**。デバッグ API は debug の IME が選択されている
+  ときだけ動くので `nayuta start` は debug に切り替える。普段使いへ戻すときは
+  `adb shell ime set com.nayuta.ime/.NayutaImeService`
+- CLI の既定パッケージは debug。release 側を触るときは `NAYUTA_PACKAGE=com.nayuta.ime`
+- ローカルの keystore 無しでビルドした release APK は debug 署名になるため、配布 APK
+  とは入れ替えできない（別パッケージの debug とは無関係の落とし穴）
+
 ## 3. 起動
 
 ```bash
@@ -51,8 +73,8 @@ adb install -r android/app/build/outputs/apk/debug/app-debug.apk
 
 1. `adb devices` で端末を確認
 2. パッケージが無ければ debug APK をインストール
-3. `adb shell ime enable com.nayuta.ime/.NayutaImeService`
-4. `adb shell ime set com.nayuta.ime/.NayutaImeService`
+3. `adb shell ime enable com.nayuta.ime.debug/com.nayuta.ime.NayutaImeService`
+4. `adb shell ime set com.nayuta.ime.debug/com.nayuta.ime.NayutaImeService`
 5. `TestInputActivity` を開く（個人情報を含むアプリを使わないため）
 6. `adb forward tcp:8765 localabstract:nayuta_debug`
 7. `/v1/doctor` が通るまで待つ

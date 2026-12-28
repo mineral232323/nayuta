@@ -1,0 +1,14 @@
+{
+  "name": "片手入力の斜めをタップとして扱う",
+  "description": "軸が拮抗する斜めの移動（45 度の前後）は、誤った方向へ倒さずタップ（中央の文字）にする。片手の親指は弧を描いて流れるため、斜めは「狙いが定まっていない」とみなす。軸が離れていれば斜めでも方向が決まる。",
+  "steps": [
+    {"set": {"live_delay_ms": 0}},
+    {"clear": true},
+    {"press": "KANA_TOGGLE"},
+    {"swipe": {"key": "か", "dx_dp": 20, "dy_dp": 21, "steps": 2}},
+    {"expect": {"reading": "か"}},
+    {"clear": true},
+    {"swipe": {"key": "か", "dx_dp": 20, "dy_dp": 30, "steps": 2}},
+    {"expect": {"reading": "こ"}}
+  ]
+}

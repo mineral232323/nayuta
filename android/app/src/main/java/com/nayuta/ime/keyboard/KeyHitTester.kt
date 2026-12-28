@@ -3,6 +3,8 @@ package com.nayuta.ime.keyboard
 import android.graphics.RectF
 import kotlin.math.abs
 import kotlin.math.hypot
+import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
  * キーボード座標から対象キー `(row, col)` を特定するヒットテスター。
@@ -162,5 +164,64 @@ object KeyHitTester {
             else -> 0f
         }
         return hypot(dx, dy)
+    }
+
+    /**
+     * キー境界際のタップに対する代替キー候補を返す。
+     *
+     * `(x, y)` が primary 矩形の内側で全辺から [marginPx] 以上離れていれば
+     * 境界際ではないので即空を返す。そうでないとき、primary 以外の [FlickKey]
+     * （[SpacerKey] / [FunctionKey] は除外）について `(x, y)` からそのキー矩形
+     * までの距離 `edge` を測り、`edge <= marginPx` かつ
+     * `edge - primaryEdge <= marginPx`（`primaryEdge` は primary 矩形までの距離）の
+     * キーを距離昇順で最大 [maxAlts] 件返す。ペナルティは `edge` を
+     * `0..marginPx` で [minPenalty]..[maxPenalty] へ線形補間する（近いほど低い）。
+     *
+     * 戻り値は `((row, col) to penalty)` の並び。文字への変換は呼び出し側が行う。
+     */
+    fun boundaryAlternatives(
+        x: Float,
+        y: Float,
+        primaryRow: Int,
+        primaryCol: Int,
+        layout: KeyboardLayout,
+        keyRects: List<List<RectF>>,
+        marginPx: Float,
+        maxAlts: Int = 2,
+        minPenalty: Int = 700,
+        maxPenalty: Int = 1800,
+    ): List<Pair<Pair<Int, Int>, Int>> {
+        if (marginPx <= 0f || maxAlts <= 0) return emptyList()
+        val primaryRect = keyRects.getOrNull(primaryRow)?.getOrNull(primaryCol)
+            ?: return emptyList()
+        // primary の内側で全辺から marginPx 以上離れていれば境界際ではない。
+        if (primaryRect.contains(x, y)) {
+            val edgeDistance = min(
+                min(x - primaryRect.left, primaryRect.right - x),
+                min(y - primaryRect.top, primaryRect.bottom - y),
+            )
+            if (edgeDistance >= marginPx) return emptyList()
+        }
+        val primaryEdge = distanceToRect(x, y, primaryRect)
+        val found = ArrayList<Pair<Pair<Int, Int>, Float>>()
+        for (row in keyRects.indices) {
+            val rects = keyRects[row]
+            val keys = layout.rows.getOrNull(row)?.keys ?: continue
+            for (col in rects.indices) {
+                if (row == primaryRow && col == primaryCol) continue
+                if (keys.getOrNull(col) !is FlickKey) continue
+                val edge = distanceToRect(x, y, rects[col])
+                if (edge > marginPx) continue
+                if (edge - primaryEdge > marginPx) continue
+                found.add((row to col) to edge)
+            }
+        }
+        return found
+            .sortedBy { it.second }
+            .take(maxAlts)
+            .map { (pos, edge) ->
+                val t = (edge / marginPx).coerceIn(0f, 1f)
+                pos to (minPenalty + (maxPenalty - minPenalty) * t).roundToInt()
+            }
     }
 }

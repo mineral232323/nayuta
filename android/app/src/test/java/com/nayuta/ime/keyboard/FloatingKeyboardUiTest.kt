@@ -2,8 +2,11 @@ package com.nayuta.ime.keyboard
 
 import android.inputmethodservice.InputMethodService
 import android.os.SystemClock
+import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewGroup
+import android.widget.FrameLayout
 import com.nayuta.ime.NayutaImeTestHarness
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -173,6 +176,58 @@ class FloatingKeyboardUiTest {
         }
     }
 
+    @Test
+    fun `WindowStateStore は片手モードの寄せ先を保存復元する`() {
+        val store = KeyboardWindowStateStore(RuntimeEnvironment.getApplication())
+        store.save(KeyboardWindowState(oneHandSide = OneHandSide.RIGHT))
+        assertEquals(OneHandSide.RIGHT, store.load().oneHandSide)
+        store.save(KeyboardWindowState(oneHandSide = OneHandSide.LEFT))
+        assertEquals(OneHandSide.LEFT, store.load().oneHandSide)
+        store.save(KeyboardWindowState())
+        assertEquals(OneHandSide.NONE, store.load().oneHandSide)
+    }
+
+    @Test
+    fun `片手モードはカードを狭めて親指の側へ寄せる`() {
+        val harness = NayutaImeTestHarness()
+        harness.setUp()
+        try {
+            val service = harness.service
+            val root = service.onCreateInputView()
+            root.measure(
+                View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(2000, View.MeasureSpec.EXACTLY),
+            )
+            root.layout(0, 0, 1080, 2000)
+            val card = (root as ViewGroup).getChildAt(0)
+            val density = root.resources.displayMetrics.density
+
+            // 通常は全幅・中央。
+            assertEquals(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                card.layoutParams.width,
+            )
+
+            service.setOneHandSide(OneHandSide.RIGHT)
+            val right = card.layoutParams as FrameLayout.LayoutParams
+            assertEquals(TabletLayoutPolicy.oneHandWidthPx(1080, density), right.width)
+            assertEquals(Gravity.BOTTOM or Gravity.END, right.gravity)
+
+            service.setOneHandSide(OneHandSide.LEFT)
+            val left = card.layoutParams as FrameLayout.LayoutParams
+            assertEquals(Gravity.BOTTOM or Gravity.START, left.gravity)
+
+            // オフに戻すと全幅へ戻る。
+            service.setOneHandSide(OneHandSide.NONE)
+            assertEquals(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                card.layoutParams.width,
+            )
+        } finally {
+            harness.tearDown()
+        }
+    }
+
     private fun dispatchTouch(
         view: View,
         action: Int,
@@ -180,8 +235,7 @@ class FloatingKeyboardUiTest {
         eventTime: Long,
         x: Float,
         y: Float,
-    ) {
-        val event = MotionEvent.obtain(downTime, eventTime, action, x, y, 0)
+    ) {        val event = MotionEvent.obtain(downTime, eventTime, action, x, y, 0)
         try {
             view.dispatchTouchEvent(event)
         } finally {

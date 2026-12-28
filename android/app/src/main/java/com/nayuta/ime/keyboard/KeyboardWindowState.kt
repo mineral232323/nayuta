@@ -3,6 +3,24 @@ package com.nayuta.ime.keyboard
 import android.content.Context
 import android.content.SharedPreferences
 
+/** 片手モードの寄せ先。 */
+enum class OneHandSide {
+    /** 通常（全幅）。 */
+    NONE,
+
+    /** 右寄せ（右手の親指で打つ）。 */
+    RIGHT,
+
+    /** 左寄せ（左手の親指で打つ）。 */
+    LEFT,
+    ;
+
+    companion object {
+        /** 保存値（[ordinal]）から復元する。範囲外は [NONE]。 */
+        fun of(value: Int): OneHandSide = entries.getOrNull(value) ?: NONE
+    }
+}
+
 /**
  * キーボードのウィンドウ配置状態（Android 固有の表示・ジェスチャー状態）。
  *
@@ -15,7 +33,19 @@ data class KeyboardWindowState(
     val floatingHeightScale: Float = TabletLayoutPolicy.DEFAULT_FLOATING_HEIGHT_SCALE,
     val portraitPosition: NormalizedFloatingPosition = DEFAULT_POSITION,
     val landscapePosition: NormalizedFloatingPosition = DEFAULT_POSITION,
+    /**
+     * 片手モードの寄せ先。
+     *
+     * フローティングとは排他の「下端に寄せたまま幅を詰める」配置。フローティング中は
+     * そちらが優先される（[oneHandedActive] が false になる）が、設定値は残す。
+     */
+    val oneHandSide: OneHandSide = OneHandSide.NONE,
 ) {
+
+    /** 実際に片手モードで描くか（フローティング中はフローティングが優先）。 */
+    val oneHandedActive: Boolean
+        get() = !floating && oneHandSide != OneHandSide.NONE
+
     /** 画面の向きに応じたフローティング位置を返す。 */
     fun positionFor(isLandscape: Boolean): NormalizedFloatingPosition =
         if (isLandscape) landscapePosition else portraitPosition
@@ -77,6 +107,7 @@ class KeyboardWindowStateStore(context: Context) {
             floatingHeightScale = heightScale,
             portraitPosition = readPosition(KEY_PORTRAIT_X, KEY_PORTRAIT_BOTTOM),
             landscapePosition = readPosition(KEY_LANDSCAPE_X, KEY_LANDSCAPE_BOTTOM),
+            oneHandSide = OneHandSide.of(prefs.getInt(KEY_ONE_HAND_SIDE, OneHandSide.NONE.ordinal)),
         )
     }
 
@@ -89,6 +120,7 @@ class KeyboardWindowStateStore(context: Context) {
             .putFloat(KEY_PORTRAIT_BOTTOM, state.portraitPosition.bottomRatio)
             .putFloat(KEY_LANDSCAPE_X, state.landscapePosition.xRatio)
             .putFloat(KEY_LANDSCAPE_BOTTOM, state.landscapePosition.bottomRatio)
+            .putInt(KEY_ONE_HAND_SIDE, state.oneHandSide.ordinal)
             .apply()
     }
 
@@ -109,5 +141,6 @@ class KeyboardWindowStateStore(context: Context) {
         const val KEY_PORTRAIT_BOTTOM = "portrait_bottom"
         const val KEY_LANDSCAPE_X = "landscape_x"
         const val KEY_LANDSCAPE_BOTTOM = "landscape_bottom"
+        const val KEY_ONE_HAND_SIDE = "one_hand_side"
     }
 }

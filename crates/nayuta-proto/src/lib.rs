@@ -39,8 +39,8 @@ pub use exclusion::{AppExclusions, MAX_EXCLUSIONS};
 pub use keymap::{Action, Binding, Chord, Ctx, KeyName, Keymap, Resolution};
 pub use types::{
     CandidateItem, CandidateList, EngineStatus, InputAction, InputMode, KeyCode, KeyEvent,
-    Modifiers, PreeditSpan, PreeditStyle, Request, Response, SessionAction, SessionId, UiUpdate,
-    UserDictEntry, UserPos, MAX_FRAME_SIZE, PROTOCOL_VERSION,
+    Modifiers, PreeditSpan, PreeditStyle, Request, Response, SessionAction, SessionId, SoftKeyAlt,
+    UiUpdate, UserDictEntry, UserPos, MAX_FRAME_SIZE, PROTOCOL_VERSION,
 };
 
 /// Application/release version (from `NAYUTA_VERSION` at build time, falling back to crate version).

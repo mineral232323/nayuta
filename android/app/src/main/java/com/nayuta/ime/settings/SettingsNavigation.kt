@@ -292,6 +292,13 @@ object SettingsNavigation {
     val FLICK_SENSITIVITY_LABELS =
         listOf("とても低い", "低い", "標準", "高い", "とても高い")
 
+    /**
+     * 片手モードの選択肢。
+     *
+     * 保存値は [com.nayuta.ime.keyboard.OneHandSide] の ordinal なので、並び順を変えてはいけない。
+     */
+    val ONE_HAND_LABELS = listOf("オフ", "右寄せ（右手）", "左寄せ（左手）")
+
     /** 外観。 */
     val THEME_LABELS = listOf("システム", "ライト", "ダーク")
 

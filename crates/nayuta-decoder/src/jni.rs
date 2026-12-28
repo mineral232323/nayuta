@@ -532,6 +532,7 @@ mod tests {
                     sem_id: 0,
                     unknown: false,
                     surface: "税金".to_string(),
+                    matched_reading: None,
                 },
                 DecodedEdgeInfo {
                     start: 3,
@@ -543,6 +544,7 @@ mod tests {
                     sem_id: -1,
                     unknown: false,
                     surface: "を".to_string(),
+                    matched_reading: None,
                 },
             ],
             total_score: -1234.5,

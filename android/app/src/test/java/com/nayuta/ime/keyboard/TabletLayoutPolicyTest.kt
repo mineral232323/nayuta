@@ -138,4 +138,38 @@ class TabletLayoutPolicyTest {
             TabletLayoutPolicy.settingsContentWidthPx(tabletW, density),
         )
     }
+
+    @Test
+    fun `片手モードの幅は画面幅の 85 パーセントで上限 460dp`() {
+        val density = 3f
+        val phoneW = (360f * density).toInt()
+        // 360dp → 306dp（キー幅は 76 → 63dp、左端の列は右端から 302 → 256dp）
+        assertEquals((306f * density).toInt(), TabletLayoutPolicy.oneHandWidthPx(phoneW, density))
+        // 大画面は間延びしないよう 460dp で頭打ち
+        assertEquals(
+            (TabletLayoutPolicy.ONE_HAND_MAX_WIDTH_DP * density).toInt(),
+            TabletLayoutPolicy.oneHandWidthPx((1280f * density).toInt(), density),
+        )
+        // 不正な入力では 0（呼び出し側は全幅へフォールバックする）
+        assertEquals(0, TabletLayoutPolicy.oneHandWidthPx(0, density))
+        assertEquals(0, TabletLayoutPolicy.oneHandWidthPx(phoneW, 0f))
+    }
+
+    @Test
+    fun `片手モードは幅を詰めたぶん行の高さを上げる`() {
+        // 58dp × 1.1。キー面積の減少を縦で補う。
+        assertEquals(63.8f, TabletLayoutPolicy.oneHandRowUnitDp(58f), 0.1f)
+    }
+
+    @Test
+    fun `片手モードはフローティングと排他で判定される`() {
+        assertFalse(KeyboardWindowState().oneHandedActive)
+        assertTrue(KeyboardWindowState(oneHandSide = OneHandSide.RIGHT).oneHandedActive)
+        // フローティング中はフローティングが優先される（設定値は残る）
+        assertFalse(
+            KeyboardWindowState(floating = true, oneHandSide = OneHandSide.LEFT).oneHandedActive,
+        )
+        assertEquals(OneHandSide.LEFT, OneHandSide.of(OneHandSide.LEFT.ordinal))
+        assertEquals(OneHandSide.NONE, OneHandSide.of(99))
+    }
 }

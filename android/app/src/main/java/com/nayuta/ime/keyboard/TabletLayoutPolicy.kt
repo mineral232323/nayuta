@@ -63,6 +63,20 @@ object TabletLayoutPolicy {
     /** フローティングカードの既定位置（下部からの余白 dp）。 */
     const val FLOATING_DEFAULT_BOTTOM_MARGIN_DP = 20f
 
+    /**
+     * 片手モードの幅（ウィンドウ幅に対する比率）。
+     *
+     * 幅を詰めるとキーも小さくなるが、親指の可動域へ寄せる効果のほうが大きい。
+     * 360dp 幅の端末なら 306dp（キーは 76 → 63dp、左端の列は右端から 302 → 256dp）。
+     */
+    const val ONE_HAND_WIDTH_RATIO = 0.85f
+
+    /** 片手モードの幅の上限（dp）。タブレットで間延びしないよう頭打ちにする。 */
+    const val ONE_HAND_MAX_WIDTH_DP = 460f
+
+    /** 片手モードの高さ倍率。幅を詰めたぶん縦で補う。 */
+    const val ONE_HAND_HEIGHT_SCALE = 1.1f
+
     /** フローティングカードの角丸（dp）。 */
     const val FLOATING_CORNER_RADIUS_DP = 20f
 
@@ -105,6 +119,25 @@ object TabletLayoutPolicy {
     /** フローティング時の 1 行単位の高さ（dp）。 */
     fun floatingRowUnitDp(baseRowUnitDp: Float, heightScale: Float): Float =
         (baseRowUnitDp * clampFloatingHeightScale(heightScale)).coerceIn(36f, 68f)
+
+    /**
+     * 片手モードのカード幅（px）。
+     *
+     * 画面幅に対する比率で決め、（プレビュー用ではなく）実際に指が届く幅にする。
+     * 大画面では [ONE_HAND_MAX_WIDTH_DP] で頭打ちにする。
+     */
+    fun oneHandWidthPx(containerWidthPx: Int, density: Float): Int {
+        if (containerWidthPx <= 0 || density <= 0f) return 0
+        val screenWidthDp = containerWidthPx / density
+        val widthDp = (screenWidthDp * ONE_HAND_WIDTH_RATIO)
+            .coerceAtMost(ONE_HAND_MAX_WIDTH_DP)
+            .coerceAtMost(screenWidthDp)
+        return (widthDp * density).toInt().coerceIn(0, containerWidthPx)
+    }
+
+    /** 片手モードの 1 行単位の高さ（dp）。幅を詰めたぶん縦で補う。 */
+    fun oneHandRowUnitDp(baseRowUnitDp: Float): Float =
+        floatingRowUnitDp(baseRowUnitDp, ONE_HAND_HEIGHT_SCALE)
 
     /**
      * フローティングカードの左上座標を正規化比率から計算し、画面内へクランプする。
