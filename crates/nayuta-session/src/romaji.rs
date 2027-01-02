@@ -21,7 +21,7 @@ pub fn is_romaji_char(c: char) -> bool {
     if c.is_ascii_lowercase() {
         return true;
     }
-    matches!(c, '\'' | '-' | '.' | ',' | '?' | '!' | '[' | ']' | '/' | '~')
+    matches!(c, '\'' | '-' | '.' | ',' | '?' | '!' | '[' | ']' | '(' | ')' | '/' | '~')
 }
 
 fn is_vowel(c: char) -> bool {
@@ -50,7 +50,7 @@ fn kana_table() -> &'static HashMap<&'static str, &'static str> {
             ("a", "あ"), ("i", "い"), ("u", "う"), ("e", "え"), ("o", "お"),
             // Symbols
             ("-", "ー"), (".", "。"), (",", "、"), ("?", "？"), ("!", "！"),
-            ("[", "「"), ("]", "」"), ("/", "・"), ("~", "〜"),
+            ("[", "「"), ("]", "」"), ("(", "（"), (")", "）"), ("/", "・"), ("~", "〜"),
             // Vim-style arrows
             ("zh", "←"), ("zj", "↓"), ("zk", "↑"), ("zl", "→"),
             // か行 / が行
@@ -613,6 +613,7 @@ mod tests {
     fn symbol_keys() {
         assert_eq!(converted("-.,?!"), "ー。、？！");
         assert_eq!(converted("[]/~"), "「」・〜");
+        assert_eq!(converted("()"), "（）");
     }
 
     #[test]

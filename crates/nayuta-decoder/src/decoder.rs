@@ -81,8 +81,10 @@ const NUMERAL_TOKENS: &[(&str, u64)] = &[
     ("ひゃく", 100),
     ("びゃく", 100),
     ("ぴゃく", 100),
+    ("ろっぴゃく", 600),
+    ("はっぴゃく", 800),
     ("せん", 1000),
-    ("ぜん", 1000),
+    ("さんぜん", 3000),
     ("まん", 10000),
 ];
 
@@ -121,7 +123,10 @@ fn is_numeral_follower(rest: &str) -> bool {
 /// Two-digit sequential reading (`いちれい` -> 10, `ななれい` -> 70) allowed
 /// only immediately before a strict counter/unit, avoiding 2-kana words.
 pub fn digit_pair_value(reading: &str) -> Option<u64> {
-    if matches!(reading, "にし" | "くに" | "しご" | "にい" | "しい" | "くし") {
+    if matches!(
+        reading,
+        "にし" | "くに" | "しご" | "にい" | "しい" | "くし" | "にに" | "にしち" | "ごご"
+    ) {
         return None;
     }
     let tokens = tokenize_numeral_tokens(reading)?;
@@ -175,7 +180,15 @@ pub fn numeral_value(reading: &str) -> Option<u64> {
         0 => None,
         1 => Some(tokens[0]),
         _ if tokens.iter().any(|&value| value >= 10) => positional_value(&tokens),
-        _ => digit_run_value(&tokens),
+        _ => {
+            // `ごごご`(午後五時) / `ごごいち`(午後一時) のような衝突を弾く。
+            if reading.starts_with("ごご")
+                || (tokens.len() == 3 && tokens[0] == tokens[1] && tokens[1] == tokens[2])
+            {
+                return None;
+            }
+            digit_run_value(&tokens)
+        }
     }
 }
 
@@ -197,16 +210,33 @@ fn positional_value(tokens: &[u64]) -> Option<u64> {
                 }
                 pending = Some(value);
             }
-            10..=1000 => {
-                if value >= last_mult {
+            10..=9999 => {
+                // `ろっぴゃく`(600)・`はっぴゃく`(800)・`さんぜん`(3000) のような
+                // 促音・連濁込みのトークンをそのまま受けるため、桁の位に丸めて比較する。
+                let (mult, implicit_one) = match value {
+                    10 => (10, true),
+                    100 => (100, true),
+                    1000 => (1000, true),
+                    101..=999 => (100, false),
+                    _ => (1000, false),
+                };
+                if mult >= last_mult {
                     return None;
                 }
-                let mantissa = pending.take().unwrap_or(1);
+                let mantissa = if implicit_one {
+                    pending.take().unwrap_or(1)
+                } else {
+                    // すでに前の係数が付いている形（例: `いちはっぴゃく`）は不正。
+                    if pending.is_some() {
+                        return None;
+                    }
+                    1
+                };
                 if mantissa == 0 {
                     return None;
                 }
                 section = section.checked_add(mantissa.checked_mul(value)?)?;
-                last_mult = value;
+                last_mult = mult;
             }
             _ => {
                 let mantissa = section + pending.take().unwrap_or(0);
@@ -2693,7 +2723,13 @@ impl NayutaEngine {
             let span = &reading[char_bytes[start]..char_bytes[end]];
             let rest = &reading[char_bytes[end]..];
             if let Some(value) = numeral_value(span) {
-                if is_numeral_follower(rest) {
+                // `きゅうにご` + `めん`（急にごめん → 925面）のように、
+                // positional でない桁並びが `めん` 等の直前で一般語と衝突するのを防ぐ。
+                let boundary_word_hit = !rest.is_empty()
+                    && rest.starts_with("めん")
+                    && span.ends_with("ご")
+                    && self.index.get_range("ごめん").1 > self.index.get_range("ごめん").0;
+                if !boundary_word_hit && is_numeral_follower(rest) {
                     longest = Some((end, value));
                 }
             } else if is_counter_follower(rest) {
@@ -5718,10 +5754,26 @@ mod numeral_tests {
 
     #[test]
     fn short_digit_pairs_stay_ordinary_words() {
-        // 西 / 国 / 四五 must reach the dictionary, not the digit synthesis.
+        // 西 / 国 / 四五 / 年に二パーセント must reach the dictionary, not the digit synthesis.
         assert_eq!(numeral_value("にし"), None);
         assert_eq!(numeral_value("くに"), None);
         assert_eq!(numeral_value("しご"), None);
+        assert_eq!(super::digit_pair_value("にに"), None);
+    }
+
+    #[test]
+    fn handles_sokuon_and_avoids_gozen_gogo_collisions() {
+        assert_eq!(numeral_value("いちまんにせんはっぴゃく"), Some(12_800));
+        assert_eq!(numeral_value("きゅうせんろっぴゃく"), Some(9_600));
+        assert_eq!(numeral_value("さんぜん"), Some(3_000));
+        assert_eq!(numeral_value("さんぜんはっぴゃく"), Some(3_800));
+        assert_eq!(numeral_value("はっぴゃくひゃく"), None);
+        assert_eq!(numeral_value("いちはっぴゃく"), None);
+        // 午前九時 / 午後五時 / 午後一時 が数詞に化けないこと。
+        assert_eq!(numeral_value("ごぜんく"), None);
+        assert_eq!(numeral_value("ごごご"), None);
+        assert_eq!(numeral_value("ごごいち"), None);
+        assert_eq!(super::digit_pair_value("にしち"), None);
     }
 }
 
