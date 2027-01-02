@@ -31,7 +31,13 @@ pub mod lattice;
 pub mod numeral;
 mod unigram_vocab;
 mod user_dict;
+mod verify;
 mod vocab;
+
+pub use verify::{
+    VERIFY_SWAP_COST_ALPHA, VERIFY_SWAP_MAX_CANDS, VERIFY_SWAP_MIN_ERR_PROB,
+    VERIFY_SWAP_THRESHOLD,
+};
 
 pub use asset_fd::{EngineAssetFd, EngineAssetOverrides};
 pub use assets::{

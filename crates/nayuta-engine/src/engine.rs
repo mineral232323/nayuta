@@ -241,8 +241,11 @@ enum Stage2State {
     Unavailable,
     /// 有効だがカスケードで省略した（Stage 1 が十分に自信あり）。
     Cascaded,
-    /// 発火した。文節ごとの誤変換確率。
-    Refined(Vec<f32>),
+    /// 発火した。文節ごとの誤変換確率と生ロジット。
+    Refined {
+        err_probs: Vec<f32>,
+        err_logits: Vec<f32>,
+    },
 }
 
 /// 変換パイプラインの出力。
@@ -277,6 +280,7 @@ pub struct NayutaEngine {
     boundary: Option<BoundaryKatakanaModel>,
     refiner: Option<SurfaceRefiner>,
     refiner_runtime_enabled: AtomicBool,
+    verify_swap_runtime_enabled: AtomicBool,
     english: Option<EnglishLexicon>,
     english_runtime_enabled: AtomicBool,
     english_words: RwLock<EnglishWordList>,
@@ -439,6 +443,7 @@ impl NayutaEngine {
             None
         };
 
+        let verify_swap_enabled = env_flag("NAYUTA_VERIFY_SWAP", true);
         let online_learning = config
             .online_learning_enabled
             .unwrap_or_else(|| env_flag("NAYUTA_ONLINE_LEARNING", false));
@@ -484,6 +489,7 @@ impl NayutaEngine {
             boundary,
             refiner_runtime_enabled: AtomicBool::new(refiner.is_some()),
             refiner,
+            verify_swap_runtime_enabled: AtomicBool::new(verify_swap_enabled),
             english_runtime_enabled: AtomicBool::new(english.is_some()),
             english,
             english_words: RwLock::new(english_words),
@@ -496,6 +502,17 @@ impl NayutaEngine {
             data_dir,
             bundle_path,
         })
+    }
+
+    /// 候補差し替え型の確認フェーズ（方式 B）を実行時に切り替える。
+    pub fn set_verify_swap_enabled(&self, enabled: bool) {
+        self.verify_swap_runtime_enabled
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    /// 候補差し替え型の確認フェーズが実行時に有効か。
+    pub fn verify_swap_enabled(&self) -> bool {
+        self.verify_swap_runtime_enabled.load(Ordering::Relaxed)
     }
 
     /// 使用中のアセットディレクトリ。
@@ -909,6 +926,51 @@ impl NayutaEngine {
         right_context: &str,
         hints: &DecodeHints<'_>,
     ) -> HybridResult {
+        let mut result =
+            self.hybrid_paths_with_hints_inner(reading, context, right_context, hints);
+        let has_hints = !hints.pinned_spans.is_empty() || !hints.soft_alts.is_empty();
+        // 方式 B: 文脈あり入力のみ、候補差し替え型の確認フェーズを通す。
+        if !has_hints && self.verify_swap_runtime_enabled.load(Ordering::Relaxed) {
+            let refiner = self
+                .refiner
+                .as_ref()
+                .filter(|_| self.refiner_runtime_enabled.load(Ordering::Relaxed));
+            if let (Some(refiner), Some(top)) = (refiner, result.paths.first_mut()) {
+                let overlay = self.overlay_snapshot();
+                let cached = match &result.stage2 {
+                    Stage2State::Refined {
+                        err_probs,
+                        err_logits,
+                    } => Some((err_probs.as_slice(), err_logits.as_slice())),
+                    _ => None,
+                };
+                if let Some((_, new_probs, new_logits)) = crate::verify::verify_swap_top_path(
+                    refiner,
+                    &self.stage1,
+                    Some(overlay.as_ref()),
+                    reading,
+                    context,
+                    right_context,
+                    top,
+                    cached,
+                ) {
+                    result.stage2 = Stage2State::Refined {
+                        err_probs: new_probs,
+                        err_logits: new_logits,
+                    };
+                }
+            }
+        }
+        result
+    }
+
+    fn hybrid_paths_with_hints_inner(
+        &self,
+        reading: &str,
+        context: &str,
+        right_context: &str,
+        hints: &DecodeHints<'_>,
+    ) -> HybridResult {
         if reading.is_empty() {
             return HybridResult::empty();
         }
@@ -1094,6 +1156,7 @@ impl NayutaEngine {
         }
         let winner = &aligned[best];
         let winner_err_probs = outputs[best].err_probs.clone();
+        let winner_err_logits = outputs[best].err_logits.clone();
 
         // 勝者を先頭に置き、表記が同じ経路は重複させない。
         let mut merged: Vec<DecodeOutput> = Vec::with_capacity(paths.len());
@@ -1116,7 +1179,10 @@ impl NayutaEngine {
         }
         Ok(HybridResult {
             paths: merged,
-            stage2: Stage2State::Refined(winner_err_probs),
+            stage2: Stage2State::Refined {
+                err_probs: winner_err_probs,
+                err_logits: winner_err_logits,
+            },
         })
     }
 
@@ -1533,7 +1599,7 @@ impl Converter for NayutaEngine {
                 || is_pinned
                 || edge.matched_reading.is_some();
             let mode = match &result.stage2 {
-                Stage2State::Refined(err_probs) => {
+                Stage2State::Refined { err_probs, .. } => {
                     AmbiguityMode::Refined(err_probs.get(i).copied().unwrap_or(0.0))
                 }
                 Stage2State::Cascaded => AmbiguityMode::Cascaded,
@@ -1707,7 +1773,7 @@ mod tests {
 
     impl Stage2State {
         fn is_refined(&self) -> bool {
-            matches!(self, Stage2State::Refined(_))
+            matches!(self, Stage2State::Refined { .. })
         }
     }
 }
