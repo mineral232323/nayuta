@@ -146,6 +146,27 @@ strict Acc@1 は第1候補が参照解と完全一致した率です。
   渡していない等、計測条件の差）
 - **計測環境**: ホスト x86_64 のCPU実行（端末実測ではない）。レイテンシは参考値
 
+### IME Benchmark system（他 IME 比較）
+
+[IME Benchmark system](https://github.com/Capitata-dev/ime-benchmark-system)（cycle 3 + `ajimee` + `mozc`、日本語 7 セット 1,692 文）で **Nayuta 0.3.22** を計測し、公開結果（`results/202612*`）と比較しました（2027-01-02 計測）。
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/ime-bench-ranking-dark.svg">
+  <img alt="日本語 IME 総合ランキング — exact %（Nayuta 0.3.22）" src="docs/screenshots/ime-bench-ranking-light.svg" width="760">
+</picture>
+
+| 指標 | Nayuta 0.3.22 | 順位（11 IME 中） | 参考（他 IME） |
+| --- | ---: | :---: | --- |
+| 総合 `exact %`（1,692 文） | **77.7%** | **3 位** | Meltype 81.5% / shunti 79.3% / TEKITO 76.8% / MS IME 70.9% / Google 67.6% |
+| 総合 `fair %` \* | **85.9%** | **3 位** | Meltype 90.8% / shunti 88.3% / TEKITO 85.2% / MS IME 80.7% / Google 76.7% |
+| `AJIMEE` 公式 `acc@1`（`MinCER`） | **72.5%** (`0.035`) | **2 位** | shunti 73.0% (`0.035`) / Meltype 64.0% / MS IME 59.0% / Google 57.5% |
+| `c3_jactx` `exact %`（文脈あり） | **62.5%** | **3 位** | Meltype 77.5% / shunti 67.0% / TEKITO 46.0% / MS IME 43.0% / Google 41.5% |
+| `c3_postsja` `places/post` | **0.11** | — | Meltype 0.04 / TEKITO 0.11 / shunti 0.13 / Google 0.21 / MS IME 0.23 |
+
+- **計測条件**: Nayuta は Linux 上で `nayuta-session::Session` に romaji キー列 → `Space` → `Enter` を送って計測（学習オフ・空ユーザー辞書・`NAYUTA_VERIFY_SWAP=1`、標準アセット）。他 IME は公開済みの Windows 実測値であり、**公式ランキング提出値ではなくローカル計測の参考比較**です
+- **`fair %` \* について**: `exact %`・`CER %`・`AJIMEE` 公式指標はラベル不要。`fair %` は `labels.tsv` に未登録の Nayuta 出力（82 件）を誤答扱いした下限値です
+- **出典・限界**: [IME Benchmark system](https://capitata-dev.github.io/ime-benchmark-system/)（Nayuta 0.3.22-pre, 2027-01-02 計測）／[この結果から分からないこと](https://capitata-dev.github.io/ime-benchmark-system/#note)（[LIMITS_JP.md](https://github.com/Capitata-dev/ime-benchmark-system/blob/main/LIMITS_JP.md)）
+
 ---
 
 ## スクリーンショット
